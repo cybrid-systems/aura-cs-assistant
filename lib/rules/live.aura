@@ -1,0 +1,4 @@
+; 可热更新的规则表。启动时 set-code 装进工作区，变更时 mutate :rebind 替换本定义。
+(define (sensitive-words)
+  (list))
+0

@@ -1,0 +1,38 @@
+; 把一份合成转写推进接入接口。call 是 (lambda (method path obj) -> (status . parsed))。
+(require "lib/util")
+
+(define (sim:alert-words parsed)
+  (if (not (hash? parsed))
+      (list)
+      (let ((als (hash-ref parsed "alerts" (list))))
+        (if (not (pair? als))
+            (list)
+            (map (lambda (a) (hash-ref a "word")) als)))))
+
+(define (sim:feed call fixture)
+  (let ((cid (hash-ref fixture "call_id"))
+        (started (call "POST" "/api/v1/sessions/start"
+                       (hash "call_id" (hash-ref fixture "call_id")
+                             "agent_id" (hash-ref fixture "agent_id")
+                             "started_at_ms" (hash-ref fixture "started_at_ms")))))
+    (if (not (= (car started) 200))
+        (error (string-append "session start failed " (number->string (car started))))
+        (let loop ((segs (hash-ref fixture "segments")) (words (list)))
+          (if (null? segs)
+              words
+              (let* ((seg (car segs))
+                     (resp (call "POST" "/api/v1/sessions/segments"
+                                 (hash "call_id" cid
+                                       "segment_index" (hash-ref seg "segment_index")
+                                       "speaker" (hash-ref seg "speaker")
+                                       "text" (hash-ref seg "text")
+                                       "start_ms" (hash-ref seg "start_ms")
+                                       "end_ms" (hash-ref seg "end_ms")
+                                       "is_final" (hash-ref seg "is_final")))))
+                (if (not (= (car resp) 200))
+                    (error (string-append "segment failed " (number->string (car resp))))
+                    (loop (cdr segs) (append words (sim:alert-words (cadr resp)))))))))))
+
+(define (sim:end call fixture at-ms)
+  (call "POST" "/api/v1/sessions/end"
+        (hash "call_id" (hash-ref fixture "call_id") "ended_at_ms" at-ms)))

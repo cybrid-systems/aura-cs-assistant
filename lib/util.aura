@@ -1,0 +1,129 @@
+; 小工具：环境、JSON 字段、标识校验。只依赖 std。
+(require "std/string" all:)
+
+(define (env-str name default)
+  (let ((v (try (getenv name) (catch (e) #f))))
+    (if (and (string? v) (> (string-length v) 0)) v default)))
+
+(define (as-int n)
+  (cond ((not (number? n)) #f)
+        ((integer? n) n)
+        (else (inexact->exact (floor n)))))
+
+(define (env-num name default)
+  (let ((v (try (getenv name) (catch (e) #f))))
+    (if (and (string? v) (> (string-length v) 0))
+        (let ((n (string->number (string-trim v))))
+          (if (number? n) (as-int n) default))
+        default)))
+
+(define (join-str xs)
+  (let loop ((ys xs) (acc ""))
+    (cond ((null? ys) acc)
+          ((string=? acc "") (loop (cdr ys) (car ys)))
+          (else (loop (cdr ys) (string-append acc " " (car ys)))))))
+
+(define (aura-escape s)
+  (string-replace (string-replace s "\\" "\\\\") "\"" "\\\""))
+
+; 空 list 会被 json-encode 成 null，空 vector 才是 []。
+(define (json-array xs)
+  (if (null? xs) (vector) xs))
+
+(define (json-out status obj)
+  (hash "status" status
+        "body" (json-encode obj)
+        "headers" (hash "Content-Type" "application/json; charset=utf-8"
+                        "Cache-Control" "no-store")))
+
+(define (html-out body)
+  (hash "status" 200
+        "body" body
+        "headers" (hash "Content-Type" "text/html; charset=utf-8"
+                        "Cache-Control" "no-store")))
+
+(define (jget obj key)
+  (if (hash? obj) (hash-ref obj key #f) #f))
+
+(define (jstr obj key)
+  (let ((v (jget obj key)))
+    (if (and (string? v) (> (string-length v) 0)) v #f)))
+
+(define (jtext obj key)
+  (let ((v (jget obj key)))
+    (if (and (string? v) (<= (string-length v) 4000)) v #f)))
+
+(define (jnum obj key)
+  (let ((v (jget obj key)))
+    (if (number? v) (as-int v) #f)))
+
+(define (jbool obj key default)
+  (let ((v (if (hash? obj) (hash-ref obj key 'missing) 'missing)))
+    (cond ((eq? v #t) #t)
+          ((eq? v #f) #f)
+          (else default))))
+
+(define (valid-id? s n)
+  (and (string? s)
+       (> (string-length s) 0)
+       (<= (string-length s) n)
+       (let loop ((i 0) (len (string-length s)))
+         (if (>= i len)
+             #t
+             (let ((c (string-ref s i)))
+               (if (or (and (>= c 48) (<= c 57))
+                       (and (>= c 65) (<= c 90))
+                       (and (>= c 97) (<= c 122))
+                       (= c 45)
+                       (= c 95))
+                   (loop (+ i 1) len)
+                   #f))))))
+
+(define (valid-word? s)
+  (and (string? s)
+       (> (string-length s) 0)
+       (<= (string-length s) 64)
+       (not (string-contains? s "\""))
+       (not (string-contains? s "\\"))
+       (not (string-contains? s "\n"))
+       (not (string-contains? s "\r"))))
+
+(define (valid-level? s)
+  (or (string=? s "important")
+      (string=? s "hint")
+      (string=? s "urgent")))
+
+(define (parse-tokens spec)
+  (let loop ((parts (string-split spec ",")) (acc (list)))
+    (if (null? parts)
+        (reverse acc)
+        (let* ((p (string-trim (car parts)))
+               (i (if (string=? p "") -1 (string-index p ":" 0))))
+          (if (< i 1)
+              (loop (cdr parts) acc)
+              (loop (cdr parts)
+                    (cons (list (substring p 0 i)
+                                (substring p (+ i 1) (string-length p)))
+                          acc)))))))
+
+(define (bearer-token header)
+  (if (and (string? header) (string-prefix? header "Bearer "))
+      (substring header 7 (string-length header))
+      ""))
+
+(define (query-get query key)
+  (let loop ((parts (string-split (if (string? query) query "") "&")))
+    (if (null? parts)
+        ""
+        (let* ((p (car parts))
+               (i (if (string=? p "") -1 (string-index p "=" 0))))
+          (if (and (>= i 0) (string=? (substring p 0 i) key))
+              (substring p (+ i 1) (string-length p))
+              (loop (cdr parts)))))))
+
+(define (query-num query key default)
+  (let ((s (query-get query key)))
+    (if (string=? s "")
+        default
+        (let ((n (string->number s)))
+          (if (number? n) (as-int n) default)))))

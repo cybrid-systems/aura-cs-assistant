@@ -1,0 +1,10 @@
+name = "aura-cs-assistant"
+entry = "main.aura"
+preset = "dev"
+out = "out"
+
+# Aura nightly 与 CI 镜像 ghcr.io/cybrid-systems/aura:nightly 对齐。
+# 热更新依赖 dev 预设里的 mutate:rebind；网络在运行时用 --grant network 打开。
+[dependencies]
+aura = "nightly"
+aura-pg = { version = "^0.1" }

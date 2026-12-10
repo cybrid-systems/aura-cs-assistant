@@ -1,0 +1,12 @@
+health 200
+alerts 投诉 退款 媒体曝光 法律诉讼
+idempotent 4
+hot 加急
+audit 加急
+wait 1
+wait-empty 0
+poll 315
+state closed
+unauth 401
+isolation 404
+e2e ok

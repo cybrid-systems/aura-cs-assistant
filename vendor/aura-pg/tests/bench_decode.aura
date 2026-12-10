@@ -1,0 +1,4 @@
+; 10 000 rows × 8 columns through the pure-Aura path (see bench_body.aura).
+; Env as in integration_test.aura. Run: aura --grant network tests/bench_decode.aura
+(require "./bench_body.aura")
+(bench-decode)

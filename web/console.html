@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>坐席助手</title>
+  <style>
+    :root { color-scheme: light; --ink: #1c2430; --muted: #5c6b7a; --line: #d7dee7; --bg: #f4f7fb; --card: #fff; --agent: #e8eef6; --customer: #fff; --important: #e67e22; --hint: #0f766e; --urgent: #c0392b; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: var(--ink); background: var(--bg); }
+    header { display: flex; justify-content: space-between; gap: 16px; align-items: center; padding: 16px 20px; background: #16324f; color: #fff; }
+    header h1 { margin: 0; font-size: 18px; font-weight: 650; }
+    header p { margin: 2px 0 0; color: #c5d4e4; font-size: 13px; }
+    main { display: grid; grid-template-columns: 280px 1fr 320px; gap: 16px; padding: 16px; }
+    section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; min-height: 70vh; }
+    h2 { margin: 0 0 12px; font-size: 14px; letter-spacing: .04em; color: var(--muted); }
+    label { display: block; margin: 10px 0 4px; font-size: 12px; color: var(--muted); }
+    input { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+    button { margin-top: 12px; padding: 8px 12px; border: 0; border-radius: 8px; background: #16324f; color: #fff; font: inherit; cursor: pointer; }
+    button.ghost { background: #e8eef6; color: var(--ink); }
+    .status { margin-top: 10px; color: var(--muted); font-size: 13px; }
+    .line { margin: 0 0 10px; padding: 8px 10px; border-radius: 10px; }
+    .line.agent { background: var(--agent); }
+    .line.customer { background: #fff8f1; border: 1px solid #f3e0cc; }
+    .line .who { font-size: 12px; color: var(--muted); }
+    .line.hit { outline: 2px solid var(--important); }
+    .alert { margin: 0 0 10px; padding: 10px; border-radius: 10px; background: #fff; border-left: 4px solid var(--important); cursor: pointer; }
+    .alert.hint { border-left-color: var(--hint); }
+    .alert.urgent { border-left-color: var(--urgent); }
+    .alert b { display: block; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .chip { padding: 2px 8px; border-radius: 999px; background: #fff4e8; color: #9a4d0f; font-size: 12px; }
+    @media (max-width: 960px) { main { grid-template-columns: 1fr; } section { min-height: 0; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>坐席助手</h1>
+      <p>实时转写与敏感词提醒</p>
+    </div>
+    <div id="call-state">未连接</div>
+  </header>
+  <main>
+    <section>
+      <h2>连接</h2>
+      <label for="token">租户令牌</label>
+      <input id="token" value="demo-token" autocomplete="off">
+      <label for="call">通话编号</label>
+      <input id="call" value="call-demo-001" autocomplete="off">
+      <button id="start" type="button">开始监听</button>
+      <button id="stop" class="ghost" type="button">停止</button>
+      <div class="status" id="status">等待开始</div>
+      <h2 style="margin-top:18px">热更新词库</h2>
+      <label for="word">敏感词</label>
+      <input id="word" placeholder="例如 加急">
+      <button id="add" type="button">加入当前租户</button>
+      <div class="chips" id="rules"></div>
+    </section>
+    <section>
+      <h2>转写</h2>
+      <div id="transcript"></div>
+    </section>
+    <section>
+      <h2>告警</h2>
+      <div id="alerts"></div>
+    </section>
+  </main>
+  <script>
+    const stateNames = { active: "通话中", closed: "已结束" };
+    const speakerNames = { customer: "客户", agent: "坐席" };
+    const levelNames = { important: "重要", hint: "提示", urgent: "紧急" };
+    let running = false;
+    let afterSeg = -1;
+    let afterAlert = 0;
+    let generation = 0;
+
+    function token() { return document.getElementById("token").value.trim(); }
+    function callId() { return document.getElementById("call").value.trim(); }
+    function setStatus(text) { document.getElementById("status").textContent = text; }
+
+    function appendSegments(rows) {
+      const box = document.getElementById("transcript");
+      rows.forEach((row) => {
+        const el = document.createElement("div");
+        el.className = "line " + row.speaker;
+        el.id = "seg-" + row.segment_index;
+        const who = document.createElement("div");
+        who.className = "who";
+        who.textContent = speakerNames[row.speaker] || row.speaker;
+        el.appendChild(who);
+        el.appendChild(document.createTextNode(row.text));
+        box.appendChild(el);
+        if (row.segment_index > afterSeg) afterSeg = row.segment_index;
+      });
+    }
+
+    function appendAlerts(rows) {
+      const box = document.getElementById("alerts");
+      rows.forEach((row) => {
+        const el = document.createElement("div");
+        el.className = "alert " + (row.level || "important");
+        const title = document.createElement("b");
+        title.textContent = (levelNames[row.level] || row.level) + " · " + row.word;
+        el.appendChild(title);
+        el.appendChild(document.createTextNode("定位到第 " + row.anchor_index + " 句"));
+        el.addEventListener("click", () => {
+          const target = document.getElementById("seg-" + row.anchor_index);
+          if (!target) return;
+          target.scrollIntoView({ behavior: "smooth", block: "center" });
+          target.classList.add("hit");
+        });
+        box.appendChild(el);
+        if (row.id > afterAlert) afterAlert = row.id;
+      });
+    }
+
+    async function loadRules() {
+      const res = await fetch("/api/v1/rules", { headers: { Authorization: "Bearer " + token() } });
+      if (!res.ok) return;
+      const data = await res.json();
+      const box = document.getElementById("rules");
+      box.textContent = "";
+      (data.rules || []).filter((r) => r.enabled).forEach((r) => {
+        const chip = document.createElement("span");
+        chip.className = "chip";
+        chip.textContent = r.word;
+        box.appendChild(chip);
+      });
+    }
+
+    async function poll(gen) {
+      if (!running || gen !== generation) return;
+      const q = new URLSearchParams({
+        call_id: callId(),
+        after_segment: String(afterSeg),
+        after_alert: String(afterAlert),
+        wait_ms: "8000"
+      });
+      try {
+        const res = await fetch("/api/v1/live?" + q.toString(), {
+          headers: { Authorization: "Bearer " + token() }
+        });
+        if (gen !== generation) return;
+        if (res.status === 401) { setStatus("鉴权失败"); running = false; return; }
+        if (res.status === 404) { setStatus("等待通话 " + callId()); setTimeout(() => poll(gen), 1000); return; }
+        if (!res.ok) { setStatus("服务返回 " + res.status); setTimeout(() => poll(gen), 1000); return; }
+        const data = await res.json();
+        document.getElementById("call-state").textContent = stateNames[data.state] || data.state;
+        appendSegments(data.segments || []);
+        appendAlerts(data.alerts || []);
+        if (data.state === "closed") {
+          running = false;
+          setStatus("通话已结束");
+          return;
+        }
+        setStatus("监听中");
+        poll(gen);
+      } catch (err) {
+        if (gen !== generation) return;
+        setStatus("连接中断，正在重试");
+        setTimeout(() => poll(gen), 1000);
+      }
+    }
+
+    document.getElementById("start").addEventListener("click", () => {
+      generation += 1;
+      running = true;
+      afterSeg = -1;
+      afterAlert = 0;
+      document.getElementById("transcript").textContent = "";
+      document.getElementById("alerts").textContent = "";
+      setStatus("正在连接");
+      loadRules();
+      poll(generation);
+    });
+    document.getElementById("stop").addEventListener("click", () => {
+      running = false;
+      generation += 1;
+      setStatus("已停止");
+    });
+    document.getElementById("add").addEventListener("click", async () => {
+      const word = document.getElementById("word").value.trim();
+      if (!word) return;
+      const res = await fetch("/api/v1/rules/upsert", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token(), "Content-Type": "application/json" },
+        body: JSON.stringify({ word, level: "important", group: "sensitive", enabled: true })
+      });
+      setStatus(res.ok ? "已更新词库" : "更新失败");
+      if (res.ok) { document.getElementById("word").value = ""; loadRules(); }
+    });
+  </script>
+</body>
+</html>
