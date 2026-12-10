@@ -1,0 +1,13 @@
+; 坐席助手服务。aura run --grant network
+(require "lib/app")
+
+(define cfg (app:config-from-env))
+(define app (app:start cfg))
+(display "listening ")
+(display (hash-ref cfg "http-host"))
+(display ":")
+(display (hash-ref app "port"))
+(newline)
+(let loop ()
+  (fiber:sleep 1000)
+  (loop))

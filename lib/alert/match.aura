@@ -1,0 +1,43 @@
+; 敏感词匹配。Aho-Corasick 来自 std/text（ac:build / ac:find-all）。
+; 行格式：(tenant rule-id word level group)
+(require "std/text" all:)
+
+(define alert:debounce-ms 300000)
+
+(define (alert:word row) (list-ref row 2))
+
+(define (alert:fresh? last-ms at-ms window-ms)
+  (or (not (number? last-ms))
+      (>= (if (>= at-ms last-ms) (- at-ms last-ms) (- last-ms at-ms)) window-ms)))
+
+(define (str-member? s xs)
+  (and (pair? xs)
+       (or (string=? s (car xs))
+           (str-member? s (cdr xs)))))
+
+(define (dedupe-hits found rows)
+  (let loop ((hs found) (seen (list)) (acc (list)))
+    (if (null? hs)
+        (reverse acc)
+        (let* ((pid (cdr (car hs)))
+               (row (list-ref rows pid))
+               (word (alert:word row)))
+          (if (str-member? word seen)
+              (loop (cdr hs) seen acc)
+              (loop (cdr hs) (cons word seen) (cons row acc)))))))
+
+(define (alert:hits-rows rows text)
+  (if (or (null? rows) (not (string? text)) (string=? text ""))
+      (list)
+      (let ((handle (ac:build (map alert:word rows))))
+        (let ((found (ac:find-all handle text)))
+          (ac:release! handle)
+          (dedupe-hits found rows)))))
+
+(define (alert:rows-for tenant rows)
+  (let loop ((rs rows) (acc (list)))
+    (if (null? rs)
+        (reverse acc)
+        (if (string=? (list-ref (car rs) 0) tenant)
+            (loop (cdr rs) (cons (car rs) acc))
+            (loop (cdr rs) acc)))))

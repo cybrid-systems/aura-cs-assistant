@@ -1,0 +1,143 @@
+; 通话会话与转写片段。final 片段才做敏感词匹配；同一通话同一词 5 分钟内去抖。
+(require "lib/db")
+(require "lib/alert/match")
+(require "lib/util")
+
+(define (seg->hash row)
+  (hash "segment_index" (list-ref row 0)
+        "speaker" (list-ref row 1)
+        "text" (list-ref row 2)
+        "start_ms" (list-ref row 3)
+        "end_ms" (list-ref row 4)
+        "is_final" (list-ref row 5)))
+
+(define (alert->hash row)
+  (hash "id" (list-ref row 0)
+        "segment_index" (list-ref row 1)
+        "anchor_index" (list-ref row 2)
+        "word" (list-ref row 3)
+        "level" (list-ref row 4)
+        "speaker" (list-ref row 5)
+        "at_ms" (list-ref row 6)))
+
+(define (rule->hash row)
+  (hash "id" (list-ref row 0)
+        "word" (list-ref row 1)
+        "level" (list-ref row 2)
+        "group" (list-ref row 3)
+        "enabled" (list-ref row 4)))
+
+(define (audit->hash row)
+  (hash "id" (list-ref row 0)
+        "action" (list-ref row 1)
+        "word" (if (string? (list-ref row 2)) (list-ref row 2) "")
+        "detail" (list-ref row 3)
+        "created_at_ms" (list-ref row 4)))
+
+(define (intake:hits tenant text)
+  (alert:hits-rows (alert:rows-for tenant (sensitive-words)) text))
+
+(define (save-alerts c tenant call seg speaker at hits)
+  (let loop ((hs hits) (acc (list)))
+    (if (null? hs)
+        (reverse acc)
+        (let* ((row (car hs))
+               (word (alert:word row))
+               (level (list-ref row 3))
+               (rule-id (list-ref row 1))
+               (prev (db:value c
+                       "SELECT at_ms FROM alerts WHERE tenant_id = $1 AND call_id = $2 AND word = $3 ORDER BY at_ms DESC LIMIT 1"
+                       (list tenant call word))))
+          (if (not (alert:fresh? prev at alert:debounce-ms))
+              (loop (cdr hs) acc)
+              (let ((id (db:value c
+                          "INSERT INTO alerts (tenant_id, call_id, segment_index, anchor_index, rule_id, word, level, speaker, at_ms) VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8) RETURNING id"
+                          (list tenant call seg rule-id word level speaker at))))
+                (loop (cdr hs)
+                      (cons (hash "id" id
+                                  "segment_index" seg
+                                  "anchor_index" seg
+                                  "word" word
+                                  "level" level
+                                  "speaker" speaker
+                                  "at_ms" at)
+                            acc))))))))
+
+(define (intake:start pool tenant call agent t0)
+  (db:with pool
+    (lambda (c)
+      (db:exec c
+        "INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) VALUES ($1, $2, $3, 'active', $4) ON CONFLICT (tenant_id, call_id) DO NOTHING"
+        (list tenant call agent t0))
+      (let ((row (db:one c
+                   "SELECT agent_id, state, started_at_ms FROM call_sessions WHERE tenant_id = $1 AND call_id = $2"
+                   (list tenant call))))
+        (hash "call_id" call
+              "agent_id" (list-ref row 0)
+              "state" (list-ref row 1)
+              "started_at_ms" (list-ref row 2))))))
+
+(define (intake:end pool tenant call ended)
+  (db:with pool
+    (lambda (c)
+      (let ((result (db:exec c
+                      "UPDATE call_sessions SET state = 'closed', ended_at_ms = $3 WHERE tenant_id = $1 AND call_id = $2"
+                      (list tenant call ended))))
+        (if (db:inserted? result)
+            (hash "call_id" call "state" "closed" "ended_at_ms" ended)
+            #f)))))
+
+(define (intake:segment pool tenant call seg speaker text start-ms end-ms final?)
+  (db:with pool
+    (lambda (c)
+      (db:transaction c
+        (lambda ()
+          (let ((sess (db:one c
+                        "SELECT state FROM call_sessions WHERE tenant_id = $1 AND call_id = $2"
+                        (list tenant call))))
+            (if (not sess)
+                #f
+                (let ((result (db:exec c
+                                "INSERT INTO transcript_segments (tenant_id, call_id, segment_index, speaker, body, start_ms, end_ms, is_final) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (tenant_id, call_id, segment_index) DO NOTHING"
+                                (list tenant call seg speaker text start-ms end-ms final?))))
+                  (if (not (db:inserted? result))
+                      (hash "status" "duplicate" "alerts" (json-array (list)))
+                      (let ((alerts (if final?
+                                        (save-alerts c tenant call seg speaker end-ms
+                                                     (intake:hits tenant text))
+                                        (list))))
+                        (hash "status" "stored" "alerts" (json-array alerts))))))))))))
+
+(define (intake:live pool tenant call after-seg after-alert)
+  (db:with pool
+    (lambda (c)
+      (let ((sess (db:one c
+                    "SELECT state, started_at_ms, ended_at_ms FROM call_sessions WHERE tenant_id = $1 AND call_id = $2"
+                    (list tenant call))))
+        (if (not sess)
+            #f
+            (let ((segs (db:all c
+                          "SELECT segment_index, speaker, body, start_ms, end_ms, is_final FROM transcript_segments WHERE tenant_id = $1 AND call_id = $2 AND segment_index > $3 ORDER BY segment_index"
+                          (list tenant call after-seg)))
+                  (als (db:all c
+                         "SELECT id, segment_index, anchor_index, word, level, speaker, at_ms FROM alerts WHERE tenant_id = $1 AND call_id = $2 AND id > $3 ORDER BY id"
+                         (list tenant call after-alert)))
+                  (view (hash "call_id" call
+                              "state" (list-ref sess 0)
+                              "started_at_ms" (list-ref sess 1)
+                              "segments" (map seg->hash segs)
+                              "alerts" (map alert->hash als))))
+              (if (number? (list-ref sess 2))
+                  (hash-set! view "ended_at_ms" (list-ref sess 2))
+                  #f)
+              view))))))
+
+(define (intake:rules pool tenant)
+  (db:with pool
+    (lambda (c)
+      (hash "rules" (json-array (map rule->hash (db:rules-for c tenant)))))))
+
+(define (intake:audit pool tenant)
+  (db:with pool
+    (lambda (c)
+      (hash "audit" (json-array (map audit->hash (db:audit-for c tenant)))))))

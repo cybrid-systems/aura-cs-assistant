@@ -1,0 +1,31 @@
+; 把 sim/sample-call.json 里的合成通话推进正在运行的服务。
+;   CS_BASE=http://127.0.0.1:8080 CS_TOKEN=demo-token aura --preset dev --grant network sim/replay.aura
+(require "std/string" all:)
+(require "lib/http/client")
+(require "lib/sim")
+(require "lib/util")
+
+(define (parse-body s)
+  (if (and (string? s) (> (string-length s) 0)
+           (or (string-prefix? s "{") (string-prefix? s "[")))
+      (try (json-parse s) (catch (e) #f))
+      #f))
+
+(define base (parse-base (env-str "CS_BASE" "http://127.0.0.1:8080")))
+(define host (car base))
+(define port (cadr base))
+(define token (env-str "CS_TOKEN" "demo-token"))
+(define fixture (json-parse (read-file (env-str "CS_FIXTURE" "sim/sample-call.json"))))
+
+(define (call method path obj)
+  (let ((raw (http:call host port method path token obj 8000)))
+    (list (car raw) (parse-body (cadr raw)))))
+
+(define words (sim:feed call fixture))
+(define ended (sim:end call fixture 60000))
+(display "alerts ")
+(display (join-str words))
+(newline)
+(display "state ")
+(display (if (hash? (cadr ended)) (hash-ref (cadr ended) "state" "") ""))
+(newline)

@@ -1,0 +1,20 @@
+(require "lib/alert/match")
+(require "lib/util")
+
+(define rows
+  (list (list "demo" 1 "投诉" "important" "sensitive")
+        (list "demo" 2 "退款" "important" "sensitive")
+        (list "other" 3 "投诉" "important" "sensitive")))
+
+(define hits (alert:hits-rows (alert:rows-for "demo" rows) "我要投诉，这个订单我要求退款。"))
+(display "hits ")
+(display (join-str (map alert:word hits)))
+(newline)
+(display "fresh-none ")
+(display (if (alert:fresh? #f 9000 alert:debounce-ms) 1 0))
+(newline)
+(display "fresh-soon ")
+(display (if (alert:fresh? 4500 9000 alert:debounce-ms) 1 0))
+(newline)
+(display "match ok")
+(newline)

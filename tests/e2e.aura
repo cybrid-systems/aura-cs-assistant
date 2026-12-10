@@ -1,0 +1,98 @@
+; 端到端：起服务，回放合成通话，检查敏感词告警、去重、热更新和租户隔离。
+(require "std/string" all:)
+(require "lib/app")
+(require "lib/http/client")
+(require "lib/sim")
+(require "lib/util")
+
+(define (parse-body s)
+  (if (and (string? s) (> (string-length s) 0)
+           (or (string-prefix? s "{") (string-prefix? s "[")))
+      (try (json-parse s) (catch (e) #f))
+      #f))
+
+(define (expect name got want)
+  (display name)
+  (display " ")
+  (display got)
+  (newline)
+  (if (not (equal? got want))
+      (error (string-append name " want " want))))
+
+(define cfg
+  (hash "pg-host" (env-str "PGHOST" "127.0.0.1")
+        "pg-port" (env-num "PGPORT" 5432)
+        "pg-user" (env-str "PGUSER" "aura")
+        "pg-password" (env-str "PGPASSWORD" "aura")
+        "pg-database" (env-str "PGDATABASE" "cs")
+        "tokens" (parse-tokens "demo:demo-token,other:other-token")
+        "http-host" "127.0.0.1"
+        "http-port" 0
+        "reset" #t))
+
+(define app (app:start cfg))
+(define port (hash-ref app "port"))
+(define fixture (json-parse (read-file "sim/sample-call.json")))
+
+(define (invoke token method path obj timeout)
+  (let ((raw (http:call "127.0.0.1" port method path token obj timeout)))
+    (list (car raw) (parse-body (cadr raw)))))
+
+(define (demo method path obj)
+  (invoke "demo-token" method path obj 8000))
+
+(define (run-e2e)
+  (let ((health (invoke "" "GET" "/api/v1/health" #f 3000)))
+    (expect "health" (number->string (car health)) "200"))
+  (let ((words (sim:feed demo fixture)))
+    (expect "alerts" (join-str words) "投诉 退款 媒体曝光 法律诉讼"))
+  (demo "POST" "/api/v1/sessions/segments"
+        (hash "call_id" "call-demo-001" "segment_index" 1 "speaker" "customer"
+              "text" "我要投诉，这个订单我要求退款。" "start_ms" 2000 "end_ms" 4500 "is_final" #t))
+  (let ((live (demo "GET" "/api/v1/live?call_id=call-demo-001&after_segment=-1&after_alert=0&wait_ms=0" #f)))
+    (expect "idempotent" (number->string (length (hash-ref (cadr live) "alerts"))) "4"))
+  (demo "POST" "/api/v1/rules/upsert"
+        (hash "word" "加急" "level" "important" "group" "sensitive" "enabled" #t))
+  (let ((hot (demo "POST" "/api/v1/sessions/segments"
+                   (hash "call_id" "call-demo-001" "segment_index" 5 "speaker" "customer"
+                         "text" "请加急处理" "start_ms" 20000 "end_ms" 21000 "is_final" #t))))
+    (expect "hot" (join-str (sim:alert-words (cadr hot))) "加急"))
+  (let ((audit (demo "GET" "/api/v1/rules/audit" #f)))
+    (expect "audit" (hash-ref (car (hash-ref (cadr audit) "audit")) "word") "加急"))
+  (let* ((t0 (monotonic-ms))
+         (waited (demo "GET" "/api/v1/live?call_id=call-demo-001&after_segment=99&after_alert=99&wait_ms=400" #f))
+         (dt (- (monotonic-ms) t0)))
+    (expect "wait" (if (>= dt 300) "1" "0") "1")
+    (expect "wait-empty" (number->string (length (hash-ref (cadr waited) "segments"))) "0"))
+  (let* ((snap (cadr (demo "GET" "/api/v1/live?call_id=call-demo-001&after_segment=-1&after_alert=0&wait_ms=0" #f)))
+         (max-id (let loop ((als (hash-ref snap "alerts")) (m 0))
+                   (if (null? als) m
+                       (let ((id (hash-ref (car als) "id")))
+                         (loop (cdr als) (if (> id m) id m))))))
+         (path (string-append "/api/v1/live?call_id=call-demo-001&after_segment=5&after_alert="
+                              (number->string max-id) "&wait_ms=3000"))
+         (ch (channel:create 1)))
+    (fiber:spawn (lambda ()
+                   (fiber:sleep 300)
+                   (channel:send ch
+                     (demo "POST" "/api/v1/sessions/segments"
+                           (hash "call_id" "call-demo-001" "segment_index" 6 "speaker" "customer"
+                                 "text" "这次提到315" "start_ms" 400000 "end_ms" 401000 "is_final" #t)))))
+    (let ((polled (demo "GET" path #f)))
+      (channel:recv ch)
+      (expect "poll" (join-str (sim:alert-words (cadr polled))) "315")))
+  (let ((ended (sim:end demo fixture 500000)))
+    (expect "state" (hash-ref (cadr ended) "state") "closed"))
+  (let ((denied (invoke "no-such-token" "POST" "/api/v1/sessions/start"
+                        (hash "call_id" "call-x" "agent_id" "agent-1" "started_at_ms" 1) 3000)))
+    (expect "unauth" (number->string (car denied)) "401"))
+  (let ((other (invoke "other-token" "GET" "/api/v1/live?call_id=call-demo-001&wait_ms=0" #f 3000)))
+    (expect "isolation" (number->string (car other)) "404"))
+  (display "e2e ok")
+  (newline))
+
+(define failed
+  (try (begin (run-e2e) #f)
+       (catch (e) (if (string? e) e "e2e failed"))))
+(app:stop app)
+(if failed (error failed) (display ""))

@@ -1,0 +1,162 @@
+; PostgreSQL 19 访问层。使用已发布的 aura-pg 0.1.0（扩展查询与连接池）。
+; 该版本没有迁移模块，建表语句放在本文件。
+(require "aura-pg/client" all:)
+(require "aura-pg/pool" all:)
+(require "std/string" all:)
+
+(define schema-statements
+  (list
+    "CREATE TABLE IF NOT EXISTS tenants (
+       id TEXT PRIMARY KEY,
+       name TEXT NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS call_sessions (
+       tenant_id TEXT NOT NULL REFERENCES tenants (id),
+       call_id TEXT NOT NULL,
+       agent_id TEXT NOT NULL,
+       state TEXT NOT NULL,
+       started_at_ms BIGINT NOT NULL,
+       ended_at_ms BIGINT,
+       PRIMARY KEY (tenant_id, call_id))"
+    "CREATE TABLE IF NOT EXISTS transcript_segments (
+       tenant_id TEXT NOT NULL,
+       call_id TEXT NOT NULL,
+       segment_index INT NOT NULL,
+       speaker TEXT NOT NULL,
+       body TEXT NOT NULL,
+       start_ms BIGINT NOT NULL,
+       end_ms BIGINT NOT NULL,
+       is_final BOOLEAN NOT NULL,
+       PRIMARY KEY (tenant_id, call_id, segment_index),
+       FOREIGN KEY (tenant_id, call_id) REFERENCES call_sessions (tenant_id, call_id))"
+    "CREATE TABLE IF NOT EXISTS alert_rules (
+       id BIGSERIAL PRIMARY KEY,
+       tenant_id TEXT NOT NULL,
+       word TEXT NOT NULL,
+       level TEXT NOT NULL,
+       group_name TEXT NOT NULL,
+       enabled BOOLEAN NOT NULL DEFAULT TRUE,
+       UNIQUE (tenant_id, word))"
+    "CREATE TABLE IF NOT EXISTS alerts (
+       id BIGSERIAL PRIMARY KEY,
+       tenant_id TEXT NOT NULL,
+       call_id TEXT NOT NULL,
+       segment_index INT NOT NULL,
+       anchor_index INT NOT NULL,
+       rule_id BIGINT,
+       word TEXT NOT NULL,
+       level TEXT NOT NULL,
+       speaker TEXT NOT NULL,
+       at_ms BIGINT NOT NULL,
+       FOREIGN KEY (tenant_id, call_id) REFERENCES call_sessions (tenant_id, call_id))"
+    "CREATE TABLE IF NOT EXISTS rule_audit (
+       id BIGSERIAL PRIMARY KEY,
+       tenant_id TEXT NOT NULL,
+       action TEXT NOT NULL,
+       word TEXT,
+       detail TEXT NOT NULL,
+       created_at_ms BIGINT NOT NULL)"
+    "CREATE INDEX IF NOT EXISTS idx_alerts_call ON alerts (tenant_id, call_id, id)"
+    "CREATE INDEX IF NOT EXISTS idx_segments_call ON transcript_segments (tenant_id, call_id, segment_index)"
+    "CREATE INDEX IF NOT EXISTS idx_rules_tenant ON alert_rules (tenant_id, enabled)"))
+
+(define default-words
+  (list
+    (list "投诉" "important" "sensitive")
+    (list "315" "important" "sensitive")
+    (list "媒体曝光" "important" "sensitive")
+    (list "法律诉讼" "important" "sensitive")
+    (list "退款" "important" "sensitive")))
+
+(define (db:open cfg)
+  (pg-pool-open 8
+    (lambda ()
+      (pg-connect (hash-ref cfg "pg-host")
+                  (hash-ref cfg "pg-port")
+                  (hash-ref cfg "pg-user")
+                  (hash-ref cfg "pg-database")
+                  (hash-ref cfg "pg-password")))))
+
+(define (db:close pool) (pg-pool-close pool))
+
+(define (db:with pool proc) (pg-with-connection pool proc))
+
+(define (db:transaction c proc) (pg-transaction c proc))
+
+(define (db:exec c sql params) (pg-execute c sql params))
+
+(define (db:all c sql params) (pg-rows (pg-execute c sql params)))
+
+(define (db:one c sql params)
+  (let ((rows (db:all c sql params)))
+    (if (null? rows) #f (car rows))))
+
+(define (db:value c sql params)
+  (let ((row (db:one c sql params)))
+    (if (not row)
+        #f
+        (let ((v (car row)))
+          (if (eq? v 'null) #f v)))))
+
+(define (db:inserted? result)
+  (let ((tag (pg-tag result)))
+    (and (string? tag) (string-suffix? tag " 1"))))
+
+(define (db:schema! pool)
+  (db:with pool
+    (lambda (c)
+      (let loop ((ss schema-statements))
+        (if (null? ss)
+            #t
+            (begin
+              (db:exec c (car ss) (list))
+              (loop (cdr ss))))))))
+
+(define (db:reset! pool)
+  (db:with pool
+    (lambda (c)
+      (db:exec c
+        "TRUNCATE alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
+        (list)))))
+
+(define (db:seed-tenant! c tenant)
+  (db:exec c
+    "INSERT INTO tenants (id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING"
+    (list tenant tenant))
+  (let ((n (db:value c "SELECT count(*) FROM alert_rules WHERE tenant_id = $1" (list tenant))))
+    (if (and (number? n) (> n 0))
+        #t
+        (let loop ((ws default-words))
+          (if (null? ws)
+              #t
+              (begin
+                (db:exec c
+                  "INSERT INTO alert_rules (tenant_id, word, level, group_name, enabled) VALUES ($1, $2, $3, $4, TRUE)"
+                  (list tenant (list-ref (car ws) 0) (list-ref (car ws) 1) (list-ref (car ws) 2)))
+                (loop (cdr ws))))))))
+
+(define (db:seed! pool tokens)
+  (db:with pool
+    (lambda (c)
+      (let loop ((ts tokens))
+        (if (null? ts)
+            #t
+            (begin
+              (db:seed-tenant! c (list-ref (car ts) 0))
+              (loop (cdr ts))))))))
+
+(define (db:load-rules c)
+  (map (lambda (r)
+         (list (list-ref r 1) (list-ref r 0) (list-ref r 2) (list-ref r 3) (list-ref r 4)))
+       (db:all c
+         "SELECT id, tenant_id, word, level, group_name FROM alert_rules WHERE enabled ORDER BY tenant_id, id"
+         (list))))
+
+(define (db:rules-for c tenant)
+  (db:all c
+    "SELECT id, word, level, group_name, enabled FROM alert_rules WHERE tenant_id = $1 ORDER BY id"
+    (list tenant)))
+
+(define (db:audit-for c tenant)
+  (db:all c
+    "SELECT id, action, word, detail, created_at_ms FROM rule_audit WHERE tenant_id = $1 ORDER BY id DESC LIMIT 20"
+    (list tenant)))

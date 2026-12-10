@@ -1,0 +1,2 @@
+; 后续阶段：知识推荐（本地 ONNX embedding + 双路召回）。项目版不启用。
+(define (kb:ready?) #f)

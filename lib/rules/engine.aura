@@ -1,0 +1,63 @@
+; 把数据库里的启用规则渲染成 define，并用 mutate :rebind 换上，进程不重启。
+(require "lib/db")
+(require "lib/util")
+
+(define *rule-src* "(define (sensitive-words)\n  (list))")
+
+(define (rules:render-row row)
+  (string-append "(list \"" (aura-escape (list-ref row 0)) "\" "
+                 (number->string (list-ref row 1)) " \""
+                 (aura-escape (list-ref row 2)) "\" \""
+                 (aura-escape (list-ref row 3)) "\" \""
+                 (aura-escape (list-ref row 4)) "\")"))
+
+(define (rules:render rows)
+  (let loop ((rs rows) (acc "(define (sensitive-words)\n  (list"))
+    (if (null? rs)
+        (string-append acc "))")
+        (loop (cdr rs) (string-append acc "\n    " (rules:render-row (car rs)))))))
+
+(define (rules:install-raw! src)
+  (if (not (string? src))
+      #f
+      (let ((ok (mutate :rebind "sensitive-words" src "rules")))
+        (if (equal? ok #t)
+            (begin (set! *rule-src* src) #t)
+            #f))))
+
+(define (rules:install! rows)
+  (rules:install-raw! (rules:render rows)))
+
+(define (rules:boot!)
+  (let ((src (read-file "lib/rules/live.aura")))
+    (if (or (not (string? src)) (string=? src ""))
+        (error "rules: 缺少 lib/rules/live.aura")
+        (if (not (set-code src))
+            (error "rules: set-code 失败")
+            (begin (eval-current) #t)))))
+
+(define (rules:reload! pool)
+  (let ((rows (db:with pool (lambda (c) (db:load-rules c)))))
+    (rules:install! rows)))
+
+(define (rules:upsert! pool tenant word level group enabled)
+  (let ((old *rule-src*))
+    (try
+      (db:with pool
+        (lambda (c)
+          (db:transaction c
+            (lambda ()
+              (db:exec c
+                "INSERT INTO alert_rules (tenant_id, word, level, group_name, enabled) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id, word) DO UPDATE SET level = EXCLUDED.level, group_name = EXCLUDED.group_name, enabled = EXCLUDED.enabled"
+                (list tenant word level group enabled))
+              (let ((rows (db:load-rules c)))
+                (if (not (rules:install! rows))
+                    (error "rebind failed")
+                    (db:exec c
+                      "INSERT INTO rule_audit (tenant_id, action, word, detail, created_at_ms) VALUES ($1, 'upsert', $2, $3, $4)"
+                      (list tenant word
+                            (string-append "rebind ok level=" level " enabled=" (if enabled "true" "false"))
+                            (as-int (current-time-ms))))))))))
+      (catch (e)
+        (rules:install-raw! old)
+        (error (if (string? e) e "rule update failed"))))))
