@@ -1,0 +1,215 @@
+; 通话中的工单草稿。final 片段增量抽取，通话结束再生成一版，人工确认后不再覆盖。
+(require "lib/db")
+(require "lib/util")
+(require "lib/ticket/config")
+(require "lib/ticket/engine")
+(require "lib/ticket/extract")
+(require "lib/ticket/slot_rule")
+
+(define (draft-member? s xs)
+  (and (pair? xs)
+       (or (string=? s (car xs))
+           (draft-member? s (cdr xs)))))
+
+(define (prior-map rows)
+  (let ((h (hash)))
+    (let loop ((rs rows))
+      (if (null? rs)
+          h
+          (begin
+            (hash-set! h (list-ref (car rs) 0)
+                       (hash "field_key" (list-ref (car rs) 0)
+                             "label" (list-ref (car rs) 1)
+                             "value" (list-ref (car rs) 2)
+                             "source" (list-ref (car rs) 3)
+                             "confidence" (list-ref (car rs) 4)
+                             "low_confidence" (list-ref (car rs) 5)
+                             "anchor_index" (list-ref (car rs) 6)))
+            (loop (cdr rs)))))))
+
+(define (segment-hash r)
+  (hash "segment_index" (list-ref r 0) "speaker" (list-ref r 1) "text" (list-ref r 2)))
+
+(define (alert-hash r)
+  (hash "anchor_index" (list-ref r 0) "word" (list-ref r 1)))
+
+(define (generated-keys fields)
+  (let loop ((fs fields) (acc (list)))
+    (if (null? fs)
+        acc
+        (loop (cdr fs) (cons (hash-ref (car fs) "field_key") acc)))))
+
+(define (upsert-field! c tenant call field)
+  (if (string=? (hash-ref field "source" "") "user")
+      #f
+      (db:exec c
+        "INSERT INTO ticket_draft_fields (tenant_id, call_id, field_key, label, value, source, confidence, low_confidence, anchor_index) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (tenant_id, call_id, field_key) DO UPDATE SET label = EXCLUDED.label, value = EXCLUDED.value, source = EXCLUDED.source, confidence = EXCLUDED.confidence, low_confidence = EXCLUDED.low_confidence, anchor_index = EXCLUDED.anchor_index WHERE ticket_draft_fields.source <> 'user'"
+        (list tenant call (hash-ref field "field_key") (hash-ref field "label")
+              (hash-ref field "value") (hash-ref field "source")
+              (hash-ref field "confidence") (hash-ref field "low_confidence")
+              (hash-ref field "anchor_index")))))
+
+(define (drop-stale! c tenant call keys)
+  (let ((rows (db:all c "SELECT field_key FROM ticket_draft_fields WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
+    (let loop ((rs rows))
+      (if (null? rs)
+          #t
+          (begin
+            (if (draft-member? (list-ref (car rs) 0) keys)
+                #f
+                (db:exec c "DELETE FROM ticket_draft_fields WHERE tenant_id = $1 AND call_id = $2 AND field_key = $3" (list tenant call (list-ref (car rs) 0))))
+            (loop (cdr rs)))))))
+
+(define (ticket:refresh! c tenant call)
+  (let ((view (ticket:runtime tenant))
+        (sess (db:value c "SELECT state FROM call_sessions WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
+    (if (or (not view) (not (string? sess)))
+        #t
+        (let ((draft-state (db:value c "SELECT state FROM ticket_drafts WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
+          (if (and (string? draft-state) (string=? draft-state "confirmed"))
+              #t
+              (let* ((segments (map segment-hash
+                                    (db:all c "SELECT segment_index, speaker, body FROM transcript_segments WHERE tenant_id = $1 AND call_id = $2 AND is_final ORDER BY segment_index" (list tenant call))))
+                     (alerts (map alert-hash
+                                  (db:all c "SELECT anchor_index, word FROM alerts WHERE tenant_id = $1 AND call_id = $2 ORDER BY id" (list tenant call))))
+                     (prior (prior-map
+                              (db:all c "SELECT field_key, label, value, source, confidence, low_confidence, anchor_index FROM ticket_draft_fields WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
+                     (fields (ticket:generate (hash-ref view "engine")
+                                              (hash "template" view "segments" segments "alerts" alerts "prior" prior)))
+                     (state (if (string=? sess "closed") "ready" "draft")))
+                (db:exec c
+                  "INSERT INTO ticket_drafts (tenant_id, call_id, template_key, state, engine, updated_at_ms, confirmed_at_ms) VALUES ($1, $2, $3, $4, $5, $6, 0) ON CONFLICT (tenant_id, call_id) DO UPDATE SET template_key = EXCLUDED.template_key, state = EXCLUDED.state, engine = EXCLUDED.engine, updated_at_ms = EXCLUDED.updated_at_ms"
+                  (list tenant call (hash-ref view "key") state (hash-ref view "engine") (as-int (current-time-ms))))
+                (let loop ((fs fields))
+                  (if (null? fs)
+                      (drop-stale! c tenant call (generated-keys fields))
+                      (begin (upsert-field! c tenant call (car fs)) (loop (cdr fs)))))))))))
+
+(define (row-map rows)
+  (let ((h (hash)))
+    (let loop ((rs rows))
+      (if (null? rs)
+          h
+          (begin
+            (hash-set! h (list-ref (car rs) 0) (car rs))
+            (loop (cdr rs)))))))
+
+(define (blank-out field)
+  (hash "field_key" (hash-ref field "field_key")
+        "label" (hash-ref field "label")
+        "field_type" (hash-ref field "field_type")
+        "required" (hash-ref field "required" #f)
+        "enum_values" (hash-ref field "enum_values" (list))
+        "value" ""
+        "source" ""
+        "confidence" 0
+        "low_confidence" #f
+        "anchor_index" -1))
+
+(define (stored-out field row)
+  (hash "field_key" (hash-ref field "field_key")
+        "label" (hash-ref field "label")
+        "field_type" (hash-ref field "field_type")
+        "required" (hash-ref field "required" #f)
+        "enum_values" (hash-ref field "enum_values" (list))
+        "value" (list-ref row 1)
+        "source" (list-ref row 2)
+        "confidence" (list-ref row 3)
+        "low_confidence" (list-ref row 4)
+        "anchor_index" (list-ref row 5)))
+
+(define (missing-keys fields)
+  (let loop ((fs fields) (acc (list)))
+    (if (null? fs)
+        (reverse acc)
+        (let ((f (car fs)))
+          (if (and (hash-ref f "required" #f)
+                   (not (string=? (hash-ref f "source" "") "skip"))
+                   (string=? (hash-ref f "value" "") ""))
+              (loop (cdr fs) (cons (hash-ref f "field_key") acc))
+              (loop (cdr fs) acc))))))
+
+(define (ticket:present c tenant call)
+  (let ((sess (db:one c "SELECT state FROM call_sessions WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
+    (if (not sess)
+        #f
+        (let ((view (ticket:runtime tenant)))
+          (if (not view)
+              (hash "call_id" call "state" "none" "template_key" "" "engine" ""
+                    "updated_at_ms" 0 "confirmed_at_ms" 0
+                    "fields" (list) "missing_required" (list))
+              (let ((header (db:one c "SELECT state, template_key, engine, updated_at_ms, confirmed_at_ms FROM ticket_drafts WHERE tenant_id = $1 AND call_id = $2" (list tenant call)))
+                    (stored (row-map (db:all c "SELECT field_key, value, source, confidence, low_confidence, anchor_index FROM ticket_draft_fields WHERE tenant_id = $1 AND call_id = $2" (list tenant call)))))
+                (let ((fields (map (lambda (field)
+                                     (let ((row (hash-ref stored (hash-ref field "field_key") #f)))
+                                       (if row (stored-out field row) (blank-out field))))
+                                   (hash-ref view "fields" (list)))))
+                  (hash "call_id" call
+                        "state" (if header (list-ref header 0) "none")
+                        "template_key" (if header (list-ref header 1) (hash-ref view "key"))
+                        "template_name" (hash-ref view "name")
+                        "engine" (if header (list-ref header 2) (hash-ref view "engine"))
+                        "updated_at_ms" (if header (list-ref header 3) 0)
+                        "confirmed_at_ms" (if header (list-ref header 4) 0)
+                        "call_state" (list-ref sess 0)
+                        "fields" fields
+                        "missing_required" (missing-keys fields)))))))))
+
+(define (value-ok? field value)
+  (let ((enums (hash-ref field "enum_values" (list)))
+        (type (hash-ref field "field_type" "text")))
+    (or (string=? value "")
+        (null? enums)
+        (if (string=? type "multiselect")
+            (let loop ((parts (slot:split-bar (string-replace value "," "|"))))
+              (or (null? parts)
+                  (and (draft-member? (car parts) enums) (loop (cdr parts)))))
+            (draft-member? value enums)))))
+
+(define (find-out fields key)
+  (let loop ((fs fields))
+    (cond ((null? fs) #f)
+          ((string=? (hash-ref (car fs) "field_key") key) (car fs))
+          (else (loop (cdr fs))))))
+
+(define (ticket:edit! pool tenant call key value)
+  (db:with pool
+    (lambda (c)
+      (db:transaction c
+        (lambda ()
+          (let ((body (ticket:present c tenant call)))
+            (cond ((not body) (cons 404 "没有这通通话"))
+                  ((string=? (hash-ref body "state") "none") (cons 404 "还没有工单草稿"))
+                  ((string=? (hash-ref body "state") "confirmed") (cons 409 "工单已确认"))
+                  ((not (string? value)) (cons 400 "value 不合法"))
+                  (else
+                   (let ((field (ticket:field-def tenant (hash-ref body "template_key") key)))
+                     (cond ((not field) (cons 400 "没有这个字段"))
+                           ((> (string-length value) (hash-ref field "max_length" 200)) (cons 400 "超过字段长度"))
+                           ((not (value-ok? field value)) (cons 400 "不在枚举值域内"))
+                           (else
+                            (db:exec c
+                              "INSERT INTO ticket_draft_fields (tenant_id, call_id, field_key, label, value, source, confidence, low_confidence, anchor_index) VALUES ($1, $2, $3, $4, $5, 'user', 100, FALSE, -1) ON CONFLICT (tenant_id, call_id, field_key) DO UPDATE SET label = EXCLUDED.label, value = EXCLUDED.value, source = 'user', confidence = 100, low_confidence = FALSE, anchor_index = -1"
+                              (list tenant call key (hash-ref field "label") value))
+                            (db:exec c
+                              "UPDATE ticket_drafts SET updated_at_ms = $3 WHERE tenant_id = $1 AND call_id = $2"
+                              (list tenant call (as-int (current-time-ms))))
+                            (cons 200 (ticket:present c tenant call)))))))))))))
+
+(define (ticket:confirm! pool tenant call)
+  (db:with pool
+    (lambda (c)
+      (db:transaction c
+        (lambda ()
+          (let ((body (ticket:present c tenant call)))
+            (cond ((not body) (cons 404 "没有这通通话"))
+                  ((string=? (hash-ref body "state") "none") (cons 404 "还没有工单草稿"))
+                  ((string=? (hash-ref body "state") "confirmed") (cons 200 body))
+                  ((not (string=? (hash-ref body "call_state") "closed")) (cons 409 "通话未结束"))
+                  ((pair? (hash-ref body "missing_required" (list))) (cons 400 "必填未填"))
+                  (else
+                   (let ((now (as-int (current-time-ms))))
+                     (db:exec c
+                       "UPDATE ticket_drafts SET state = 'confirmed', confirmed_at_ms = $3, updated_at_ms = $3 WHERE tenant_id = $1 AND call_id = $2"
+                       (list tenant call now))
+                     (cons 200 (ticket:present c tenant call)))))))))))

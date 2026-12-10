@@ -1,2 +1,10 @@
-; 后续阶段：词槽规则工单。项目版不启用。
-(define (ticket:ready?) #f)
+; 词槽规则工单。引擎可插拔，这一版只注册 slot-rule。
+(require "lib/ticket/engine")
+(require "lib/ticket/extract")
+(require "lib/ticket/slot_rule")
+(require "lib/ticket/initgen")
+(require "lib/ticket/config")
+(require "lib/ticket/draft")
+(require "lib/ticket/http")
+
+(define (ticket:ready?) #t)

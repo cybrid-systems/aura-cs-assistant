@@ -4,6 +4,7 @@
 (require "lib/util")
 (require "lib/intake")
 (require "lib/rules/engine")
+(require "lib/ticket/http")
 
 (define *pool* #f)
 (define *page* "")
@@ -87,6 +88,8 @@
 (define (with-arrays view)
   (hash-set! view "segments" (json-array (hash-ref view "segments")))
   (hash-set! view "alerts" (json-array (hash-ref view "alerts")))
+  (let ((ticket (hash-ref view "ticket" #f)))
+    (if (hash? ticket) (ticket:ready-body ticket) #f))
   view)
 
 ; 把请求里的字符串复制出来。处理函数会 fiber:sleep，原字符串跨过这次挂起后不能再拿去查库。
@@ -166,5 +169,7 @@
     (webhook:route! server "/api/v1/rules" (list "GET") (guard h-rules-get))
     (webhook:route! server "/api/v1/rules/upsert" (list "POST") (guard h-rules-post))
     (webhook:route! server "/api/v1/rules/audit" (list "GET") (guard h-audit))
+    (ticket:http-bind! pool)
+    (ticket:install-routes! server guard)
     (webhook:start! server)
     server))

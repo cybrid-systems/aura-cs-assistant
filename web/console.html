@@ -11,12 +11,13 @@
     header { display: flex; justify-content: space-between; gap: 16px; align-items: center; padding: 16px 20px; background: #16324f; color: #fff; }
     header h1 { margin: 0; font-size: 18px; font-weight: 650; }
     header p { margin: 2px 0 0; color: #c5d4e4; font-size: 13px; }
-    main { display: grid; grid-template-columns: 280px 1fr 320px; gap: 16px; padding: 16px; }
+    main { display: grid; grid-template-columns: 280px 1fr 380px; gap: 16px; padding: 16px; }
     section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; min-height: 70vh; }
     h2 { margin: 0 0 12px; font-size: 14px; letter-spacing: .04em; color: var(--muted); }
     label { display: block; margin: 10px 0 4px; font-size: 12px; color: var(--muted); }
     input { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
     button { margin-top: 12px; padding: 8px 12px; border: 0; border-radius: 8px; background: #16324f; color: #fff; font: inherit; cursor: pointer; }
+    button:disabled { opacity: .45; cursor: default; }
     button.ghost { background: #e8eef6; color: var(--ink); }
     .status { margin-top: 10px; color: var(--muted); font-size: 13px; }
     .line { margin: 0 0 10px; padding: 8px 10px; border-radius: 10px; }
@@ -30,6 +31,18 @@
     .alert b { display: block; }
     .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
     .chip { padding: 2px 8px; border-radius: 999px; background: #fff4e8; color: #9a4d0f; font-size: 12px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+    .tabs button { margin-top: 0; background: #e8eef6; color: var(--ink); }
+    .tabs button.on { background: #16324f; color: #fff; }
+    .field { margin: 0 0 12px; }
+    .field .meta { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
+    .field input, .field select, .field textarea { width: 100%; margin-top: 4px; }
+    .field textarea { min-height: 72px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+    .field.low input, .field.low select, .field.low textarea { border-color: var(--urgent); background: #fff5f5; }
+    .field .anchor { color: #16324f; cursor: pointer; }
+    .ticket-bar { display: flex; gap: 8px; }
+    .ticket-bar button { margin-top: 0; }
+    .ticket-note { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
     @media (max-width: 960px) { main { grid-template-columns: 1fr; } section { min-height: 0; } }
   </style>
 </head>
@@ -37,7 +50,7 @@
   <header>
     <div>
       <h1>坐席助手</h1>
-      <p>实时转写与敏感词提醒</p>
+      <p>实时转写、敏感词提醒与工单预填</p>
     </div>
     <div id="call-state">未连接</div>
   </header>
@@ -62,18 +75,25 @@
       <div id="transcript"></div>
     </section>
     <section>
-      <h2>告警</h2>
+      <div class="tabs">
+        <button id="tab-alerts" class="on" type="button">告警</button>
+        <button id="tab-ticket" type="button">工单</button>
+      </div>
       <div id="alerts"></div>
+      <div id="ticket" hidden></div>
     </section>
   </main>
   <script>
     const stateNames = { active: "通话中", closed: "已结束" };
     const speakerNames = { customer: "客户", agent: "坐席" };
     const levelNames = { important: "重要", hint: "提示", urgent: "紧急" };
+    const ticketStates = { none: "尚未生成", draft: "预填中", ready: "待确认", confirmed: "已确认" };
+    const sourceNames = { slot: "词槽", user: "人工", skip: "不填充" };
     let running = false;
     let afterSeg = -1;
     let afterAlert = 0;
     let generation = 0;
+    let activeCall = "";
 
     function token() { return document.getElementById("token").value.trim(); }
     function callId() { return document.getElementById("call").value.trim(); }
@@ -115,6 +135,141 @@
       });
     }
 
+    function showTab(name) {
+      document.getElementById("alerts").hidden = name !== "alerts";
+      document.getElementById("ticket").hidden = name !== "ticket";
+      document.getElementById("tab-alerts").classList.toggle("on", name === "alerts");
+      document.getElementById("tab-ticket").classList.toggle("on", name === "ticket");
+    }
+
+    function scrollToSegment(index) {
+      const target = document.getElementById("seg-" + index);
+      if (!target) return;
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.classList.add("hit");
+    }
+
+    function renderTicket(ticket) {
+      const box = document.getElementById("ticket");
+      if (!ticket) { box.textContent = ""; return; }
+      const active = document.activeElement;
+      if (active && box.contains(active) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")) return;
+      box.textContent = "";
+      const head = document.createElement("div");
+      head.className = "ticket-note";
+      const bits = [ticketStates[ticket.state] || ticket.state || "尚未生成"];
+      if (ticket.template_name) bits.push(ticket.template_name);
+      if (ticket.engine) bits.push(ticket.engine);
+      head.textContent = bits.join(" · ");
+      box.appendChild(head);
+      (ticket.fields || []).forEach((field) => {
+        const wrap = document.createElement("div");
+        wrap.className = "field" + (field.low_confidence ? " low" : "");
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        const name = document.createElement("span");
+        name.textContent = (field.required ? "* " : "") + (field.label || field.field_key);
+        const badge = document.createElement("span");
+        const bits2 = [];
+        if (sourceNames[field.source]) bits2.push(sourceNames[field.source]);
+        if (field.confidence) bits2.push(String(field.confidence));
+        if (field.low_confidence) bits2.push("低置信");
+        badge.textContent = bits2.join(" · ");
+        meta.appendChild(name);
+        meta.appendChild(badge);
+        wrap.appendChild(meta);
+        const enums = field.enum_values || [];
+        const input = enums.length && field.field_type !== "text"
+          ? document.createElement("select")
+          : (field.field_key === "summary" ? document.createElement("textarea") : document.createElement("input"));
+        if (input.tagName === "SELECT") {
+          const blank = document.createElement("option");
+          blank.value = "";
+          blank.textContent = "未填";
+          input.appendChild(blank);
+          enums.forEach((item) => {
+            const option = document.createElement("option");
+            option.value = item;
+            option.textContent = item;
+            input.appendChild(option);
+          });
+          if (field.value && !enums.includes(field.value)) {
+            const extra = document.createElement("option");
+            extra.value = field.value;
+            extra.textContent = field.value;
+            input.appendChild(extra);
+          }
+        }
+        input.value = field.value || "";
+        input.dataset.key = field.field_key;
+        input.dataset.orig = field.value || "";
+        input.disabled = ticket.state === "confirmed";
+        wrap.appendChild(input);
+        if (field.anchor_index >= 0) {
+          const link = document.createElement("div");
+          link.className = "anchor";
+          link.textContent = "来自第 " + field.anchor_index + " 句";
+          link.addEventListener("click", () => scrollToSegment(field.anchor_index));
+          wrap.appendChild(link);
+        }
+        box.appendChild(wrap);
+      });
+      const bar = document.createElement("div");
+      bar.className = "ticket-bar";
+      const save = document.createElement("button");
+      save.type = "button";
+      save.textContent = "保存修改";
+      save.disabled = ticket.state === "confirmed" || ticket.state === "none";
+      save.addEventListener("click", saveTicket);
+      const confirm = document.createElement("button");
+      confirm.type = "button";
+      confirm.className = "ghost";
+      confirm.textContent = "确认工单";
+      confirm.disabled = ticket.state !== "ready";
+      confirm.addEventListener("click", confirmTicket);
+      bar.appendChild(save);
+      bar.appendChild(confirm);
+      box.appendChild(bar);
+      const missing = ticket.missing_required || [];
+      if (missing.length && ticket.state !== "confirmed") {
+        const note = document.createElement("div");
+        note.className = "ticket-note";
+        note.textContent = "待补必填：" + missing.join("、");
+        box.appendChild(note);
+      }
+    }
+
+    async function saveTicket() {
+      const changes = [...document.querySelectorAll("#ticket [data-key]")]
+        .filter((node) => node.value !== node.dataset.orig)
+        .map((node) => ({ key: node.dataset.key, value: node.value }));
+      if (!changes.length) { setStatus("没有修改"); return; }
+      let last = null;
+      for (const change of changes) {
+        const res = await fetch("/api/v1/ticket/field", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + token(), "Content-Type": "application/json" },
+          body: JSON.stringify({ call_id: activeCall || callId(), field_key: change.key, value: change.value })
+        });
+        if (!res.ok) { setStatus("工单保存失败"); return; }
+        last = await res.json();
+      }
+      if (last) renderTicket(last);
+      setStatus("工单已保存");
+    }
+
+    async function confirmTicket() {
+      const res = await fetch("/api/v1/ticket/confirm", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token(), "Content-Type": "application/json" },
+        body: JSON.stringify({ call_id: activeCall || callId() })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { setStatus(data.error || "确认失败"); return; }
+      renderTicket(data);
+      setStatus("工单已确认");
+    }
+
     async function loadRules() {
       const res = await fetch("/api/v1/rules", { headers: { Authorization: "Bearer " + token() } });
       if (!res.ok) return;
@@ -149,6 +304,7 @@
         document.getElementById("call-state").textContent = stateNames[data.state] || data.state;
         appendSegments(data.segments || []);
         appendAlerts(data.alerts || []);
+        if (data.ticket) renderTicket(data.ticket);
         if (data.state === "closed") {
           running = false;
           setStatus("通话已结束");
@@ -168,8 +324,10 @@
       running = true;
       afterSeg = -1;
       afterAlert = 0;
+      activeCall = callId();
       document.getElementById("transcript").textContent = "";
       document.getElementById("alerts").textContent = "";
+      document.getElementById("ticket").textContent = "";
       setStatus("正在连接");
       loadRules();
       poll(generation);
@@ -179,6 +337,8 @@
       generation += 1;
       setStatus("已停止");
     });
+    document.getElementById("tab-alerts").addEventListener("click", () => showTab("alerts"));
+    document.getElementById("tab-ticket").addEventListener("click", () => showTab("ticket"));
     document.getElementById("add").addEventListener("click", async () => {
       const word = document.getElementById("word").value.trim();
       if (!word) return;
