@@ -1,0 +1,135 @@
+; 词槽抽取、纯词槽引擎和映射初始化。不连数据库。
+(require "lib/ticket/extract")
+(require "lib/ticket/slot_rule")
+(require "lib/ticket/initgen")
+(require "lib/util")
+
+(define (show name value)
+  (display name)
+  (display " ")
+  (display (if (string? value) value (if value "1" "0")))
+  (newline))
+
+(define (find-field rows key)
+  (let loop ((xs rows))
+    (cond ((null? xs) #f)
+          ((string=? (hash-ref (car xs) "field_key") key) (car xs))
+          (else (loop (cdr xs))))))
+
+(show "phone" (slot:extract "regex" "(1[3-9][0-9]{9})" "手机号是13800138000，请回电"))
+(show "order" (slot:extract "regex" "(OD[0-9]{12})" "订单号是OD202612100001。"))
+(show "name" (slot:extract "regex" "after:我姓:1" "我姓陈，手机号稍后给"))
+(show "called" (slot:extract "regex" "after:我叫:4" "我叫王小明，你好"))
+(show "addr" (slot:extract "regex" "after:地址在,住在:32" "地址在杭州市西湖区文三路1号。"))
+(show "model" (slot:extract "keyword" "KF-72|KF-72LW" "型号是KF-72LW"))
+(show "dict" (slot:extract "dictionary" "西湖=西湖|西湖区=西湖区" "人在西湖区旁边"))
+(show "bound" (slot:extract "regex" "(1[3-9][0-9]{9})" "编号1380013800019"))
+(define multi (slot:dictionary-all "安装=安装|咨询=咨询" "要安装，也咨询"))
+(show "multi" (if (and (pair? multi) (string=? (car multi) "安装") (string=? (cadr multi) "咨询")) "安装,咨询" "bad"))
+
+(define segments
+  (list (hash "segment_index" 0 "speaker" "agent" "text" "您好，请问需要什么帮助？")
+        (hash "segment_index" 1 "speaker" "customer" "text" "我姓陈，手机号是13800138000，订单号是OD202612100001。")
+        (hash "segment_index" 2 "speaker" "customer" "text" "型号是KF-72LW，地址在杭州市西湖区文三路1号。")
+        (hash "segment_index" 3 "speaker" "customer" "text" "空调不制冷，我要投诉。要安装，也咨询。其他问题。")))
+
+(define (fld key label type required policy enums)
+  (hash "field_key" key "label" label "field_type" type "required" required
+        "fill_policy" policy "enum_values" enums "max_length" 400))
+
+(define template
+  (hash "summary" "{first} {alerts} {slots}"
+        "fields" (list (fld "customer_name" "客户姓名" "text" #t "slot" (list))
+                       (fld "phone" "手机号" "text" #t "slot" (list))
+                       (fld "order_no" "订单号" "text" #f "slot" (list))
+                       (fld "model" "产品型号" "text" #f "slot" (list))
+                       (fld "address" "联系地址" "text" #f "slot" (list))
+                       (fld "issue" "问题类型" "select" #t "slot" (list "制冷故障" "安装" "咨询"))
+                       (fld "tags" "标签" "multiselect" #f "slot" (list "安装" "咨询"))
+                       (fld "bad" "坏枚举" "select" #f "slot" (list "制冷故障"))
+                       (fld "summary" "诉求摘要" "text" #f "summary" (list)))
+        "slots" (hash "customer_name" (hash "extractor" "regex" "pattern" "after:我姓:1")
+                      "phone" (hash "extractor" "regex" "pattern" "(1[3-9][0-9]{9})")
+                      "order_no" (hash "extractor" "regex" "pattern" "(OD[0-9]{12})")
+                      "model" (hash "extractor" "keyword" "pattern" "KF-72|KF-72LW")
+                      "address" (hash "extractor" "regex" "pattern" "after:地址在,住在:32")
+                      "issue" (hash "extractor" "dictionary" "pattern" "不制冷=制冷故障|安装=安装|咨询=咨询")
+                      "tags" (hash "extractor" "dictionary" "pattern" "安装=安装|咨询=咨询")
+                      "bad" (hash "extractor" "dictionary" "pattern" "其他=其他"))
+        "maps" (hash "customer_name" "customer_name" "phone" "phone" "order_no" "order_no"
+                     "model" "model" "address" "address" "issue" "issue" "tags" "tags" "bad" "bad")))
+
+(define out
+  (ticket:generate "slot-rule"
+                   (hash "template" template "segments" segments
+                         "alerts" (list (hash "anchor_index" 3 "word" "投诉"))
+                         "prior" (hash))))
+
+(define (line key)
+  (let ((f (find-field out key)))
+    (string-append (hash-ref f "value") " " (hash-ref f "source") " "
+                   (number->string (hash-ref f "confidence")) " "
+                   (if (hash-ref f "low_confidence") "1" "0"))))
+
+(show "f-name" (line "customer_name"))
+(show "f-phone" (line "phone"))
+(show "f-order" (line "order_no"))
+(show "f-model" (line "model"))
+(show "f-addr" (line "address"))
+(show "f-issue" (line "issue"))
+(show "f-tags" (line "tags"))
+(show "f-bad" (line "bad"))
+(let ((summary (find-field out "summary")))
+  (show "f-summary-has" (and (string-contains? (hash-ref summary "value") "陈")
+                             (string-contains? (hash-ref summary "value") "投诉")
+                             (string-contains? (hash-ref summary "value") "客户姓名=陈")))
+  (show "f-summary-low" (if (hash-ref summary "low_confidence") "1" "0")))
+
+(define kept
+  (ticket:generate "slot-rule"
+                   (hash "template" template "segments" segments "alerts" (list)
+                         "prior" (hash "customer_name"
+                                       (hash "field_key" "customer_name" "value" "陈先生"
+                                             "source" "user" "confidence" 100 "anchor_index" 1)))))
+(show "user" (string-append (hash-ref (find-field kept "customer_name") "value") " "
+                            (hash-ref (find-field kept "customer_name") "source")))
+
+(ticket:register-engine! "probe" (lambda (ctx) "probe-ok"))
+(show "probe" (ticket:generate "probe" (hash)))
+(show "unknown" (let ((err (try (ticket:generate "cloud-llm" (hash)) (catch (e) e))))
+                  (and (string? err) (string-contains? err "未知"))))
+
+(define proposal
+  (ticket:propose
+    (hash "template_key" "trial"
+          "name" "试用"
+          "fields" (list (hash "field_key" "phone" "label" "手机号" "field_type" "text" "required" #t)
+                         (hash "field_key" "mystery" "label" "内部代号" "field_type" "text")
+                         (hash "field_key" "issue" "label" "问题类型" "field_type" "select"
+                               "enum_values" (list "制冷故障" "安装" "咨询"))
+                         (hash "field_key" "idno" "label" "身份证号" "field_type" "text")
+                         (hash "field_key" "summary" "label" "诉求摘要" "field_type" "text")
+                         (hash "field_key" "py" "label" "dianhua" "field_type" "text")
+                         (hash "field_key" "model" "label" "产品型号" "field_type" "text"))
+          "samples" (list "我的手机号是13800138000，空调不制冷"))))
+
+(define props (hash-ref proposal "fields"))
+(define (prop key part)
+  (let ((f (find-field props key)))
+    (cond ((string=? part "status") (hash-ref f "status"))
+          ((string=? part "kind") (hash-ref f "extractor"))
+          ((string=? part "policy") (hash-ref f "fill_policy"))
+          ((string=? part "hit") (if (string-contains? (hash-ref f "reason") "样例命中") "1" "0"))
+          ((string=? part "syn") (if (string-contains? (hash-ref f "pattern") "不制冷=制冷故障") "1" "0"))
+          (else ""))))
+
+(show "p-phone" (string-append (prop "phone" "status") " " (prop "phone" "kind") " " (prop "phone" "hit")))
+(show "p-mystery" (prop "mystery" "status"))
+(show "p-issue" (string-append (prop "issue" "status") " " (prop "issue" "kind") " " (prop "issue" "syn")))
+(show "p-id" (string-append (prop "idno" "policy") " " (prop "idno" "status")))
+(show "p-sum" (string-append (prop "summary" "policy") " " (prop "summary" "status")))
+(show "p-py" (string-append (prop "py" "status") " " (prop "py" "kind")))
+(show "p-model" (prop "model" "status"))
+(show "p-engine" (hash-ref proposal "engine"))
+(display "ticket ok")
+(newline)

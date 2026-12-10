@@ -1,0 +1,491 @@
+; 工单模板、字段和词槽存在 PostgreSQL。变更时整表渲染成 define，用 rebind 换上，并写审计。
+(require "lib/db")
+(require "lib/util")
+(require "lib/ticket/extract")
+(require "lib/ticket/engine")
+
+(define *ticket-src* "(define (ticket-config)\n  (list))")
+
+; 配置渲染成一条字符串再 rebind。嵌套字面量一大，后续 mutate 会被拒绝
+; （security-schedule:commit-not-ready），两个租户的词槽表就会踩中。
+(define (flag b) (if b "1" "0"))
+
+(define (plain s) (if (string? s) s ""))
+
+(define (cells xs)
+  (let loop ((ys xs) (acc ""))
+    (if (null? ys)
+        acc
+        (loop (cdr ys) (if (string=? acc "") (car ys) (string-append acc "\t" (car ys)))))))
+
+(define (blob-lines rows render)
+  (let loop ((rs rows) (acc ""))
+    (if (null? rs)
+        acc
+        (loop (cdr rs) (string-append acc (render (car rs)) "\n")))))
+
+(define (render-template r)
+  (cells (list "T" (plain (list-ref r 0)) (plain (list-ref r 1)) (plain (list-ref r 2))
+               (plain (list-ref r 3)) (plain (list-ref r 4))
+               (flag (list-ref r 5)) (flag (list-ref r 6))
+               (number->string (as-int (list-ref r 7))))))
+
+(define (render-field r)
+  (cells (list "F" (plain (list-ref r 0)) (plain (list-ref r 1)) (plain (list-ref r 2))
+               (plain (list-ref r 3)) (plain (list-ref r 4)) (flag (list-ref r 5))
+               (plain (list-ref r 6)) (plain (list-ref r 7))
+               (number->string (as-int (list-ref r 8))) (number->string (as-int (list-ref r 9))))))
+
+(define (render-slot r)
+  (cells (list "S" (plain (list-ref r 0)) (plain (list-ref r 1)) (plain (list-ref r 2))
+               (plain (list-ref r 3)) (plain (list-ref r 4)) (flag (list-ref r 5)))))
+
+(define (render-map r)
+  (cells (list "M" (plain (list-ref r 0)) (plain (list-ref r 1))
+               (plain (list-ref r 2)) (plain (list-ref r 3)))))
+
+(define (embed-blob blob)
+  (string-replace (aura-escape blob) "\n" "\\n"))
+
+(define (ticket:source-from c)
+  (let ((blob (string-append
+                (blob-lines (db:all c "SELECT tenant_id, template_key, name, engine, summary_template, is_default, enabled, version FROM ticket_templates ORDER BY tenant_id, template_key" (list)) render-template)
+                (blob-lines (db:all c "SELECT tenant_id, template_key, field_key, label, field_type, required, enum_values, fill_policy, sort_order, max_length FROM ticket_fields ORDER BY tenant_id, template_key, sort_order, field_key" (list)) render-field)
+                (blob-lines (db:all c "SELECT tenant_id, slot_key, label, extractor, pattern, enabled FROM ticket_slots ORDER BY tenant_id, slot_key" (list)) render-slot)
+                (blob-lines (db:all c "SELECT tenant_id, template_key, field_key, slot_key FROM ticket_mappings ORDER BY tenant_id, template_key, field_key" (list)) render-map))))
+    (string-append "(define (ticket-config) \"" (embed-blob blob) "\")")))
+
+(define (parse-num s)
+  (let ((n (string->number s)))
+    (if (number? n) (as-int n) 0)))
+
+(define (parse-t c)
+  (list (list-ref c 1) (list-ref c 2) (list-ref c 3) (list-ref c 4) (list-ref c 5)
+        (string=? (list-ref c 6) "1") (string=? (list-ref c 7) "1") (parse-num (list-ref c 8))))
+
+(define (parse-f c)
+  (list (list-ref c 1) (list-ref c 2) (list-ref c 3) (list-ref c 4) (list-ref c 5)
+        (string=? (list-ref c 6) "1") (list-ref c 7) (list-ref c 8)
+        (parse-num (list-ref c 9)) (parse-num (list-ref c 10))))
+
+(define (parse-s c)
+  (list (list-ref c 1) (list-ref c 2) (list-ref c 3) (list-ref c 4) (list-ref c 5)
+        (string=? (list-ref c 6) "1")))
+
+(define (parse-m c)
+  (list (list-ref c 1) (list-ref c 2) (list-ref c 3) (list-ref c 4)))
+
+(define (parse-blob raw)
+  (let loop ((lines (if (string=? raw "") (list) (string-split raw "\n")))
+             (ts (list)) (fs (list)) (ss (list)) (ms (list)))
+    (if (null? lines)
+        (list (reverse ts) (reverse fs) (reverse ss) (reverse ms))
+        (let ((line (car lines)))
+          (if (string=? line "")
+              (loop (cdr lines) ts fs ss ms)
+              (let ((c (string-split line "\t")))
+                (cond ((and (pair? c) (string=? (car c) "T") (>= (length c) 9))
+                       (loop (cdr lines) (cons (parse-t c) ts) fs ss ms))
+                      ((and (pair? c) (string=? (car c) "F") (>= (length c) 11))
+                       (loop (cdr lines) ts (cons (parse-f c) fs) ss ms))
+                      ((and (pair? c) (string=? (car c) "S") (>= (length c) 7))
+                       (loop (cdr lines) ts fs (cons (parse-s c) ss) ms))
+                      ((and (pair? c) (string=? (car c) "M") (>= (length c) 5))
+                       (loop (cdr lines) ts fs ss (cons (parse-m c) ms)))
+                      (else (loop (cdr lines) ts fs ss ms)))))))))
+
+(define (ticket:install-raw! src)
+  (if (not (string? src))
+      #f
+      (let ((ok (mutate :rebind "ticket-config" src "ticket")))
+        (if (equal? ok #t)
+            (begin (set! *ticket-src* src) #t)
+            #f))))
+
+(define (ticket:boot!)
+  (let ((src (read-file "lib/ticket/live.aura")))
+    (if (or (not (string? src)) (string=? src ""))
+        (error "ticket: 缺少 lib/ticket/live.aura")
+        (if (not (set-code src))
+            (error "ticket: set-code 失败")
+            (begin (eval-current) #t)))))
+
+(define (ticket:reload! pool)
+  (ticket:install-raw! (db:with pool (lambda (c) (ticket:source-from c)))))
+
+(define (cfg-rows)
+  (let ((cfg (ticket-config)))
+    (if (string? cfg) (parse-blob cfg) #f)))
+
+(define (pick-template tenant rows)
+  (let loop ((rs rows) (fallback #f) (chosen #f))
+    (if (null? rs)
+        (if chosen chosen fallback)
+        (let ((r (car rs)))
+          (if (or (not (string=? (list-ref r 0) tenant)) (not (list-ref r 6)))
+              (loop (cdr rs) fallback chosen)
+              (if (list-ref r 5)
+                  (loop (cdr rs) (if fallback fallback r) (if chosen chosen r))
+                  (loop (cdr rs) (if fallback fallback r) chosen)))))))
+
+(define (slots-hash tenant rows)
+  (let ((h (hash)))
+    (let loop ((rs rows))
+      (if (null? rs)
+          h
+          (begin
+            (let ((r (car rs)))
+              (if (and (string=? (list-ref r 0) tenant) (list-ref r 5))
+                  (hash-set! h (list-ref r 1)
+                             (hash "label" (list-ref r 2)
+                                   "extractor" (list-ref r 3)
+                                   "pattern" (list-ref r 4)))
+                  #f))
+            (loop (cdr rs)))))))
+
+(define (maps-hash tenant template rows)
+  (let ((h (hash)))
+    (let loop ((rs rows))
+      (if (null? rs)
+          h
+          (begin
+            (let ((r (car rs)))
+              (if (and (string=? (list-ref r 0) tenant) (string=? (list-ref r 1) template))
+                  (hash-set! h (list-ref r 2) (list-ref r 3))
+                  #f))
+            (loop (cdr rs)))))))
+
+(define (field-hash r)
+  (hash "template_key" (list-ref r 1)
+        "field_key" (list-ref r 2)
+        "label" (list-ref r 3)
+        "field_type" (list-ref r 4)
+        "required" (list-ref r 5)
+        "enum_values" (slot:split-bar (if (string? (list-ref r 6)) (list-ref r 6) ""))
+        "fill_policy" (list-ref r 7)
+        "sort" (list-ref r 8)
+        "max_length" (list-ref r 9)))
+
+(define (fields-for tenant template rows)
+  (let loop ((rs rows) (acc (list)))
+    (if (null? rs)
+        (reverse acc)
+        (let ((r (car rs)))
+          (if (and (string=? (list-ref r 0) tenant) (string=? (list-ref r 1) template))
+              (loop (cdr rs) (cons (field-hash r) acc))
+              (loop (cdr rs) acc))))))
+
+(define (ticket:runtime tenant)
+  (let ((cfg (cfg-rows)))
+    (if (not cfg)
+        #f
+        (let ((template (pick-template tenant (list-ref cfg 0))))
+          (if (not template)
+              #f
+              (hash "key" (list-ref template 1)
+                    "name" (list-ref template 2)
+                    "engine" (list-ref template 3)
+                    "summary" (list-ref template 4)
+                    "fields" (fields-for tenant (list-ref template 1) (list-ref cfg 1))
+                    "slots" (slots-hash tenant (list-ref cfg 2))
+                    "maps" (maps-hash tenant (list-ref template 1) (list-ref cfg 3))))))))
+
+(define (keep-tenant tenant rows)
+  (let loop ((rs rows) (acc (list)))
+    (if (null? rs)
+        (reverse acc)
+        (if (string=? (list-ref (car rs) 0) tenant)
+            (loop (cdr rs) (cons (car rs) acc))
+            (loop (cdr rs) acc)))))
+
+(define (template-json r)
+  (hash "template_key" (list-ref r 1) "name" (list-ref r 2) "engine" (list-ref r 3)
+        "summary" (list-ref r 4) "is_default" (list-ref r 5) "enabled" (list-ref r 6)
+        "version" (list-ref r 7)))
+
+(define (slot-json r)
+  (hash "slot_key" (list-ref r 1) "label" (list-ref r 2) "extractor" (list-ref r 3)
+        "pattern" (list-ref r 4) "enabled" (list-ref r 5)))
+
+(define (map-json r)
+  (hash "template_key" (list-ref r 1) "field_key" (list-ref r 2) "slot_key" (list-ref r 3)))
+
+(define (ticket:snapshot tenant)
+  (let ((cfg (cfg-rows)))
+    (if (not cfg)
+        (hash "templates" (list) "fields" (list) "slots" (list) "mappings" (list))
+        (hash "templates" (map template-json (keep-tenant tenant (list-ref cfg 0)))
+              "fields" (map field-hash (keep-tenant tenant (list-ref cfg 1)))
+              "slots" (map slot-json (keep-tenant tenant (list-ref cfg 2)))
+              "mappings" (map map-json (keep-tenant tenant (list-ref cfg 3)))))))
+
+(define (ticket:field-def tenant template-key field-key)
+  (let ((view (ticket:runtime tenant)))
+    (if (or (not view) (not (string=? (hash-ref view "key") template-key)))
+        #f
+        (let loop ((fs (hash-ref view "fields" (list))))
+          (cond ((null? fs) #f)
+                ((string=? (hash-ref (car fs) "field_key") field-key) (car fs))
+                (else (loop (cdr fs))))))))
+
+(define (valid-label? s)
+  (and (string? s) (> (string-length s) 0) (<= (string-length s) 40)
+       (not (string-contains? s "\n")) (not (string-contains? s "\r"))
+       (not (string-contains? s "\t"))))
+
+(define (valid-note? s n)
+  (and (string? s) (<= (string-length s) n)
+       (not (string-contains? s "\n")) (not (string-contains? s "\r"))
+       (not (string-contains? s "\t"))))
+
+(define (valid-type? s)
+  (or (string=? s "text") (string=? s "select") (string=? s "date")
+      (string=? s "number") (string=? s "multiselect")))
+
+(define (valid-policy? s)
+  (or (string=? s "slot") (string=? s "summary") (string=? s "skip")))
+
+(define (cfg-member? s xs)
+  (and (pair? xs) (or (string=? s (car xs)) (cfg-member? s (cdr xs)))))
+
+(define (cfg-join xs)
+  (let loop ((ys xs) (acc ""))
+    (if (null? ys)
+        acc
+        (loop (cdr ys) (if (string=? acc "") (car ys) (string-append acc "|" (car ys)))))))
+
+(define (clean-enums xs)
+  (let loop ((ys xs) (acc (list)))
+    (cond ((null? ys) (reverse acc))
+          ((not (string? (car ys))) #f)
+          ((or (string=? (car ys) "")
+               (string-contains? (car ys) "|")
+               (string-contains? (car ys) "=")
+               (string-contains? (car ys) ",")
+               (string-contains? (car ys) "\n")
+               (string-contains? (car ys) "\t"))
+           #f)
+          (else (loop (cdr ys) (cons (car ys) acc))))))
+
+(define (as-enums v)
+  (cond ((string? v) (slot:split-bar v))
+        ((null? v) (list))
+        ((pair? v) v)
+        (else #f)))
+
+(define (field-base key label type required enums policy sort maxn)
+  (hash "field_key" key "label" label "field_type" type "required" required
+        "enum_values" enums "fill_policy" policy "sort" sort "max_length" maxn
+        "slot_key" "" "extractor" "" "pattern" "" "slot_enabled" #t))
+
+(define (clean-field raw i)
+  (if (not (hash? raw))
+      "字段不是对象"
+      (let ((key (hash-ref raw "field_key" ""))
+            (label (hash-ref raw "label" ""))
+            (type (let ((v (hash-ref raw "field_type" "text"))) (if (string? v) v "text")))
+            (policy (let ((v (hash-ref raw "fill_policy" "slot"))) (if (string? v) v "slot")))
+            (enums (as-enums (hash-ref raw "enum_values" (list))))
+            (slot (let ((v (hash-ref raw "slot_key" ""))) (if (string? v) v "")))
+            (kind (let ((v (hash-ref raw "extractor" ""))) (if (string? v) v "")))
+            (pattern (let ((v (hash-ref raw "pattern" ""))) (if (string? v) v "")))
+            (sort (let ((v (hash-ref raw "sort" i))) (if (number? v) (as-int v) i)))
+            (maxn (let ((v (hash-ref raw "max_length" 200))) (if (number? v) (as-int v) 200)))
+            (required (eq? (hash-ref raw "required" #f) #t)))
+        (let ((enums (if (eq? enums #f) #f (clean-enums enums))))
+          (cond ((not (valid-id? key 64)) "field_key 不合法")
+                ((not (valid-label? label)) "字段显示名不合法")
+                ((not (valid-type? type)) "field_type 不合法")
+                ((not (valid-policy? policy)) "fill_policy 不合法")
+                ((eq? enums #f) "枚举值不合法")
+                ((or (< sort 0) (> sort 1000)) "sort 不合法")
+                ((or (< maxn 1) (> maxn 2000)) "max_length 不合法")
+                ((and (not (string=? policy "slot")) (not (string=? slot ""))) "非词槽字段不能绑定词槽")
+                ((or (not (string=? policy "slot")) (string=? slot ""))
+                 (field-base key label type required enums policy sort maxn))
+                ((not (valid-id? slot 64)) "slot_key 不合法")
+                ((not (slot:pattern-ok? kind pattern)) "词槽抽取规则不合法")
+                (else
+                 (hash "field_key" key "label" label "field_type" type "required" required
+                       "enum_values" enums "fill_policy" policy "sort" sort "max_length" maxn
+                       "slot_key" slot "extractor" kind "pattern" pattern
+                       "slot_enabled" (not (eq? (hash-ref raw "slot_enabled" #t) #f))
+                       "slot_label" (let ((v (hash-ref raw "slot_label" "")))
+                                      (if (and (string? v) (> (string-length v) 0)) v label)))))))))
+
+(define (ticket:clean-spec raw)
+  (if (not (hash? raw))
+      (cons #f "模板不是对象")
+      (let ((key (hash-ref raw "template_key" ""))
+            (name (hash-ref raw "name" ""))
+            (engine (let ((v (hash-ref raw "engine" "slot-rule"))) (if (string? v) v "")))
+            (summary (let ((v (hash-ref raw "summary" ""))) (if (string? v) v "")))
+            (fields (hash-ref raw "fields" (list))))
+        (cond ((not (valid-id? key 64)) (cons #f "template_key 不合法"))
+              ((not (valid-label? name)) (cons #f "模板名称不合法"))
+              ((not (ticket:engine? engine)) (cons #f "未知工单引擎"))
+              ((not (valid-note? summary 400)) (cons #f "摘要模板不合法"))
+              ((not (or (null? fields) (pair? fields))) (cons #f "fields 不是数组"))
+              ((> (length fields) 40) (cons #f "字段过多"))
+              (else
+               (let loop ((fs fields) (i 0) (acc (list)) (keys (list)) (slots (list)))
+                 (if (null? fs)
+                     (cons #t
+                           (hash "template_key" key "name" name "engine" engine
+                                 "summary" (if (string=? summary "") "{first} {alerts} {slots}" summary)
+                                 "is_default" (eq? (hash-ref raw "is_default" #f) #t)
+                                 "enabled" (not (eq? (hash-ref raw "enabled" #t) #f))
+                                 "fields" (reverse acc)))
+                     (let ((cleaned (clean-field (car fs) i)))
+                       (cond ((string? cleaned) (cons #f cleaned))
+                             ((cfg-member? (hash-ref cleaned "field_key") keys)
+                              (cons #f "field_key 重复"))
+                             ((and (not (string=? (hash-ref cleaned "slot_key") ""))
+                                   (cfg-member? (hash-ref cleaned "slot_key") slots))
+                              (cons #f "slot_key 重复"))
+                             (else
+                              (loop (cdr fs) (+ i 1) (cons cleaned acc)
+                                    (cons (hash-ref cleaned "field_key") keys)
+                                    (if (string=? (hash-ref cleaned "slot_key") "")
+                                        slots
+                                        (cons (hash-ref cleaned "slot_key") slots)))))))))))))
+
+(define (ticket:clean-slot raw)
+  (if (not (hash? raw))
+      (cons #f "词槽不是对象")
+      (let ((key (hash-ref raw "slot_key" ""))
+            (label (hash-ref raw "label" ""))
+            (kind (hash-ref raw "extractor" ""))
+            (pattern (hash-ref raw "pattern" "")))
+        (cond ((not (valid-id? key 64)) (cons #f "slot_key 不合法"))
+              ((not (valid-label? label)) (cons #f "词槽显示名不合法"))
+              ((not (slot:pattern-ok? kind pattern)) (cons #f "词槽抽取规则不合法"))
+              (else (cons #t (hash "slot_key" key "label" label "extractor" kind "pattern" pattern
+                                   "enabled" (not (eq? (hash-ref raw "enabled" #t) #f)))))))))
+
+(define (next-version c tenant key)
+  (let ((n (db:value c "SELECT version FROM ticket_templates WHERE tenant_id = $1 AND template_key = $2" (list tenant key))))
+    (if (number? n) (+ (as-int n) 1) 1)))
+
+(define (write-field! c tenant template f)
+  (db:exec c
+    "INSERT INTO ticket_fields (tenant_id, template_key, field_key, label, field_type, required, enum_values, fill_policy, sort_order, max_length) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
+    (list tenant template (hash-ref f "field_key") (hash-ref f "label")
+          (hash-ref f "field_type") (hash-ref f "required" #f)
+          (cfg-join (hash-ref f "enum_values" (list)))
+          (hash-ref f "fill_policy") (hash-ref f "sort") (hash-ref f "max_length")))
+  (let ((slot (hash-ref f "slot_key" "")))
+    (if (string=? slot "")
+        #f
+        (begin
+          (db:exec c
+            "INSERT INTO ticket_slots (tenant_id, slot_key, label, extractor, pattern, enabled) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, slot_key) DO UPDATE SET label = EXCLUDED.label, extractor = EXCLUDED.extractor, pattern = EXCLUDED.pattern, enabled = EXCLUDED.enabled"
+            (list tenant slot
+                  (let ((label (hash-ref f "slot_label" "")))
+                    (if (and (string? label) (> (string-length label) 0)) label (hash-ref f "label")))
+                  (hash-ref f "extractor") (hash-ref f "pattern") (hash-ref f "slot_enabled" #t)))
+          (db:exec c
+            "INSERT INTO ticket_mappings (tenant_id, template_key, field_key, slot_key) VALUES ($1, $2, $3, $4)"
+            (list tenant template (hash-ref f "field_key") slot))))))
+
+(define (ticket:write-spec! c tenant spec)
+  (let ((key (hash-ref spec "template_key"))
+        (version (next-version c tenant (hash-ref spec "template_key"))))
+    (if (hash-ref spec "is_default" #f)
+        (db:exec c "UPDATE ticket_templates SET is_default = FALSE WHERE tenant_id = $1" (list tenant))
+        #f)
+    (db:exec c
+      "INSERT INTO ticket_templates (tenant_id, template_key, name, engine, summary_template, is_default, enabled, version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (tenant_id, template_key) DO UPDATE SET name = EXCLUDED.name, engine = EXCLUDED.engine, summary_template = EXCLUDED.summary_template, is_default = EXCLUDED.is_default, enabled = EXCLUDED.enabled, version = EXCLUDED.version"
+      (list tenant key (hash-ref spec "name") (hash-ref spec "engine") (hash-ref spec "summary")
+            (hash-ref spec "is_default" #f) (hash-ref spec "enabled" #t) version))
+    (db:exec c "DELETE FROM ticket_mappings WHERE tenant_id = $1 AND template_key = $2" (list tenant key))
+    (db:exec c "DELETE FROM ticket_fields WHERE tenant_id = $1 AND template_key = $2" (list tenant key))
+    (let loop ((fs (hash-ref spec "fields" (list))))
+      (if (null? fs)
+          version
+          (begin (write-field! c tenant key (car fs)) (loop (cdr fs)))))))
+
+(define (ticket:write-slot! c tenant slot)
+  (db:exec c
+    "INSERT INTO ticket_slots (tenant_id, slot_key, label, extractor, pattern, enabled) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, slot_key) DO UPDATE SET label = EXCLUDED.label, extractor = EXCLUDED.extractor, pattern = EXCLUDED.pattern, enabled = EXCLUDED.enabled"
+    (list tenant (hash-ref slot "slot_key") (hash-ref slot "label")
+          (hash-ref slot "extractor") (hash-ref slot "pattern") (hash-ref slot "enabled" #t))))
+
+(define (ticket:commit! pool tenant action target write!)
+  (let ((old *ticket-src*))
+    (try
+      (db:with pool
+        (lambda (c)
+          (db:transaction c
+            (lambda ()
+              (let ((detail (write! c)))
+                (let ((src (ticket:source-from c)))
+                  (if (not (ticket:install-raw! src))
+                      (error "rebind failed")
+                      (db:exec c
+                        "INSERT INTO ticket_audit (tenant_id, action, target, detail, created_at_ms) VALUES ($1, $2, $3, $4, $5)"
+                        (list tenant action target detail (as-int (current-time-ms)))))))))))
+      (catch (e)
+        (ticket:install-raw! old)
+        (error (if (string? e) e "ticket update failed"))))))
+
+(define (ticket:save-template! pool tenant action spec)
+  (ticket:commit! pool tenant action (hash-ref spec "template_key")
+                  (lambda (c)
+                    (let ((version (ticket:write-spec! c tenant spec)))
+                      (string-append "rebind ok version=" (number->string version)
+                                     " engine=" (hash-ref spec "engine" ""))))))
+
+(define (ticket:save-slot! pool tenant slot)
+  (ticket:commit! pool tenant "upsert-slot" (hash-ref slot "slot_key")
+                  (lambda (c)
+                    (ticket:write-slot! c tenant slot)
+                    (string-append "rebind ok extractor=" (hash-ref slot "extractor" "")))))
+
+(define (spec-field key label type required enums policy sort maxn slot kind pattern)
+  (hash "field_key" key "label" label "field_type" type "required" required
+        "enum_values" (slot:split-bar enums) "fill_policy" policy "sort" sort "max_length" maxn
+        "slot_key" slot "extractor" kind "pattern" pattern "slot_enabled" #t))
+
+(define (ticket:default-spec)
+  (hash "template_key" "service"
+        "name" "服务工单"
+        "engine" "slot-rule"
+        "summary" "{first} {alerts} {slots}"
+        "is_default" #t
+        "enabled" #t
+        "fields" (list
+                   (spec-field "customer_name" "客户姓名" "text" #t "" "slot" 1 40
+                               "customer_name" "regex" "after:我姓:1")
+                   (spec-field "phone" "手机号" "text" #t "" "slot" 2 20
+                               "phone" "regex" "(1[3-9][0-9]{9})")
+                   (spec-field "order_no" "订单号" "text" #f "" "slot" 3 32
+                               "order_no" "regex" "(OD[0-9]{12})")
+                   (spec-field "model" "产品型号" "text" #f "" "slot" 4 40
+                               "model" "keyword" "KF-72LW|KFR-35GW")
+                   (spec-field "address" "联系地址" "text" #f "" "slot" 5 80
+                               "address" "regex" "after:地址在,住在:32")
+                   (spec-field "issue" "问题类型" "select" #t "制冷故障|安装|咨询" "slot" 6 40
+                               "issue" "dictionary" "不制冷=制冷故障|安装=安装|咨询=咨询")
+                   (spec-field "summary" "诉求摘要" "text" #f "" "summary" 7 1000 "" "" ""))))
+
+(define (ticket:seed! pool)
+  (db:with pool
+    (lambda (c)
+      (db:transaction c
+        (lambda ()
+          (let loop ((rows (db:all c "SELECT id FROM tenants ORDER BY id" (list))))
+            (if (null? rows)
+                #t
+                (begin
+                  (let ((tenant (list-ref (car rows) 0))
+                        (n (db:value c "SELECT count(*) FROM ticket_templates WHERE tenant_id = $1" (list (list-ref (car rows) 0)))))
+                    (if (and (number? n) (> n 0))
+                        #t
+                        (ticket:write-spec! c tenant (ticket:default-spec))))
+                  (loop (cdr rows))))))))))
+
+(define (ticket:audit-rows c tenant)
+  (db:all c
+    "SELECT id, action, target, detail, created_at_ms FROM ticket_audit WHERE tenant_id = $1 ORDER BY id DESC LIMIT 20"
+    (list tenant)))

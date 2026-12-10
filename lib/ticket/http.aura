@@ -1,0 +1,186 @@
+; 工单草稿、模板和词槽的 HTTP 入口。路径按动作拆开，因为 std/webhook 不能在同一路径上分方法。
+(require "std/webhook" all:)
+(require "std/string" all:)
+(require "lib/db")
+(require "lib/util")
+(require "lib/ticket/config")
+(require "lib/ticket/draft")
+(require "lib/ticket/initgen")
+
+(define *ticket-pool* #f)
+
+(define (ticket:http-bind! pool)
+  (set! *ticket-pool* pool))
+
+(define (read-json req)
+  (try
+    (let ((body (hash-ref req "body" "")))
+      (if (or (not (string? body)) (string=? (string-trim body) ""))
+          (hash)
+          (let ((v (json-parse body)))
+            (if (hash? v) v #f))))
+    (catch (e) #f)))
+
+(define (jlist obj key)
+  (if (not (hash? obj))
+      #f
+      (let ((v (hash-ref obj key 'missing)))
+        (cond ((eq? v 'missing) #f)
+              ((null? v) (list))
+              ((pair? v) v)
+              (else #f)))))
+
+(define (string-list xs limit)
+  (let loop ((ys xs) (n 0) (acc (list)))
+    (cond ((null? ys) (reverse acc))
+          ((>= n limit) #f)
+          ((not (string? (car ys))) #f)
+          ((> (string-length (car ys)) 2000) #f)
+          (else (loop (cdr ys) (+ n 1) (cons (car ys) acc))))))
+
+(define (ready-field f)
+  (hash-set! f "enum_values" (json-array (hash-ref f "enum_values" (list))))
+  f)
+
+(define (ticket:ready-body body)
+  (if (not (hash? body))
+      body
+      (begin
+        (hash-set! body "fields" (json-array (map ready-field (hash-ref body "fields" (list)))))
+        (hash-set! body "missing_required" (json-array (hash-ref body "missing_required" (list))))
+        body)))
+
+(define (ready-proposal proposal)
+  (hash-set! proposal "fields" (json-array (map ready-field (hash-ref proposal "fields" (list)))))
+  proposal)
+
+(define (ready-snapshot snap)
+  (hash-set! snap "templates" (json-array (hash-ref snap "templates")))
+  (hash-set! snap "fields" (json-array (map ready-field (hash-ref snap "fields"))))
+  (hash-set! snap "slots" (json-array (hash-ref snap "slots")))
+  (hash-set! snap "mappings" (json-array (hash-ref snap "mappings")))
+  snap)
+
+(define (call-of req)
+  (let ((q (hash-ref req "query" "")))
+    (let ((call (query-get q "call_id")))
+      (if (valid-id? call 64) call #f))))
+
+(define (h-ticket-get req)
+  (let ((call (call-of req)))
+    (if (not call)
+        (json-out 400 (hash "error" "缺少 call_id"))
+        (let ((body (db:with *ticket-pool* (lambda (c) (ticket:present c (hash-ref req "tenant") call)))))
+          (if body
+              (json-out 200 (ticket:ready-body body))
+              (json-out 404 (hash "error" "没有这通通话")))))))
+
+(define (h-ticket-field req)
+  (let ((obj (read-json req)))
+    (if (not (hash? obj))
+        (json-out 400 (hash "error" "invalid json"))
+        (let ((call (hash-ref obj "call_id" ""))
+              (key (hash-ref obj "field_key" ""))
+              (value (hash-ref obj "value" 'missing)))
+          (cond ((not (valid-id? call 64)) (json-out 400 (hash "error" "缺少 call_id")))
+                ((not (valid-id? key 64)) (json-out 400 (hash "error" "缺少 field_key")))
+                ((not (string? value)) (json-out 400 (hash "error" "缺少 value")))
+                (else
+                 (let ((result (ticket:edit! *ticket-pool* (hash-ref req "tenant") call key value)))
+                   (if (= (car result) 200)
+                       (json-out 200 (ticket:ready-body (cdr result)))
+                       (json-out (car result) (hash "error" (cdr result)))))))))))
+
+(define (h-ticket-confirm req)
+  (let ((obj (read-json req)))
+    (if (not (hash? obj))
+        (json-out 400 (hash "error" "invalid json"))
+        (let ((call (hash-ref obj "call_id" "")))
+          (if (not (valid-id? call 64))
+              (json-out 400 (hash "error" "缺少 call_id"))
+              (let ((result (ticket:confirm! *ticket-pool* (hash-ref req "tenant") call)))
+                (if (= (car result) 200)
+                    (json-out 200 (ticket:ready-body (cdr result)))
+                    (json-out (car result) (hash "error" (cdr result))))))))))
+
+(define (h-ticket-config req)
+  (json-out 200 (ready-snapshot (ticket:snapshot (hash-ref req "tenant")))))
+
+(define (h-ticket-audit req)
+  (let ((rows (db:with *ticket-pool*
+                (lambda (c)
+                  (map (lambda (r)
+                         (hash "id" (list-ref r 0)
+                               "action" (list-ref r 1)
+                               "target" (if (string? (list-ref r 2)) (list-ref r 2) "")
+                               "detail" (list-ref r 3)
+                               "created_at_ms" (list-ref r 4)))
+                       (ticket:audit-rows c (hash-ref req "tenant")))))))
+    (json-out 200 (hash "audit" (json-array rows)))))
+
+(define (h-slot-upsert req)
+  (let ((obj (read-json req)))
+    (if (not (hash? obj))
+        (json-out 400 (hash "error" "invalid json"))
+        (let ((cleaned (ticket:clean-slot obj)))
+          (if (not (car cleaned))
+              (json-out 400 (hash "error" (cdr cleaned)))
+              (begin
+                (ticket:save-slot! *ticket-pool* (hash-ref req "tenant") (cdr cleaned))
+                (json-out 200 (hash "ok" #t "slot_key" (hash-ref (cdr cleaned) "slot_key")))))))))
+
+(define (save-template req action)
+  (let ((obj (read-json req)))
+    (if (not (hash? obj))
+        (json-out 400 (hash "error" "invalid json"))
+        (let ((cleaned (ticket:clean-spec obj)))
+          (if (not (car cleaned))
+              (json-out 400 (hash "error" (cdr cleaned)))
+              (begin
+                (ticket:save-template! *ticket-pool* (hash-ref req "tenant") action (cdr cleaned))
+                (json-out 200 (ready-snapshot (ticket:snapshot (hash-ref req "tenant"))))))))))
+
+(define (h-template-upsert req) (save-template req "upsert-template"))
+
+(define (h-init-apply req) (save-template req "apply-init"))
+
+(define (fields-ok? xs)
+  (let loop ((ys xs))
+    (or (null? ys)
+        (and (hash? (car ys))
+             (string? (hash-ref (car ys) "field_key" #f))
+             (string? (hash-ref (car ys) "label" #f))
+             (loop (cdr ys))))))
+
+(define (h-init req)
+  (let ((obj (read-json req)))
+    (if (not (hash? obj))
+        (json-out 400 (hash "error" "invalid json"))
+        (let* ((fields (jlist obj "fields"))
+               (samples (let ((v (jlist obj "samples"))) (if v v (list))))
+               (clean (string-list samples 8)))
+          (cond ((or (not fields) (null? fields)) (json-out 400 (hash "error" "缺少 fields")))
+                ((> (length fields) 40) (json-out 400 (hash "error" "字段过多")))
+                ((not (fields-ok? fields)) (json-out 400 (hash "error" "字段缺少 field_key 或 label")))
+                ((eq? clean #f) (json-out 400 (hash "error" "样例不合法")))
+                (else
+                 (let ((key (hash-ref obj "template_key" ""))
+                       (name (hash-ref obj "name" "")))
+                   (json-out 200
+                     (ready-proposal
+                       (ticket:propose
+                         (hash "template_key" (if (string? key) key "")
+                               "name" (if (string? name) name "")
+                               "fields" fields
+                               "samples" clean)))))))))))
+
+(define (ticket:install-routes! server guard)
+  (webhook:route! server "/api/v1/ticket" (list "GET") (guard h-ticket-get))
+  (webhook:route! server "/api/v1/ticket/field" (list "POST") (guard h-ticket-field))
+  (webhook:route! server "/api/v1/ticket/confirm" (list "POST") (guard h-ticket-confirm))
+  (webhook:route! server "/api/v1/ticket/config" (list "GET") (guard h-ticket-config))
+  (webhook:route! server "/api/v1/ticket/audit" (list "GET") (guard h-ticket-audit))
+  (webhook:route! server "/api/v1/ticket/slots/upsert" (list "POST") (guard h-slot-upsert))
+  (webhook:route! server "/api/v1/ticket/templates/upsert" (list "POST") (guard h-template-upsert))
+  (webhook:route! server "/api/v1/ticket/init" (list "POST") (guard h-init))
+  (webhook:route! server "/api/v1/ticket/init/apply" (list "POST") (guard h-init-apply)))

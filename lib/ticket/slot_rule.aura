@@ -1,0 +1,214 @@
+; 纯词槽引擎。词典 / 关键词 / 正则抽取，枚举值必须落在值域里。
+; 摘要用模板拼接客户首句、告警句和已填词槽，不调用模型。
+; 人工改过的字段（source=user）原样保留。
+(require "std/string" all:)
+(require "lib/util")
+(require "lib/ticket/extract")
+(require "lib/ticket/engine")
+
+(define (rule-member? s xs)
+  (and (pair? xs)
+       (or (string=? s (car xs))
+           (rule-member? s (cdr xs)))))
+
+(define (clip s n)
+  (if (or (not (string? s)) (not (number? n)) (<= n 0) (<= (string-length s) n))
+      (if (string? s) s "")
+      (substring s 0 n)))
+
+(define (join-by xs sep)
+  (let loop ((ys xs) (acc ""))
+    (if (null? ys)
+        acc
+        (loop (cdr ys)
+              (if (string=? acc "") (car ys) (string-append acc sep (car ys)))))))
+
+(define (enum-of field)
+  (let ((v (hash-ref field "enum_values" (list))))
+    (if (pair? v) v (list))))
+
+(define (allowed-one? field value)
+  (let ((enums (enum-of field)))
+    (or (null? enums) (rule-member? value enums))))
+
+(define (allowed-value? field value)
+  (if (string=? (hash-ref field "field_type" "text") "multiselect")
+      (let loop ((parts (slot:split-bar (string-replace value "," "|"))))
+        (or (null? parts)
+            (and (allowed-one? field (car parts))
+                 (loop (cdr parts)))))
+      (allowed-one? field value)))
+
+(define (single-hit field slot segments)
+  (let ((kind (hash-ref slot "extractor"))
+        (pattern (hash-ref slot "pattern")))
+    (let loop ((ss segments))
+      (if (null? ss)
+          #f
+          (let ((value (slot:extract kind pattern (hash-ref (car ss) "text" ""))))
+            (if (and (string? value) (> (string-length value) 0) (allowed-value? field value))
+                (hash "value" (clip value (hash-ref field "max_length" 200))
+                      "confidence" (slot:confidence kind)
+                      "anchor_index" (hash-ref (car ss) "segment_index" -1))
+                (loop (cdr ss))))))))
+
+(define (multi-hit field slot segments)
+  (let ((pattern (hash-ref slot "pattern")))
+    (let loop ((ss segments) (vals (list)) (anchor -1))
+      (if (null? ss)
+          (if (null? vals)
+              #f
+              (hash "value" (clip (join-by (reverse vals) ",") (hash-ref field "max_length" 200))
+                    "confidence" (slot:confidence "dictionary")
+                    "anchor_index" anchor))
+          (let ((found (slot:dictionary-all pattern (hash-ref (car ss) "text" "")))
+                (idx (hash-ref (car ss) "segment_index" -1)))
+            (let add ((fs found) (vals vals) (anchor anchor))
+              (if (null? fs)
+                  (loop (cdr ss) vals anchor)
+                  (let ((v (car fs)))
+                    (if (or (string=? v "") (not (allowed-one? field v)) (rule-member? v vals))
+                        (add (cdr fs) vals anchor)
+                        (add (cdr fs) (cons v vals) (if (< anchor 0) idx anchor)))))))))))
+
+(define (field-hit field template segments)
+  (let ((slot-key (hash-ref (hash-ref template "maps" (hash)) (hash-ref field "field_key") "")))
+    (if (or (not (string? slot-key)) (string=? slot-key ""))
+        #f
+        (let ((slot (hash-ref (hash-ref template "slots" (hash)) slot-key #f)))
+          (if (not (hash? slot))
+              #f
+              (if (and (string=? (hash-ref field "field_type" "text") "multiselect")
+                       (string=? (hash-ref slot "extractor" "") "dictionary"))
+                  (multi-hit field slot segments)
+                  (single-hit field slot segments)))))))
+
+(define (index-hits fields template segments)
+  (let ((h (hash)))
+    (let loop ((fs fields))
+      (if (null? fs)
+          h
+          (begin
+            (hash-set! h (hash-ref (car fs) "field_key") (field-hit (car fs) template segments))
+            (loop (cdr fs)))))))
+
+(define (hit-value hit)
+  (and (hash? hit)
+       (let ((v (hash-ref hit "value" "")))
+         (if (and (string? v) (> (string-length v) 0)) v #f))))
+
+(define (first-customer segments)
+  (let loop ((ss segments))
+    (if (null? ss)
+        ""
+        (if (string=? (hash-ref (car ss) "speaker" "") "customer")
+            (hash-ref (car ss) "text" "")
+            (loop (cdr ss))))))
+
+(define (segment-text segments index)
+  (let loop ((ss segments))
+    (if (null? ss)
+        ""
+        (if (= (hash-ref (car ss) "segment_index" -1) index)
+            (hash-ref (car ss) "text" "")
+            (loop (cdr ss))))))
+
+(define (alert-sentences segments alerts)
+  (let loop ((as alerts) (acc (list)) (seen (list)))
+    (if (null? as)
+        (join-by (reverse acc) "；")
+        (let ((text (segment-text segments (hash-ref (car as) "anchor_index" -1))))
+          (if (or (string=? text "") (rule-member? text seen))
+              (loop (cdr as) acc seen)
+              (loop (cdr as) (cons text acc) (cons text seen)))))))
+
+(define (slot-digest fields hits)
+  (let loop ((fs fields) (acc (list)))
+    (if (null? fs)
+        (join-by (reverse acc) "；")
+        (let* ((f (car fs))
+               (policy (hash-ref f "fill_policy" "slot"))
+               (value (hit-value (hash-ref hits (hash-ref f "field_key") #f))))
+          (if (or (not value) (string=? policy "summary") (string=? policy "skip"))
+              (loop (cdr fs) acc)
+              (loop (cdr fs) (cons (string-append (hash-ref f "label" "") "=" value) acc)))))))
+
+(define (summary-confidence fields hits)
+  (let loop ((fs fields) (need 0) (have 0))
+    (if (null? fs)
+        (cond ((= need 0) 70)
+              ((= have need) 88)
+              (else 58))
+        (let ((f (car fs)))
+          (if (and (hash-ref f "required" #f) (string=? (hash-ref f "fill_policy" "slot") "slot"))
+              (loop (cdr fs) (+ need 1)
+                    (if (hit-value (hash-ref hits (hash-ref f "field_key") #f)) (+ have 1) have))
+              (loop (cdr fs) need have))))))
+
+(define (fill-summary template fields hits segments alerts)
+  (let ((tmpl (hash-ref template "summary" "")))
+    (string-trim
+      (string-replace
+        (string-replace
+          (string-replace (if (string=? tmpl "") "{first} {alerts} {slots}" tmpl)
+                          "{first}" (first-customer segments))
+          "{alerts}" (alert-sentences segments alerts))
+        "{slots}" (slot-digest fields hits)))))
+
+(define (emit-blank field source)
+  (hash "field_key" (hash-ref field "field_key")
+        "label" (hash-ref field "label")
+        "value" ""
+        "source" source
+        "confidence" 0
+        "low_confidence" #f
+        "anchor_index" -1))
+
+(define (emit-value field value source confidence anchor)
+  (hash "field_key" (hash-ref field "field_key")
+        "label" (hash-ref field "label")
+        "value" value
+        "source" source
+        "confidence" confidence
+        "low_confidence" (ticket:low? confidence)
+        "anchor_index" anchor))
+
+(define (emit-user field old)
+  (hash "field_key" (hash-ref field "field_key")
+        "label" (hash-ref field "label")
+        "value" (hash-ref old "value" "")
+        "source" "user"
+        "confidence" 100
+        "low_confidence" #f
+        "anchor_index" (hash-ref old "anchor_index" -1)))
+
+(define (emit-field field hits summary prior confidence)
+  (let ((old (hash-ref prior (hash-ref field "field_key") #f)))
+    (if (and (hash? old) (string=? (hash-ref old "source" "") "user"))
+        (emit-user field old)
+        (let ((policy (hash-ref field "fill_policy" "slot")))
+          (cond ((string=? policy "skip") (emit-blank field "skip"))
+                ((string=? policy "summary")
+                 (emit-value field (clip summary (hash-ref field "max_length" 1000))
+                             "slot" confidence -1))
+                (else
+                 (let ((hit (hash-ref hits (hash-ref field "field_key") #f)))
+                   (let ((value (hit-value hit)))
+                     (if (not value)
+                         (emit-blank field "slot")
+                         (emit-value field value "slot"
+                                     (hash-ref hit "confidence" 0)
+                                     (hash-ref hit "anchor_index" -1)))))))))))
+
+(define (slot-rule:fill ctx)
+  (let* ((template (hash-ref ctx "template"))
+         (fields (hash-ref template "fields" (list)))
+         (segments (hash-ref ctx "segments" (list)))
+         (alerts (hash-ref ctx "alerts" (list)))
+         (prior (hash-ref ctx "prior" (hash)))
+         (hits (index-hits fields template segments))
+         (confidence (summary-confidence fields hits))
+         (summary (fill-summary template fields hits segments alerts)))
+    (map (lambda (field) (emit-field field hits summary prior confidence)) fields)))
+
+(ticket:register-engine! "slot-rule" slot-rule:fill)

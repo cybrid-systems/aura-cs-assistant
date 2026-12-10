@@ -1,0 +1,31 @@
+phone 13800138000
+order OD202612100001
+name 陈
+called 王小明
+addr 杭州市西湖区文三路1号
+model KF-72LW
+dict 西湖区
+bound 0
+multi 安装,咨询
+f-name 陈 slot 96 0
+f-phone 13800138000 slot 96 0
+f-order OD202612100001 slot 96 0
+f-model KF-72LW slot 72 1
+f-addr 杭州市西湖区文三路1号 slot 96 0
+f-issue 制冷故障 slot 88 0
+f-tags 安装,咨询 slot 88 0
+f-bad  slot 0 0
+f-summary-has 1
+f-summary-low 0
+user 陈先生 user
+probe probe-ok
+unknown 1
+p-phone recommended regex 1
+p-mystery manual
+p-issue recommended dictionary 1
+p-id skip recommended
+p-sum summary recommended
+p-py recommended regex
+p-model manual
+p-engine slot-rule
+ticket ok

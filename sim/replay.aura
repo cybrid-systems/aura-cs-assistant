@@ -23,9 +23,28 @@
 
 (define words (sim:feed call fixture))
 (define ended (sim:end call fixture 60000))
+(define ticket (call "GET" (string-append "/api/v1/ticket?call_id=" (hash-ref fixture "call_id")) #f))
 (display "alerts ")
 (display (join-str words))
 (newline)
 (display "state ")
 (display (if (hash? (cadr ended)) (hash-ref (cadr ended) "state" "") ""))
 (newline)
+(display "ticket ")
+(display (if (and (= (car ticket) 200) (hash? (cadr ticket))) (hash-ref (cadr ticket) "state" "") ""))
+(newline)
+(if (and (= (car ticket) 200) (hash? (cadr ticket)))
+    (let loop ((fs (hash-ref (cadr ticket) "fields" (list))))
+      (if (or (null? fs) (not (pair? fs)))
+          #t
+          (begin
+            (let ((value (hash-ref (car fs) "value" "")))
+              (if (and (string? value) (> (string-length value) 0))
+                  (begin
+                    (display (hash-ref (car fs) "field_key"))
+                    (display "=")
+                    (display value)
+                    (newline))
+                  #f))
+            (loop (cdr fs)))))
+    #f)

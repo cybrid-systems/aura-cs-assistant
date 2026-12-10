@@ -1,0 +1,35 @@
+; 工单引擎注册表。一次生成的入参是 ctx，返回字段列表。
+; 项目版只注册 slot-rule。本地小模型与云端大模型以后用同样的方式登记：
+;   (ticket:register-engine! "local-llm" local-llm:fill)
+;   (ticket:register-engine! "cloud-llm" cloud-llm:fill)
+; 词槽结果优先、人工改过的字段不覆盖，由各引擎自己遵守；调度层只按名字找过程。
+(define *ticket-engines* (list))
+
+(define ticket:low-below 80)
+
+(define (ticket:low? confidence)
+  (and (number? confidence) (> confidence 0) (< confidence ticket:low-below)))
+
+(define (ticket:drop-engine name rows)
+  (let loop ((rs rows) (acc (list)))
+    (if (null? rs)
+        (reverse acc)
+        (if (string=? (car (car rs)) name)
+            (loop (cdr rs) acc)
+            (loop (cdr rs) (cons (car rs) acc))))))
+
+(define (ticket:register-engine! name fill)
+  (set! *ticket-engines* (cons (cons name fill) (ticket:drop-engine name *ticket-engines*)))
+  name)
+
+(define (ticket:engine? name)
+  (let loop ((rs *ticket-engines*))
+    (and (pair? rs)
+         (or (string=? (car (car rs)) name)
+             (loop (cdr rs))))))
+
+(define (ticket:generate name ctx)
+  (let loop ((rs *ticket-engines*))
+    (cond ((null? rs) (error (string-append "未知工单引擎 " (if (string? name) name ""))))
+          ((string=? (car (car rs)) name) ((cdr (car rs)) ctx))
+          (else (loop (cdr rs))))))

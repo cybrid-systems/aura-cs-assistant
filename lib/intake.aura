@@ -2,6 +2,7 @@
 (require "lib/db")
 (require "lib/alert/match")
 (require "lib/util")
+(require "lib/ticket/draft")
 
 (define (seg->hash row)
   (hash "segment_index" (list-ref row 0)
@@ -66,26 +67,33 @@
 (define (intake:start pool tenant call agent t0)
   (db:with pool
     (lambda (c)
-      (db:exec c
-        "INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) VALUES ($1, $2, $3, 'active', $4) ON CONFLICT (tenant_id, call_id) DO NOTHING"
-        (list tenant call agent t0))
-      (let ((row (db:one c
-                   "SELECT agent_id, state, started_at_ms FROM call_sessions WHERE tenant_id = $1 AND call_id = $2"
-                   (list tenant call))))
-        (hash "call_id" call
-              "agent_id" (list-ref row 0)
-              "state" (list-ref row 1)
-              "started_at_ms" (list-ref row 2))))))
+      (db:transaction c
+        (lambda ()
+          (db:exec c
+            "INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) VALUES ($1, $2, $3, 'active', $4) ON CONFLICT (tenant_id, call_id) DO NOTHING"
+            (list tenant call agent t0))
+          (ticket:refresh! c tenant call)
+          (let ((row (db:one c
+                       "SELECT agent_id, state, started_at_ms FROM call_sessions WHERE tenant_id = $1 AND call_id = $2"
+                       (list tenant call))))
+            (hash "call_id" call
+                  "agent_id" (list-ref row 0)
+                  "state" (list-ref row 1)
+                  "started_at_ms" (list-ref row 2))))))))
 
 (define (intake:end pool tenant call ended)
   (db:with pool
     (lambda (c)
-      (let ((result (db:exec c
-                      "UPDATE call_sessions SET state = 'closed', ended_at_ms = $3 WHERE tenant_id = $1 AND call_id = $2"
-                      (list tenant call ended))))
-        (if (db:inserted? result)
-            (hash "call_id" call "state" "closed" "ended_at_ms" ended)
-            #f)))))
+      (db:transaction c
+        (lambda ()
+          (let ((result (db:exec c
+                          "UPDATE call_sessions SET state = 'closed', ended_at_ms = $3 WHERE tenant_id = $1 AND call_id = $2"
+                          (list tenant call ended))))
+            (if (db:inserted? result)
+                (begin
+                  (ticket:refresh! c tenant call)
+                  (hash "call_id" call "state" "closed" "ended_at_ms" ended))
+                #f)))))))
 
 (define (intake:segment pool tenant call seg speaker text start-ms end-ms final?)
   (db:with pool
@@ -106,6 +114,7 @@
                                         (save-alerts c tenant call seg speaker end-ms
                                                      (intake:hits tenant text))
                                         (list))))
+                        (if final? (ticket:refresh! c tenant call) #f)
                         (hash "status" "stored" "alerts" (json-array alerts))))))))))))
 
 (define (intake:live pool tenant call after-seg after-alert)
@@ -130,6 +139,8 @@
               (if (number? (list-ref sess 2))
                   (hash-set! view "ended_at_ms" (list-ref sess 2))
                   #f)
+              (let ((ticket (ticket:present c tenant call)))
+                (if (hash? ticket) (hash-set! view "ticket" ticket) #f))
               view))))))
 
 (define (intake:rules pool tenant)
