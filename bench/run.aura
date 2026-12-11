@@ -54,13 +54,13 @@
       (hash-set! okc name (+ 1 (hash-ref okc name)))
       (hash-set! failc name (+ 1 (hash-ref failc name)))))
 
-(define (req method path obj)
-  (http:call host http-port method path token obj 15000))
+(define (req method path obj . timeout-ms)
+  (http:call host http-port method path token obj
+             (if (pair? timeout-ms) (car timeout-ms) 15000)))
 
-; Issue #15: a single rebind after 50 WS connections intermittently recorded
-; 0/1 at 0 ms and the body/status was discarded. Print the non-2xx result and
-; retry once on the two transport/capacity shapes (0 = no response, 503 =
-; in-flight refusal) so a transient connection race does not hide the result.
+; Issue #15: rules are now a data-hot-update path; a single rebind is
+; expected to finish in a few seconds. Use a 5 s timeout, print a non-2xx
+; result, and do not mask a slow server with a retry.
 (define (body-preview s)
   (if (string? s)
       (substring s 0 (min 200 (string-length s)))
@@ -76,18 +76,9 @@
       #f))
 
 (define (req-rebind method path obj label)
-  (let* ((r (req method path obj))
-         (st (if (pair? r) (car r) 0)))
+  (let ((r (req method path obj 5000)))
     (log-non2xx label r)
-    (if (or (= st 0) (= st 503))
-        (let* ((r2 (req method path obj))
-               (st2 (if (pair? r2) (car r2) 0)))
-          (display "bench: retry ") (display label)
-          (display " first=") (display st)
-          (display " second=") (display st2) (newline)
-          (log-non2xx (string-append label " retry") r2)
-          r2)
-        r)))
+    r))
 
 (define (hit! name t0 r)
   (record! name (- (now) t0) (ok-status? r)))
