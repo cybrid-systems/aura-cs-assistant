@@ -6,9 +6,10 @@
 
 ## 快速开始
 
-需要 Linux 上包含当前 main（尚未打 tag）的 Aura nightly，以及本机可连的 PostgreSQL 19，并装好 pgvector。
+需要 Linux 上从当前 Aura main 编出来的 `aura`（包含 `063fc9a`，这些修复还没打 tag），以及本机可连的 PostgreSQL 19，并装好 pgvector。
 
 ```sh
+# nightly 要包含 063fc9a。还没滚到这一版时，从 main 编译出 aura 再放进 PATH。
 curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -41,7 +42,7 @@ CS_FIXTURE=sim/sample-ticket.json CS_TOKEN=demo-token aura --preset prod --grant
 
 `CS_TOKENS` 的格式是 `租户:令牌`，多个租户用逗号隔开。请求带 `Authorization: Bearer <令牌>`。浏览器的 WebSocket 不能自带这个头，所以坐席页把令牌放在查询参数 `token` 里，别的客户端仍然可以带头。
 
-热更新希望只靠 `(mutate :rebind ...)`。进程用 prod 预设，并授予 `mutate:rebind` 和 `network`（`net` 同样）。`set-code` 和 `mutate :set-body` 会被拒绝。当前 main 上，从文件加载的定义不进入可 rebind 的工作区，而建立工作区又要 `set-code`，所以 rebind 返回 `no-workspace`。规则和工单配置在 rebind 失败时用 `eval` 装上同一份定义，热更新仍然生效；rebind 一旦返回 `#t` 就改走 rebind。
+热更新只走 `(mutate :rebind ...)`。进程用 prod 预设，并授予 `mutate:rebind` 和 `network`（`net` 同样）。入口文件里的 `sensitive-words` 和 `ticket-config` 会登记进工作区，规则和工单配置直接 rebind。`set-code` 和 `mutate :set-body` 会被拒绝。
 
 测试会清空 `PGDATABASE` 里的业务表，不要指向有数据的库。库里需要 `CREATE EXTENSION vector`（`pgvector/pgvector:pg19` 镜像已带扩展）：
 
@@ -97,7 +98,7 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `POST` | `/api/v1/ticket/init/apply` | 保存生成结果并热更新 |
 | `GET` | `/api/v1/ticket/audit` | 本租户工单配置变更记录 |
 
-JSON 正文带 `http_status`，因为 `http-request` 只返回响应体。WebSocket 服务在另一个端口，`GET /api/v1/health` 的 `ws_port` 和页面里的 `window.CS_WS_PORT` 都是它。在 HTTP 端口上对 `/api/v1/live` 或 `/live` 发 `Upgrade: websocket` 时，`webhook:on-upgrade!` 把这条连接转到那个端口。`std/websocket` 没有接管已有 socket 的入口。
+出站调用用 `http-request` 末尾的 `'response` 读取状态码和响应头，JSON 正文不再另带状态。WebSocket 和 HTTP 共用 `CS_HTTP_PORT`。坐席页连当前页面的主机和端口，路径是 `/live`；`/api/v1/live` 同样可以升级。`GET /api/v1/health` 只回答服务是否在听。
 
 `speaker` 取 `customer` 或 `agent`。`level` 取 `important`、`hint` 或 `urgent`。同一 `segment_index` 重复提交不会再次告警。
 
@@ -109,27 +110,16 @@ JSON 正文带 `http_status`，因为 `http-request` 只返回响应体。WebSoc
 
 | 抽取器 | 规则 |
 | --- | --- |
-| `regex` | ECMAScript 正则。有捕获组时取值是第一组，并要求命中不是更长编号的一段。`after:我姓:1` 或 `after:地址在,住在:32` 按字符截取前缀后面的文本 |
+| `regex` | ECMAScript 正则，按码位匹配。有捕获组时取值是第一组，并要求命中不是更长编号的一段。姓名取「我姓」后的一个字；地址取「地址在」或「住在」后、到标点为止的文本 |
 | `keyword` | 用 `\|` 分开的词，取最长命中，置信度较低 |
 | `dictionary` | `表面词=标准值`，同样取最长命中。枚举字段只会留下值域里的值 |
 
 每个 final 片段都会重跑抽取，更新来源仍是 `slot` 的字段。坐席改过的字段保持 `user`，不再覆盖。通话结束再生成一版，状态变成 `ready`。摘要默认是 `{first} {alerts} {slots}`：客户第一句、告警原句、已填词槽。确认之后状态是 `confirmed`，抽取和修改都停。
 
-模板和词槽存在各自的表里。变更和告警规则一样：事务里写库、把整份配置 rebind 上去、写审计；rebind 失败就换回旧定义并回滚。配置渲染成一条字符串，避免大段嵌套字面量把后续 rebind 卡住。
+模板和词槽存在各自的表里。变更和告警规则一样：事务里写库并提交，再把整份配置 rebind 上去、写审计。rebind 失败就换回旧定义，并按提交前的快照把库写回去。
 
 `POST /api/v1/ticket/init` 根据字段名、类型、枚举和可选样例给出初始映射。对得上的标 `recommended`（电话、订单号、姓名、地址、日期、枚举词典；样例里出现的值会提高置信度）。敏感字段（证件、银行卡、密码）标成不填充。摘要类字段走模板拼接。对不上的标 `manual`，由实施人员补规则后再 `init/apply`。新租户第一次启动会装一份「服务工单」模板，供上面的样例通话使用。
 
 ## 已知缺口
 
-已经合进 main、但还没打 tag 的能力，这一版直接用了：WebSocket、方法与路径参数、SSE、带请求头的 `http-request`、prod 上的 `mutate:rebind`、aura-pg 的 vector。下面这些仍然绕开：
-
-| 缺口 | 本仓库的做法 | Issue |
-| --- | --- | --- |
-| `regex-find` 按字节匹配，`.` 对不齐汉字 | 姓名、地址用 `after:` 按字符截取 | [aura#5892](https://github.com/cybrid-systems/aura/issues/5892) |
-| 较大的嵌套字面量 rebind 之后，下一次 rebind 会被 `commit-not-ready` 拒绝 | 工单配置热更新用一条字符串，不把整棵表嵌进定义 | [aura#5893](https://github.com/cybrid-systems/aura/issues/5893) |
-| 文件里的定义不进工作区，prod 又拒绝 `set-code`，rebind 得到 `no-workspace` | rebind 失败时用 `eval` 装上同一份定义 | [aura#5894](https://github.com/cybrid-systems/aura/issues/5894) |
-| `http-request` 不返回状态码和响应头 | JSON 正文带 `http_status`；405 的 `Allow` 用 socket 看 | [aura#5895](https://github.com/cybrid-systems/aura/issues/5895) |
-| `std/websocket` 不能接管 `webhook:on-upgrade!` 交出的 socket | HTTP 端口上的升级请求转发到独立的 WebSocket 端口 | [aura#5896](https://github.com/cybrid-systems/aura/issues/5896) |
-| prod 下 `webhook:sse` 写响应头时的 `hash-set!` 被拒绝；WebSocket 回调里调用其他模块的 `hash-set!` 也会被拒绝 | SSE 用 `webhook:stream` 自己写帧；快照由回调里的 `http-request` 回环到本进程 | [aura#5897](https://github.com/cybrid-systems/aura/issues/5897) |
-
-知识推荐仍然没做。`lib/kb` 只插入三条合成向量，并按 `<=>` 取最近的一条，用来确认 `vector` 列在 PostgreSQL 19 上能写能读。
+热更新、同一端口上的 WebSocket、带状态码的 `http-request`、按码位的正则、`webhook:sse`，以及标准库回调里的哈希写入，用的都是当前 main 上已经合入的能力。知识推荐仍然没做。`lib/kb` 只插入三条合成向量，并按 `<=>` 取最近的一条，用来确认 `vector` 列在 PostgreSQL 19 上能写能读。

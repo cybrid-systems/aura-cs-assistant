@@ -1,11 +1,8 @@
 ; HTTP 入口。方法分发和 :call_id 路径参数走 std/webhook。
-; 坐席页的转写、告警和工单预填走 std/websocket 推送。
-; 同一条 HTTP 连接上的 Upgrade 交给 webhook:on-upgrade!，再转发到 WebSocket 端口。
+; 坐席页的转写、告警和工单预填走同一端口上的 std/websocket。
+; webhook:on-upgrade! 把已经升级的套接字交给 ws:adopt!。
 (require "std/webhook" all:)
 (require "std/websocket" all:)
-(require "std/socket" all:)
-(require "std/net" all:)
-(require "std/bytes" all:)
 (require "std/string" all:)
 (require "lib/util")
 (require "lib/intake")
@@ -19,7 +16,6 @@
 (define *ws* #f)
 (define *tokens* (list))
 (define *http* #f)
-(define *ws-note* "")
 
 (define (make-auth tokens)
   (lambda (req)
@@ -135,14 +131,10 @@
         (let ((view (intake:live *pool* tenant call -1 0)))
           (if (not view)
               (json-out 404 (hash "error" "没有这通通话"))
-              (webhook:stream
-                (lambda (write!)
-                  (write! (string-append "event: snapshot\ndata: "
-                                         (json-encode (live:frame "snapshot" view))
-                                         "\n\n")))
-                (hash "Content-Type" "text/event-stream"
-                      "Cache-Control" "no-cache"
-                      "X-Accel-Buffering" "no")))))))
+              (webhook:sse
+                (lambda (send!)
+                  (send! (json-encode (live:frame "snapshot" view))
+                         (hash "event" "snapshot")))))))))
 
 (define (shape-rows body key)
   (hash-set! body key (json-array (hash-ref body key)))
@@ -169,11 +161,10 @@
                 (json-out 200 (shape-rows (intake:rules *pool* (hash-ref req "tenant")) "rules"))))))))
 
 (define (h-page req)
-  (html-out (string-replace *page* "window.CS_WS_PORT = 0"
-                            (string-append "window.CS_WS_PORT = " (number->string (ws:port *ws*))))))
+  (html-out *page*))
 
 (define (h-health req)
-  (json-out 200 (hash "ok" #t "ws_port" (ws:port *ws*))))
+  (json-out 200 (hash "ok" #t)))
 
 (define (ws-token req)
   (let ((header (bearer-token (hash-ref (hash-ref req "headers" (hash)) "authorization" "")))
@@ -186,91 +177,41 @@
         (begin (hash-set! req "tenant" tenant) #t)
         #f)))
 
-; 回调跑在 std/websocket 的 fiber 上。这个 fiber 里可以改本文件的哈希，
-; 再调用别的模块做 hash-set! 会被 prod 拒绝。快照改走本进程的 HTTP 快照接口。
 (define (ws-on-open conn req)
   (try (ws-on-open-body conn req)
-       (catch (e) (set! *ws-note* (if (string? e) e "open-fail")))))
+       (catch (e)
+         (ws:send! conn (json-encode (hash "type" "error"
+                                           "error" (if (string? e) e "open-fail")))))))
 
 (define (ws-on-open-body conn req)
   (let ((tenant (string-append (hash-ref req "tenant" "") ""))
-        (call (string-append (query-get (hash-ref req "query" "") "call_id") ""))
-        (auth (hash-ref (hash-ref req "headers" (hash)) "authorization" ""))
-        (token (query-get (hash-ref req "query" "") "token")))
-    (let ((header (if (string=? auth "") (string-append "Bearer " token) auth)))
-      (if (not (valid-id? call 64))
-          (begin
-            (ws:send! conn "{\"type\":\"error\",\"error\":\"missing call\"}")
-            (ws:close! conn))
-          (let ((body (http-request "GET"
-                        (string-append "http://127.0.0.1:"
-                                       (number->string (webhook:port *http*))
-                                       "/api/v1/sessions/" call)
-                        ""
-                        (hash "Authorization" header)
-                        5)))
-            (hub:subscribe! tenant call (lambda (text) (ws:send! conn text)))
-            (if (string? body) (ws:send! conn body) (ws:close! conn)))))))
+        (call (string-append (query-get (hash-ref req "query" "") "call_id") "")))
+    (if (not (valid-id? call 64))
+        (begin
+          (ws:send! conn "{\"type\":\"error\",\"error\":\"missing call\"}")
+          (ws:close! conn))
+        (begin
+          (hub:subscribe! tenant call (lambda (text) (ws:send! conn text)))
+          (let ((view (intake:live *pool* tenant call -1 0)))
+            (if view
+                (ws:send! conn (json-encode (live:frame "snapshot" view)))
+                (ws:send! conn (json-encode (hash "type" "error" "error" "没有这通通话")))))))))
 
 (define (ws-on-close conn code reason)
   (let ((id (hash-ref conn "sub" #f)))
     (if (number? id) (hub:unsubscribe! id) #f)))
 
-(define (send-all! sock bv)
-  (let ((total (bytes-length bv)))
-    (let loop ((sent 0))
-      (if (>= sent total)
-          #t
-          (let ((n (try (tcp-send-bytes sock bv sent) (catch (e) -1))))
-            (if (and (number? n) (> n 0))
-                (loop (+ sent n))
-                #f))))))
-
-(define (pump! from to)
-  (let loop ()
-    (let ((chunk (try (tcp-recv-bytes-timeout from 16384 3600000) (catch (e) #f))))
-      (if (and (bytes? chunk) (> (bytes-length chunk) 0) (send-all! to chunk))
-          (loop)
-          #f))))
-
 (define (header-of req name)
   (hash-ref (hash-ref req "headers" (hash)) name ""))
-
-(define (rebuild-upgrade req)
-  (let ((query (hash-ref req "query" ""))
-        (path (hash-ref req "path" ""))
-        (host (let ((h (header-of req "host"))) (if (string=? h "") "127.0.0.1" h)))
-        (key (header-of req "sec-websocket-key"))
-        (ver (let ((v (header-of req "sec-websocket-version"))) (if (string=? v "") "13" v)))
-        (auth (header-of req "authorization")))
-    (string->bytes
-      (string-append
-        "GET " path (if (string=? query "") "" (string-append "?" query)) " HTTP/1.1\r\n"
-        "Host: " host "\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Key: " key "\r\n"
-        "Sec-WebSocket-Version: " ver "\r\n"
-        (if (string=? auth "") "" (string-append "Authorization: " auth "\r\n"))
-        "\r\n"))))
-
-(define (close-pair a b)
-  (try (tcp-close a) (catch (e) #f))
-  (try (tcp-close b) (catch (e) #f)))
 
 (define (on-upgrade req sock)
   (let ((path (hash-ref req "path" ""))
         (up (string-downcase (header-of req "upgrade"))))
     (if (and (string=? up "websocket")
              (or (string=? path "/live") (string=? path "/api/v1/live")))
-        (let ((up-sock (tcp-connect "127.0.0.1" (ws:port *ws*))))
-          (if (not (number? up-sock))
-              (json-out 502 (hash "error" "websocket upstream"))
-              (begin
-                (send-all! up-sock (rebuild-upgrade req))
-                (fiber:spawn (lambda () (pump! sock up-sock) (close-pair sock up-sock)))
-                (fiber:spawn (lambda () (pump! up-sock sock) (close-pair sock up-sock)))
-                'taken)))
+        (begin
+          (ws:adopt! *ws* sock req (hash-ref req "unread" ""))
+          'taken)
         #f)))
 
 (define (http:serve pool cfg)
@@ -280,8 +221,7 @@
     (if (or (not (string? page)) (string=? page ""))
         (error "缺少 web/console.html")
         (set! *page* page)))
-  (let ((ws (ws:make (hash "host" "127.0.0.1"
-                           "port" 0
+  (let ((ws (ws:make (hash "listen" #f
                            "path" (list "/live" "/api/v1/live")
                            "auth" ws-auth
                            "max-frame" 65536
@@ -315,7 +255,7 @@
       (ticket:install-routes! server guard)
       (webhook:start! server)
       (set! *http* server)
-      (hash "server" server "ws" ws "port" (webhook:port server) "ws-port" (ws:port ws)))))
+      (hash "server" server "ws" ws "port" (webhook:port server)))))
 
 (define (http:stop! app)
   (try (webhook:stop! (hash-ref app "server")) (catch (e) #f))

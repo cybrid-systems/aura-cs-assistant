@@ -30,10 +30,8 @@
 (define (json-array xs)
   (if (null? xs) (vector) xs))
 
-; 正文里带上 http_status。http-request 只返回 body，调用方靠这个字段区分 200 和 4xx。
-; 不用 status，转写响应已经用 status 表示 stored / duplicate。
+; 状态码放在响应上。转写正文里的 status 仍表示 stored / duplicate。
 (define (json-out status obj)
-  (if (hash? obj) (hash-set! obj "http_status" status) #f)
   (hash "status" status
         "body" (json-encode obj)
         "headers" (hash "Content-Type" "application/json; charset=utf-8"

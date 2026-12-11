@@ -1,5 +1,0 @@
-; 可热更新的工单配置。启动时 set-code 装进工作区，变更时 mutate :rebind 替换本定义。
-; 返回 (templates fields slots maps)，每行都带租户。空表是 (list)。
-(define (ticket-config)
-  (list))
-0

@@ -12,7 +12,7 @@ ws-push 1
 ws-upgrade 1
 deny-set-code 1
 deny-mutate 1
-rebind-gap 1
+rebind 1
 kb-title 退款说明
 kb-dim 3
 state closed

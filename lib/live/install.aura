@@ -1,15 +1,17 @@
-; 把一条 define 装成正在运行的函数。
-; prod 只授予 mutate:rebind。从文件加载的定义不在工作区里，set-code 又被拒绝，
-; 所以 (mutate :rebind ...) 会得到 no-workspace。这时用 eval 装上同一份源码，
-; 热更新仍然生效。rebind 一旦能用，就走 rebind。
+; 用 mutate :rebind 换上一条 define。授予 mutate:rebind 时，入口源码已经在工作区里。
+; 成功返回 rebind。失败直接报 rebind 的原因。set-code 和 eval 都不参与热更新。
+(define (live:why ok)
+  (cond ((string? ok) ok)
+        ((eq? ok #f) "rebind failed")
+        (else (format "~a" ok))))
+
 (define (live:install! name src tag)
   (if (not (string? src))
       #f
-      (let ((ok (mutate :rebind name src tag)))
+      (let ((ok (try (mutate :rebind name src tag) (catch (e) e))))
         (if (equal? ok #t)
             'rebind
-            (let ((ev (try (eval src) (catch (e) e))))
-              (if (procedure? ev) 'eval #f))))))
+            (error (string-append name ": " (live:why ok)))))))
 
 (define (live:how-text how)
-  (if (eq? how 'rebind) "rebind ok" "eval fallback"))
+  (if (eq? how 'rebind) "rebind ok" ""))

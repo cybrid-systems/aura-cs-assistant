@@ -4,7 +4,7 @@ preset = "prod"
 out = "out"
 
 # 文档化运行模式：aura run --preset prod --grant mutate:rebind,network
-# Aura 用 main 上尚未打 tag 的 nightly（std/websocket、http-request、mutate:rebind）。
+# Aura 用包含 063fc9a 的 main（尚未打 tag）：rebind 工作区、ws:adopt!、http-request 的 'response。
 # aura-pg 固定到 main 的 git 提交，索引里的 0.1.0 还没有 vector。
 [dependencies]
 aura = "nightly"

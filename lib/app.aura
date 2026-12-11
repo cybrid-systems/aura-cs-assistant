@@ -22,8 +22,6 @@
     (if (hash-ref cfg "reset" #f) (db:reset! pool) #f)
     (db:seed! pool (hash-ref cfg "tokens"))
     (ticket:seed! pool)
-    (rules:boot!)
-    (ticket:boot!)
     (if (not (rules:reload! pool))
         (error "规则装载失败")
         #f)
@@ -34,8 +32,7 @@
       (hash "pool" pool
             "server" (hash-ref http "server")
             "ws" (hash-ref http "ws")
-            "port" (hash-ref http "port")
-            "ws-port" (hash-ref http "ws-port")))))
+            "port" (hash-ref http "port")))))
 
 (define (app:stop app)
   (try (http:stop! app) (catch (e) #f))

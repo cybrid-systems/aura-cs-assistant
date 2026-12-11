@@ -84,7 +84,6 @@
     </section>
   </main>
   <script>
-    window.CS_WS_PORT = 0;
     const stateNames = { active: "通话中", closed: "已结束" };
     const speakerNames = { customer: "客户", agent: "坐席" };
     const levelNames = { important: "重要", hint: "提示", urgent: "紧急" };
@@ -310,9 +309,7 @@
 
     function listen(gen) {
       if (!running || gen !== generation) return;
-      const port = window.CS_WS_PORT;
-      if (!port) { setStatus("没有 WebSocket 端口"); return; }
-      const url = "ws://" + location.hostname + ":" + port + "/live?call_id="
+      const url = "ws://" + location.host + "/live?call_id="
         + encodeURIComponent(callId()) + "&token=" + encodeURIComponent(token());
       sawSnapshot = false;
       socket = new WebSocket(url);

@@ -1,6 +1,5 @@
 ; 出站 HTTP。需要鉴权头时走 std/net 的 http-request。
-; http-request 只返回响应体，不返回状态码，所以能从 JSON 里读到的 status 优先，
-; 否则按正文判断。传输失败是以 http-request: 开头的错误，而不是空串。
+; 尾部的 'response 返回状态码、响应头和正文。传输失败是以 http-request: 开头的错误。
 (require "std/net" all:)
 (require "std/string" all:)
 (require "lib/util")
@@ -22,26 +21,28 @@
     (try (http-request method url
                        (if (string? body) body "")
                        (if (hash? headers) headers (hash))
-                       sec)
+                       sec
+                       'response)
          (catch (e) (if (string? e) (string-append "http-request: " e) "http-request: failed")))))
 
-(define (body-status body)
-  (cond ((not (string? body)) 0)
-        ((string-prefix? body "http-request:") 0)
-        (else
-         (let ((v (try (json-parse body) (catch (e) #f))))
-           (cond ((and (hash? v) (number? (hash-ref v "http_status" #f)))
-                  (as-int (hash-ref v "http_status")))
-                 ((string-contains? (string-downcase body) "unauthorized") 401)
-                 ((string-contains? (string-downcase body) "method not allowed") 405)
-                 (else 200))))))
+(define (http:status raw)
+  (cond ((and (hash? raw) (number? (hash-ref raw "status" #f)))
+         (as-int (hash-ref raw "status")))
+        ((and (string? raw) (string-prefix? raw "http-request:")) 0)
+        (else 0)))
+
+(define (http:body raw)
+  (cond ((and (hash? raw) (string? (hash-ref raw "body" #f)))
+         (hash-ref raw "body"))
+        ((string? raw) raw)
+        (else "")))
 
 (define (http:call host port method path token obj timeout-ms)
   (let ((url (string-append "http://" host ":" (number->string port) path))
         (body (if (hash? obj) (json-encode obj) ""))
         (sec (max 1 (as-int (/ (+ timeout-ms 999) 1000)))))
     (let ((raw (http:request method url body (auth-headers token) sec)))
-      (list (body-status raw) (error-text raw)))))
+      (list (http:status raw) (error-text (http:body raw))))))
 
 (define (parse-base url)
   (let* ((rest (if (string-prefix? url "http://")

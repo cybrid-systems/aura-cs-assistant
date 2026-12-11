@@ -1,6 +1,5 @@
 ; 三种抽取器：regex、keyword、dictionary。
-; regex 用引擎的正则，有捕获组时取值是第一组，否则是整段匹配。
-; 正则按字节工作，点号对不齐汉字，所以另接受 after:前缀:字数，按字符截取。
+; regex 按码位匹配。有捕获组时取值是第一组，否则是整段匹配。
 (require "std/string" all:)
 (require "lib/util")
 
@@ -45,80 +44,18 @@
           (and (or (< before 0) (not (token-char? before)))
                (or (>= after n) (not (token-char? (string-ref text after)))))))))
 
-(define (stop-char? c)
-  (or (= c 32) (= c 44) (= c 46) (= c 10) (= c 13)
-      (= c 33) (= c 59) (= c 63)
-      (= c 12289) (= c 12290)
-      (= c 65281) (= c 65292) (= c 65307) (= c 65311)))
-
-(define (last-colon s)
-  (let loop ((i (- (string-length s) 1)))
-    (cond ((< i 0) -1)
-          ((= (string-ref s i) 58) i)
-          (else (loop (- i 1))))))
-
-(define (take-span text start maxn)
-  (let ((n (string-length text)))
-    (let loop ((i start) (left maxn) (acc ""))
-      (if (or (>= i n) (<= left 0))
-          acc
-          (let ((c (string-ref text i)))
-            (if (stop-char? c)
-                acc
-                (loop (+ i 1) (- left 1)
-                      (string-append acc (substring text i (+ i 1))))))))))
-
-(define (earliest-prefix text prefixes)
-  (let loop ((ps prefixes) (best-i -1) (best ""))
-    (if (null? ps)
-        (if (string=? best "") #f (cons best-i best))
-        (let* ((p (car ps))
-               (i (if (string=? p "") -1 (string-index text p 0)))
-               (better (and (>= i 0)
-                            (or (< best-i 0)
-                                (< i best-i)
-                                (and (= i best-i) (> (string-length p) (string-length best)))))))
-          (if better
-              (loop (cdr ps) i p)
-              (loop (cdr ps) best-i best))))))
-
-(define (parse-after pattern)
-  (if (or (not (string-prefix? pattern "after:")) (<= (string-length pattern) 6))
-      #f
-      (let* ((rest (substring pattern 6 (string-length pattern)))
-             (colon (last-colon rest)))
-        (if (< colon 1)
-            #f
-            (let ((maxn (string->number (substring rest (+ colon 1) (string-length rest))))
-                  (prefixes (slot:split-bar (string-replace (substring rest 0 colon) "," "|"))))
-              (if (and (number? maxn) (>= maxn 1) (<= maxn 64) (pair? prefixes))
-                  (cons (as-int maxn) prefixes)
-                  #f))))))
-
-(define (extract-after pattern text)
-  (let ((spec (parse-after pattern)))
-    (if (not spec)
-        #f
-        (let ((found (earliest-prefix text (cdr spec))))
-          (if (not found)
-              #f
-              (let ((span (take-span text (+ (car found) (string-length (cdr found))) (car spec))))
-                (if (string=? span "") #f span)))))))
-
 (define (extract-regex pattern text)
-  (if (string-prefix? pattern "after:")
-      (extract-after pattern text)
-      (let ((whole (try (regex-find pattern text) (catch (e) #f))))
-        (if (not (string? whole))
-            #f
-            (let ((value (if (string-contains? pattern "(")
-                             (let ((g (try (regex-replace pattern whole "$1") (catch (e) ""))))
-                               (if (and (string? g) (> (string-length g) 0)) g whole))
-                             whole)))
-              (if (or (string=? value "")
-                      (and (ascii-token? value) (not (bounded-token? text value))))
-                  #f
-                  value))))))
+  (let ((whole (try (regex-find pattern text) (catch (e) #f))))
+    (if (not (string? whole))
+        #f
+        (let ((value (if (string-contains? pattern "(")
+                         (let ((g (try (regex-replace pattern whole "$1") (catch (e) ""))))
+                           (if (and (string? g) (> (string-length g) 0)) g whole))
+                         whole)))
+          (if (or (string=? value "")
+                  (and (ascii-token? value) (not (bounded-token? text value))))
+              #f
+              value)))))
 
 (define (dict-pair raw)
   (let ((i (string-index raw "=" 0)))
@@ -185,8 +122,6 @@
        (not (string-contains? pattern "\r"))
        (not (string-contains? pattern "\t"))
        (cond ((string=? kind "regex")
-              (if (string-prefix? pattern "after:")
-                  (and (parse-after pattern) #t)
-                  (try (begin (regex-match? pattern "") #t) (catch (e) #f))))
+              (try (begin (regex-match? pattern "") #t) (catch (e) #f)))
              ((or (string=? kind "keyword") (string=? kind "dictionary")) #t)
              (else #f))))

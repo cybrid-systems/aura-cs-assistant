@@ -32,8 +32,8 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          # nightly 跟随 main。这一版依赖尚未打 tag 的 std/websocket、http-request 和 mutate:rebind。
-          # 安装脚本已经打出 nightly 提交。aura 没有 version 子命令，--version 失败时不让安装步骤退出。
+          # nightly 跟随 main。热更新、同一端口的 WebSocket 和 http-request 的状态码
+          # 依赖尚未打 tag 的提交（063fc9a 及之后）。aura 没有 version 子命令，--version 失败时不让安装步骤退出。
           aura --version || true
       - name: test
         run: aura test --preset prod --grant mutate:rebind,network

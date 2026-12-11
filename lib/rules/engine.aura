@@ -7,17 +7,19 @@
 (define *rule-src* "(define (sensitive-words)\n  (list))")
 
 (define (rules:render-row row)
-  (string-append "(list \"" (aura-escape (list-ref row 0)) "\" "
+  (string-append "(\"" (aura-escape (list-ref row 0)) "\" "
                  (number->string (list-ref row 1)) " \""
                  (aura-escape (list-ref row 2)) "\" \""
                  (aura-escape (list-ref row 3)) "\" \""
                  (aura-escape (list-ref row 4)) "\")"))
 
 (define (rules:render rows)
-  (let loop ((rs rows) (acc "(define (sensitive-words)\n  (list"))
-    (if (null? rs)
-        (string-append acc "))")
-        (loop (cdr rs) (string-append acc "\n    " (rules:render-row (car rs)))))))
+  (if (null? rows)
+      "(define (sensitive-words)\n  '())"
+      (let loop ((rs rows) (acc "(define (sensitive-words)\n  '("))
+        (if (null? rs)
+            (string-append acc "))")
+            (loop (cdr rs) (string-append acc "\n    " (rules:render-row (car rs))))))))
 
 (define (rules:install-raw! src)
   (let ((how (live:install! "sensitive-words" src "rules")))
@@ -28,42 +30,52 @@
 (define (rules:install! rows)
   (rules:install-raw! (rules:render rows)))
 
-; prod 只授予 mutate:rebind，set-code 会被拒绝。入口文件里已经有同名定义，拒绝时沿用它。
-(define (rules:denied? v)
-  (and (string? v) (string-contains? v "effect-denied")))
-
-(define (rules:boot!)
-  (let ((src (read-file "lib/rules/live.aura")))
-    (if (or (not (string? src)) (string=? src ""))
-        (error "rules: 缺少 lib/rules/live.aura")
-        (let ((ok (try (set-code src) (catch (e) e))))
-          (cond ((eq? ok #t) (begin (eval-current) #t))
-                ((rules:denied? ok) #t)
-                (else (error (if (string? ok) ok "rules: set-code 失败"))))))))
-
 (define (rules:reload! pool)
   (let ((rows (db:with pool (lambda (c) (db:load-rules c)))))
     (rules:install! rows)))
 
+; rebind 不放在数据库事务里。事务还开着时再跑 mutate，调度会停在那里。
+(define (rules:prior c tenant word)
+  (db:one c
+    "SELECT level, group_name, enabled FROM alert_rules WHERE tenant_id = $1 AND word = $2"
+    (list tenant word)))
+
+(define (rules:revert-word! pool tenant word prior)
+  (try
+    (db:with pool
+      (lambda (c)
+        (if prior
+            (db:exec c
+              "UPDATE alert_rules SET level = $3, group_name = $4, enabled = $5 WHERE tenant_id = $1 AND word = $2"
+              (list tenant word (list-ref prior 0) (list-ref prior 1) (list-ref prior 2)))
+            (db:exec c
+              "DELETE FROM alert_rules WHERE tenant_id = $1 AND word = $2"
+              (list tenant word)))))
+    (catch (e) #f)))
+
 (define (rules:upsert! pool tenant word level group enabled)
-  (let ((old *rule-src*))
+  (let ((old *rule-src*)
+        (prior (db:with pool (lambda (c) (rules:prior c tenant word)))))
     (try
-      (db:with pool
-        (lambda (c)
-          (db:transaction c
-            (lambda ()
-              (db:exec c
-                "INSERT INTO alert_rules (tenant_id, word, level, group_name, enabled) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id, word) DO UPDATE SET level = EXCLUDED.level, group_name = EXCLUDED.group_name, enabled = EXCLUDED.enabled"
-                (list tenant word level group enabled))
-              (let ((rows (db:load-rules c)))
-                (let ((how (rules:install! rows)))
-                  (if (not how)
-                      (error "规则热更新失败")
-                      (db:exec c
-                        "INSERT INTO rule_audit (tenant_id, action, word, detail, created_at_ms) VALUES ($1, 'upsert', $2, $3, $4)"
-                        (list tenant word
-                              (string-append (live:how-text how) " level=" level " enabled=" (if enabled "true" "false"))
-                              (as-int (current-time-ms)))))))))))
+      (let ((rows (db:with pool
+                    (lambda (c)
+                      (db:transaction c
+                        (lambda ()
+                          (db:exec c
+                            "INSERT INTO alert_rules (tenant_id, word, level, group_name, enabled) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id, word) DO UPDATE SET level = EXCLUDED.level, group_name = EXCLUDED.group_name, enabled = EXCLUDED.enabled"
+                            (list tenant word level group enabled))
+                          (db:load-rules c)))))))
+        (let ((how (rules:install! rows)))
+          (if (not how)
+              (error "规则热更新失败")
+              (db:with pool
+                (lambda (c)
+                  (db:exec c
+                    "INSERT INTO rule_audit (tenant_id, action, word, detail, created_at_ms) VALUES ($1, 'upsert', $2, $3, $4)"
+                    (list tenant word
+                          (string-append (live:how-text how) " level=" level " enabled=" (if enabled "true" "false"))
+                          (as-int (current-time-ms)))))))))
       (catch (e)
+        (rules:revert-word! pool tenant word prior)
         (rules:install-raw! old)
         (error (if (string? e) e "rule update failed"))))))

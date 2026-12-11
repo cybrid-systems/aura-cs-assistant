@@ -207,12 +207,12 @@
         (hash "id" "name"
               "keys" (list "姓名" "客户名" "联系人" "name")
               "extractor" "regex"
-              "pattern" "after:我姓:1"
+              "pattern" "我姓([^，。！；？,!;?. ])"
               "reason" "字段名像姓名，取称呼后的姓名")
         (hash "id" "address"
               "keys" (list "地址" "住址" "address")
               "extractor" "regex"
-              "pattern" "after:地址在,住在,地址是:32"
+              "pattern" "(?:地址在|住在|地址是)([^，。！；？,!;?. ]{1,32})"
               "reason" "字段名像地址，取地址标记后的文本")
         (hash "id" "time"
               "keys" (list "日期" "时间" "预约时间" "date" "time")
@@ -242,7 +242,7 @@
 
 (define (name-pattern entry samples)
   (if (and (samples-contain? samples "我叫") (not (samples-contain? samples "我姓")))
-      "after:我叫:4"
+      "我叫([^，。！；？,!;?. ]{1,4})"
       (hash-ref entry "pattern")))
 
 (define (model-pattern samples)
@@ -266,7 +266,7 @@
                (let ((pat (name-pattern entry samples)))
                  (with-sample
                    (slot-proposal field i "regex" pat (cap score)
-                                  (if (string=? pat "after:我叫:4")
+                                  (if (string-prefix? pat "我叫(")
                                       "样例使用「我叫」，取后面的姓名"
                                       (hash-ref entry "reason")))
                    samples)))

@@ -8,93 +8,38 @@
 
 (define *ticket-src* "(define (ticket-config)\n  (list))")
 
-; 配置渲染成一条字符串再 rebind。嵌套字面量一大，后续 mutate 会被拒绝
-; （security-schedule:commit-not-ready），两个租户的词槽表就会踩中。
-(define (flag b) (if b "1" "0"))
+; 整份配置渲染成一条 quote 字面量再 rebind。行本身就是库里的列。
+(define (lit v)
+  (cond ((eq? v #t) "#t")
+        ((eq? v #f) "#f")
+        ((number? v) (number->string (as-int v)))
+        ((string? v) (string-append "\"" (aura-escape v) "\""))
+        (else "\"\"")))
 
-(define (plain s) (if (string? s) s ""))
-
-(define (cells xs)
+(define (join-lit xs sep)
   (let loop ((ys xs) (acc ""))
     (if (null? ys)
         acc
-        (loop (cdr ys) (if (string=? acc "") (car ys) (string-append acc "\t" (car ys)))))))
+        (loop (cdr ys) (if (string=? acc "") (car ys) (string-append acc sep (car ys)))))))
 
-(define (blob-lines rows render)
-  (let loop ((rs rows) (acc ""))
-    (if (null? rs)
-        acc
-        (loop (cdr rs) (string-append acc (render (car rs)) "\n")))))
+(define (lit-row row)
+  (string-append "(" (join-lit (map lit row) " ") ")"))
 
-(define (render-template r)
-  (cells (list "T" (plain (list-ref r 0)) (plain (list-ref r 1)) (plain (list-ref r 2))
-               (plain (list-ref r 3)) (plain (list-ref r 4))
-               (flag (list-ref r 5)) (flag (list-ref r 6))
-               (number->string (as-int (list-ref r 7))))))
-
-(define (render-field r)
-  (cells (list "F" (plain (list-ref r 0)) (plain (list-ref r 1)) (plain (list-ref r 2))
-               (plain (list-ref r 3)) (plain (list-ref r 4)) (flag (list-ref r 5))
-               (plain (list-ref r 6)) (plain (list-ref r 7))
-               (number->string (as-int (list-ref r 8))) (number->string (as-int (list-ref r 9))))))
-
-(define (render-slot r)
-  (cells (list "S" (plain (list-ref r 0)) (plain (list-ref r 1)) (plain (list-ref r 2))
-               (plain (list-ref r 3)) (plain (list-ref r 4)) (flag (list-ref r 5)))))
-
-(define (render-map r)
-  (cells (list "M" (plain (list-ref r 0)) (plain (list-ref r 1))
-               (plain (list-ref r 2)) (plain (list-ref r 3)))))
-
-(define (embed-blob blob)
-  (string-replace (aura-escape blob) "\n" "\\n"))
+(define (lit-rows rows)
+  (if (null? rows)
+      "()"
+      (string-append "(" (join-lit (map lit-row rows) "\n      ") ")")))
 
 (define (ticket:source-from c)
-  (let ((blob (string-append
-                (blob-lines (db:all c "SELECT tenant_id, template_key, name, engine, summary_template, is_default, enabled, version FROM ticket_templates ORDER BY tenant_id, template_key" (list)) render-template)
-                (blob-lines (db:all c "SELECT tenant_id, template_key, field_key, label, field_type, required, enum_values, fill_policy, sort_order, max_length FROM ticket_fields ORDER BY tenant_id, template_key, sort_order, field_key" (list)) render-field)
-                (blob-lines (db:all c "SELECT tenant_id, slot_key, label, extractor, pattern, enabled FROM ticket_slots ORDER BY tenant_id, slot_key" (list)) render-slot)
-                (blob-lines (db:all c "SELECT tenant_id, template_key, field_key, slot_key FROM ticket_mappings ORDER BY tenant_id, template_key, field_key" (list)) render-map))))
-    (string-append "(define (ticket-config) \"" (embed-blob blob) "\")")))
-
-(define (parse-num s)
-  (let ((n (string->number s)))
-    (if (number? n) (as-int n) 0)))
-
-(define (parse-t c)
-  (list (list-ref c 1) (list-ref c 2) (list-ref c 3) (list-ref c 4) (list-ref c 5)
-        (string=? (list-ref c 6) "1") (string=? (list-ref c 7) "1") (parse-num (list-ref c 8))))
-
-(define (parse-f c)
-  (list (list-ref c 1) (list-ref c 2) (list-ref c 3) (list-ref c 4) (list-ref c 5)
-        (string=? (list-ref c 6) "1") (list-ref c 7) (list-ref c 8)
-        (parse-num (list-ref c 9)) (parse-num (list-ref c 10))))
-
-(define (parse-s c)
-  (list (list-ref c 1) (list-ref c 2) (list-ref c 3) (list-ref c 4) (list-ref c 5)
-        (string=? (list-ref c 6) "1")))
-
-(define (parse-m c)
-  (list (list-ref c 1) (list-ref c 2) (list-ref c 3) (list-ref c 4)))
-
-(define (parse-blob raw)
-  (let loop ((lines (if (string=? raw "") (list) (string-split raw "\n")))
-             (ts (list)) (fs (list)) (ss (list)) (ms (list)))
-    (if (null? lines)
-        (list (reverse ts) (reverse fs) (reverse ss) (reverse ms))
-        (let ((line (car lines)))
-          (if (string=? line "")
-              (loop (cdr lines) ts fs ss ms)
-              (let ((c (string-split line "\t")))
-                (cond ((and (pair? c) (string=? (car c) "T") (>= (length c) 9))
-                       (loop (cdr lines) (cons (parse-t c) ts) fs ss ms))
-                      ((and (pair? c) (string=? (car c) "F") (>= (length c) 11))
-                       (loop (cdr lines) ts (cons (parse-f c) fs) ss ms))
-                      ((and (pair? c) (string=? (car c) "S") (>= (length c) 7))
-                       (loop (cdr lines) ts fs (cons (parse-s c) ss) ms))
-                      ((and (pair? c) (string=? (car c) "M") (>= (length c) 5))
-                       (loop (cdr lines) ts fs ss (cons (parse-m c) ms)))
-                      (else (loop (cdr lines) ts fs ss ms)))))))))
+  (let ((templates (db:all c "SELECT tenant_id, template_key, name, engine, summary_template, is_default, enabled, version FROM ticket_templates ORDER BY tenant_id, template_key" (list)))
+        (fields (db:all c "SELECT tenant_id, template_key, field_key, label, field_type, required, enum_values, fill_policy, sort_order, max_length FROM ticket_fields ORDER BY tenant_id, template_key, sort_order, field_key" (list)))
+        (slots (db:all c "SELECT tenant_id, slot_key, label, extractor, pattern, enabled FROM ticket_slots ORDER BY tenant_id, slot_key" (list)))
+        (maps (db:all c "SELECT tenant_id, template_key, field_key, slot_key FROM ticket_mappings ORDER BY tenant_id, template_key, field_key" (list))))
+    (string-append "(define (ticket-config)\n  '(\n    "
+                   (lit-rows templates) "\n    "
+                   (lit-rows fields) "\n    "
+                   (lit-rows slots) "\n    "
+                   (lit-rows maps) "))")))
 
 (define (ticket:install-raw! src)
   (let ((how (live:install! "ticket-config" src "ticket")))
@@ -102,25 +47,12 @@
         (begin (set! *ticket-src* src) how)
         #f)))
 
-; prod 只授予 mutate:rebind，set-code 会被拒绝。入口文件里已经有同名定义，拒绝时沿用它。
-(define (ticket:denied? v)
-  (and (string? v) (string-contains? v "effect-denied")))
-
-(define (ticket:boot!)
-  (let ((src (read-file "lib/ticket/live.aura")))
-    (if (or (not (string? src)) (string=? src ""))
-        (error "ticket: 缺少 lib/ticket/live.aura")
-        (let ((ok (try (set-code src) (catch (e) e))))
-          (cond ((eq? ok #t) (begin (eval-current) #t))
-                ((ticket:denied? ok) #t)
-                (else (error (if (string? ok) ok "ticket: set-code 失败"))))))))
-
 (define (ticket:reload! pool)
   (ticket:install-raw! (db:with pool (lambda (c) (ticket:source-from c)))))
 
 (define (cfg-rows)
   (let ((cfg (ticket-config)))
-    (if (string? cfg) (parse-blob cfg) #f)))
+    (if (and (pair? cfg) (= (length cfg) 4)) cfg #f)))
 
 (define (pick-template tenant rows)
   (let loop ((rs rows) (fallback #f) (chosen #f))
@@ -416,24 +348,62 @@
     (list tenant (hash-ref slot "slot_key") (hash-ref slot "label")
           (hash-ref slot "extractor") (hash-ref slot "pattern") (hash-ref slot "enabled" #t))))
 
+; rebind 发生在事务提交之后。失败时按快照把四张表写回去，再装回旧定义。
+(define (ticket:table-snapshot c)
+  (list
+    (db:all c "SELECT tenant_id, template_key, name, engine, summary_template, is_default, enabled, version FROM ticket_templates ORDER BY tenant_id, template_key" (list))
+    (db:all c "SELECT tenant_id, template_key, field_key, label, field_type, required, enum_values, fill_policy, sort_order, max_length FROM ticket_fields ORDER BY tenant_id, template_key, sort_order, field_key" (list))
+    (db:all c "SELECT tenant_id, slot_key, label, extractor, pattern, enabled FROM ticket_slots ORDER BY tenant_id, slot_key" (list))
+    (db:all c "SELECT tenant_id, template_key, field_key, slot_key FROM ticket_mappings ORDER BY tenant_id, template_key, field_key" (list))))
+
+(define (ticket:insert-rows! c sql rows)
+  (let loop ((rs rows))
+    (if (null? rs)
+        #t
+        (begin (db:exec c sql (car rs)) (loop (cdr rs))))))
+
+(define (ticket:restore! c snap)
+  (db:exec c "DELETE FROM ticket_mappings" (list))
+  (db:exec c "DELETE FROM ticket_fields" (list))
+  (db:exec c "DELETE FROM ticket_slots" (list))
+  (db:exec c "DELETE FROM ticket_templates" (list))
+  (ticket:insert-rows! c
+    "INSERT INTO ticket_templates (tenant_id, template_key, name, engine, summary_template, is_default, enabled, version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+    (list-ref snap 0))
+  (ticket:insert-rows! c
+    "INSERT INTO ticket_fields (tenant_id, template_key, field_key, label, field_type, required, enum_values, fill_policy, sort_order, max_length) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
+    (list-ref snap 1))
+  (ticket:insert-rows! c
+    "INSERT INTO ticket_slots (tenant_id, slot_key, label, extractor, pattern, enabled) VALUES ($1, $2, $3, $4, $5, $6)"
+    (list-ref snap 2))
+  (ticket:insert-rows! c
+    "INSERT INTO ticket_mappings (tenant_id, template_key, field_key, slot_key) VALUES ($1, $2, $3, $4)"
+    (list-ref snap 3)))
+
 (define (ticket:commit! pool tenant action target write!)
-  (let ((old *ticket-src*))
+  (let ((old *ticket-src*)
+        (snap (db:with pool (lambda (c) (ticket:table-snapshot c)))))
     (try
-      (db:with pool
-        (lambda (c)
-          (db:transaction c
-            (lambda ()
-              (let ((detail (write! c)))
-                (let ((src (ticket:source-from c)))
-                  (let ((how (ticket:install-raw! src)))
-                    (if (not how)
-                        (error "工单配置热更新失败")
-                        (db:exec c
-                          "INSERT INTO ticket_audit (tenant_id, action, target, detail, created_at_ms) VALUES ($1, $2, $3, $4, $5)"
-                          (list tenant action target
-                                (string-append (live:how-text how) " " detail)
-                                (as-int (current-time-ms))))))))))))
+      (let ((detail (db:with pool
+                      (lambda (c)
+                        (db:transaction c (lambda () (write! c)))))))
+        (let ((src (db:with pool (lambda (c) (ticket:source-from c)))))
+          (let ((how (ticket:install-raw! src)))
+            (if (not how)
+                (error "工单配置热更新失败")
+                (db:with pool
+                  (lambda (c)
+                    (db:exec c
+                      "INSERT INTO ticket_audit (tenant_id, action, target, detail, created_at_ms) VALUES ($1, $2, $3, $4, $5)"
+                      (list tenant action target
+                            (string-append (live:how-text how) " " detail)
+                            (as-int (current-time-ms))))))))))
       (catch (e)
+        (try
+          (db:with pool
+            (lambda (c)
+              (db:transaction c (lambda () (ticket:restore! c snap)))))
+          (catch (e2) #f))
         (ticket:install-raw! old)
         (error (if (string? e) e "ticket update failed"))))))
 
@@ -464,7 +434,7 @@
         "enabled" #t
         "fields" (list
                    (spec-field "customer_name" "客户姓名" "text" #t "" "slot" 1 40
-                               "customer_name" "regex" "after:我姓:1")
+                               "customer_name" "regex" "我姓([^，。！；？,!;?. ])")
                    (spec-field "phone" "手机号" "text" #t "" "slot" 2 20
                                "phone" "regex" "(1[3-9][0-9]{9})")
                    (spec-field "order_no" "订单号" "text" #f "" "slot" 3 32
@@ -472,7 +442,7 @@
                    (spec-field "model" "产品型号" "text" #f "" "slot" 4 40
                                "model" "keyword" "KF-72LW|KFR-35GW")
                    (spec-field "address" "联系地址" "text" #f "" "slot" 5 80
-                               "address" "regex" "after:地址在,住在:32")
+                               "address" "regex" "(?:地址在|住在)([^，。！；？,!;?. ]{1,32})")
                    (spec-field "issue" "问题类型" "select" #t "制冷故障|安装|咨询" "slot" 6 40
                                "issue" "dictionary" "不制冷=制冷故障|安装=安装|咨询=咨询")
                    (spec-field "summary" "诉求摘要" "text" #f "" "summary" 7 1000 "" "" ""))))
