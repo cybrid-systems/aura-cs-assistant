@@ -1,6 +1,7 @@
-; 向量化注册表。默认 local-hash，不访问网络。
+; 向量化注册表。默认 local-hash，不访问网络，也不加载 ONNX Runtime。
 ; http 走 OpenAI /v1/embeddings，并用带 'response 的 http-request 读状态码。
-; onnx 只留注册钩子，aura-onnx 就绪后用 embed:register! 换上。
+; onnx 在 CS_EMBED_ENGINE=onnx 时才 require aura-onnx，并调用
+; onnx:make-embedder / onnx:embed。进程收尾或重载走 embed:close!。
 ; prod 只授予 mutate:rebind，vector-set! 会被拒绝，所以向量用 list->vector 一次造出。
 (require "std/net" all:)
 (require "std/string" all:)
@@ -64,11 +65,22 @@
       (add-bin! bins (remainder h2 embed:dim)
                 (* weight 0.7 (if (= (remainder h2 2) 0) 1.0 -1.0))))))
 
+(define (embed:declared-dim)
+  (env-num "CS_EMBED_DIM" 0))
+
+(define (embed:check-dim! vec)
+  (let ((n (vector-length vec))
+        (want (embed:declared-dim)))
+    (if (and (> want 0) (not (= want n)))
+        (error (string-append "向量维度 " (number->string n)
+                              " 与 CS_EMBED_DIM=" (number->string want) " 不一致"))
+        vec)))
+
 (define (embed:local text)
   (let ((bins (hash)))
     (let loop ((fs (kb:features (if (string? text) text ""))))
       (if (null? fs)
-          (normalize-bins bins)
+          (embed:check-dim! (normalize-bins bins))
           (begin
             (spill! bins (hash-ref (car fs) "term") (hash-ref (car fs) "weight"))
             (loop (cdr fs)))))))
@@ -106,7 +118,7 @@
   (let ((xs (as-num-list nums)))
     (if (not (pair? xs))
         (error "向量为空")
-        (normalize-bins (if (= (length xs) embed:dim) (copy-nums xs) (project-nums xs))))))
+        (embed:check-dim! (normalize-bins (if (= (length xs) embed:dim) (copy-nums xs) (project-nums xs)))))))
 
 (define (first-data data)
   (cond ((pair? data) (car data))
@@ -144,8 +156,114 @@
                                           (number->string (hash-ref resp "status" 0))))
                     (embed:vector-from-body (hash-ref resp "body" "")))))))))
 
+; 句柄只在真正嵌入时创建。没配路径、没授予 ffi 时，默认测试不会进到这里。
+(define *onnx-loaded* #f)
+(define *onnx-handle* #f)
+(define *onnx-dim* 0)
+
+; 编出来的 .so 不要留在 vendor/aura-onnx 里，否则锁文件里的 tree-hash 对不上。
+(define (embed:ext-candidates)
+  (list "native/libaura_onnx_ext.so"
+        "vendor/aura-onnx/native/libaura_onnx_ext.so"))
+
+(define (embed:find-ext)
+  (require "std/io" all:)
+  (let loop ((ps (embed:ext-candidates)))
+    (cond ((null? ps) #f)
+          ((file-exists? (car ps)) (car ps))
+          (else (loop (cdr ps))))))
+
+(define (embed:setenv! name value)
+  (require "std/ffi" all:)
+  (let ((fn (c-func (c-load "libc.so.6") "setenv" "(String String Int) -> Int")))
+    (if (not (procedure? fn))
+        (error "无法设置 AURA_ONNX_EXT")
+        (fn name value 1))))
+
+(define (embed:point-ext!)
+  (if (not (string=? (env-str "AURA_ONNX_EXT" "") ""))
+      #t
+      (let ((path (embed:find-ext)))
+        (if (not path)
+            (error "onnx 向量化找不到原生库。请设置 AURA_ONNX_EXT，或把 libaura_onnx_ext.so 放到 native/")
+            (embed:setenv! "AURA_ONNX_EXT" path)))))
+
+(define (embed:ffi-denied? e)
+  (and (string? e) (string-contains? e "ffi")))
+
+(define (embed:load-onnx!)
+  (if *onnx-loaded*
+      #t
+      (let ((r (try (begin
+                      (embed:point-ext!)
+                      (require "aura-onnx/lib/onnx" all:)
+                      (set! *onnx-loaded* #t)
+                      #t)
+                    (catch (e) e))))
+        (cond ((eq? r #t) #t)
+              ((embed:ffi-denied? r)
+               (error "onnx 向量化需要授予 ffi。prod 目前只接受 mutate:rebind 和 network，请用 aura run --preset ci --grant network,ffi"))
+              ((string? r) (error r))
+              (else (error "onnx 向量化加载失败"))))))
+
+(define (embed:onnx-opts model vocab)
+  (let ((opts (hash "model" model
+                    "vocab" vocab
+                    "max_length" (env-num "CS_EMBED_MAX_LEN" 512)
+                    "pooling" (env-str "CS_EMBED_POOLING" "cls"))))
+    (let ((threads (env-str "CS_EMBED_THREADS" "")))
+      (if (string=? threads "")
+          opts
+          (begin
+            (hash-set! opts "intra_threads" (env-num "CS_EMBED_THREADS" 1))
+            opts)))))
+
+(define (embed:raise v)
+  (if (error? v)
+      (error (if (string? v) v "onnx 向量化失败"))
+      v))
+
+(define (embed:ensure-onnx! model vocab)
+  (embed:load-onnx!)
+  (if *onnx-handle*
+      *onnx-handle*
+      (let ((emb (embed:raise (onnx:make-embedder (embed:onnx-opts model vocab)))))
+        (set! *onnx-handle* emb)
+        emb)))
+
+; 重复关闭是成功。没打开过也是成功。aura-onnx 自己的终结器会在进程退出时再关一次。
+(define (embed:close!)
+  (if (or (not *onnx-loaded*) (not *onnx-handle*))
+      #t
+      (let ((h *onnx-handle*))
+        (set! *onnx-handle* #f)
+        (set! *onnx-dim* 0)
+        (try (onnx:close-embedder h) (catch (e) #t))
+        #t)))
+
+(define (embed:reload!)
+  (embed:close!))
+
 (define (embed:onnx text)
-  (error "onnx 向量化尚未接入。aura-onnx 就绪后用 embed:register! 替换这个钩子"))
+  (let ((model (env-str "CS_EMBED_MODEL_PATH" ""))
+        (vocab (env-str "CS_EMBED_VOCAB_PATH" ""))
+        (body (if (string? text) text "")))
+    (if (or (string=? model "") (string=? vocab ""))
+        (error "onnx 向量化缺少 CS_EMBED_MODEL_PATH 或 CS_EMBED_VOCAB_PATH")
+        (let ((vec (embed:raise (onnx:embed (embed:ensure-onnx! model vocab) body))))
+          (let ((n (vector-length vec)))
+            (if (and (> *onnx-dim* 0) (not (= *onnx-dim* n)))
+                (error "onnx 向量维度前后不一致")
+                (begin
+                  (set! *onnx-dim* n)
+                  (embed:check-dim! vec))))))))
+
+(define (embed:active-dim)
+  (if (string=? (env-str "CS_EMBED_ENGINE" "local-hash") "onnx")
+      (if (> *onnx-dim* 0)
+          *onnx-dim*
+          (begin (embed:onnx "") *onnx-dim*))
+      embed:dim))
 
 (embed:register! "local-hash" embed:local)
 (embed:register! "http" embed:http)

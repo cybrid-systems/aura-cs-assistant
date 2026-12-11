@@ -1,6 +1,6 @@
 ; 知识文档、双路召回和通话推荐。
 ; 稀疏路是中文 BM25，稠密路用 pgvector 的 <=> 。两路用 RRF 融合。
-; 向量维度与 embed:dim 一致，列类型是 vector(128)。
+; embedding 列不固定维度。只和当前查询向量同维的行参与 <=> 。
 (require "aura-pg/client" all:)
 (require "lib/db")
 (require "lib/util")
@@ -77,8 +77,8 @@
       (list)
       (map vec-hit
            (db:all c
-             "SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category, (c.embedding <=> $2) FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id WHERE c.tenant_id = $1 ORDER BY c.embedding <=> $2 LIMIT $3"
-             (list tenant vec top-k)))))
+             "WITH matched AS MATERIALIZED (SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category, c.embedding FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id WHERE c.tenant_id = $1 AND vector_dims(c.embedding) = $4) SELECT doc_id, chunk_index, body, title, category, (embedding <=> $2) FROM matched ORDER BY embedding <=> $2 LIMIT $3"
+             (list tenant vec top-k (vector-length vec))))))
 
 (define (public-hit hit)
   (hash "doc_id" (hash-ref hit "doc_id" "")

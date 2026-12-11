@@ -1,6 +1,13 @@
 version = 1
 
 [[package]]
+name = "aura-onnx"
+version = "0.1.0"
+source = "git+https://github.com/cybrid-systems/aura-onnx"
+commit = "59d7670856c0fb22b6786ac52546a3788ccad278"
+tree-hash = "sha256:74994ef4ce6317a49776a6c3ed72ff7b697d8be833e3eed52989210b58c14b28"
+
+[[package]]
 name = "aura-pg"
 version = "0.1.0"
 source = "git+https://github.com/cybrid-systems/aura-pg"

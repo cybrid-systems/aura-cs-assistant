@@ -1,5 +1,7 @@
 ; PostgreSQL 19 访问层。aura-pg 用 main 上的 git 引用（含 vector 解码）。
-; 建表语句放在本文件。知识分块的向量维度是 128，与 embed:dim 一致。
+; 建表语句放在本文件。kb_chunks.embedding 是不限维度的 vector：
+; local-hash 写 128 维，mini.onnx 写 4 维，bge-small-zh-v1.5 写 512 维。
+; 检索时按 vector_dims 过滤，不同维度不会在同一次 <=> 里碰上。
 (require "aura-pg/client" all:)
 (require "aura-pg/pool" all:)
 (require "std/string" all:)
@@ -144,9 +146,10 @@
        doc_id TEXT NOT NULL,
        chunk_index INT NOT NULL,
        body TEXT NOT NULL,
-       embedding vector(128) NOT NULL,
+       embedding vector NOT NULL,
        PRIMARY KEY (tenant_id, doc_id, chunk_index),
        FOREIGN KEY (tenant_id, doc_id) REFERENCES kb_docs (tenant_id, doc_id) ON DELETE CASCADE)"
+    "DO $$ BEGIN IF to_regclass('public.kb_chunks') IS NOT NULL AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.kb_chunks'::regclass AND attname = 'embedding' AND NOT attisdropped AND atttypmod <> -1) THEN ALTER TABLE kb_chunks ALTER COLUMN embedding TYPE vector; END IF; END $$"
     "CREATE TABLE IF NOT EXISTS kb_recommendations (
        id BIGSERIAL PRIMARY KEY,
        tenant_id TEXT NOT NULL,

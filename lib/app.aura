@@ -1,6 +1,7 @@
 ; 进程入口：建表、灌入默认敏感词、装上可热更新规则，再监听 HTTP。
 (require "lib/util")
 (require "lib/db")
+(require "lib/kb/embed")
 (require "lib/rules/engine")
 (require "lib/ticket/slots")
 (require "lib/http/server")
@@ -36,5 +37,6 @@
 
 (define (app:stop app)
   (try (http:stop! app) (catch (e) #f))
+  (try (embed:close!) (catch (e) #f))
   (try (db:close (hash-ref app "pool")) (catch (e) #f))
   #t)

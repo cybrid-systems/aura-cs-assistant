@@ -2,7 +2,7 @@
 
 通话进行中，把客户 ASR 推来的转写文本收下来，用敏感词规则实时提醒坐席。后端是 [Aura](https://github.com/cybrid-systems/aura)，数据库是 PostgreSQL 19，经 [aura-pg](https://github.com/cybrid-systems/aura-pg) 0.1.0 访问。
 
-这一版在文本接入、敏感词告警和词槽规则工单之上，加了知识推荐：文档按租户入库，客户说完一句就用 BM25 和 pgvector 两路召回，坐席页弹出话术卡片，采纳或忽略会记下来。大模型和小模型的工单引擎还没接，接口已经留好。向量化默认用本地哈希，也可以换成 HTTP 嵌入服务。
+这一版在文本接入、敏感词告警和词槽规则工单之上，加了知识推荐：文档按租户入库，客户说完一句就用 BM25 和 pgvector 两路召回，坐席页弹出话术卡片，采纳或忽略会记下来。大模型和小模型的工单引擎还没接，接口已经留好。向量化默认用本地哈希，也可以换成 HTTP 嵌入服务，或本机的 ONNX 句向量。
 
 ## 快速开始
 
@@ -49,6 +49,44 @@ CS_FIXTURE=sim/sample-ticket.json CS_TOKEN=demo-token aura --preset prod --grant
 ```sh
 aura test --preset prod --grant mutate:rebind,network
 ```
+
+### 本地 ONNX 向量
+
+默认引擎是 `local-hash`，不装 ONNX Runtime 也能跑、也能测。要换成 [aura-onnx](https://github.com/cybrid-systems/aura-onnx)（锁在 `59d7670`）时，本机需要 g++-14、ONNX Runtime 1.32 的 C 库，以及 `aura_ext.h`。扩展编完放到项目的 `native/`，不要留在 `vendor/aura-onnx` 里，否则锁文件的 tree-hash 对不上。模型文件自己准备，不要提交进 git。
+
+```sh
+export ORT_PREFIX=/usr/local
+export AURA_INCLUDE=/path/to/aura/include
+( cd vendor/aura-onnx && native/build.sh )
+mkdir -p native
+cp vendor/aura-onnx/native/libaura_onnx_ext.so native/
+rm vendor/aura-onnx/native/libaura_onnx_ext.so
+```
+
+`BAAI/bge-small-zh-v1.5` 用 CLS 池化，向量是 512 维：
+
+```sh
+# 得到 model.onnx 和 vocab.txt。本仓库不下载、也不存放这个模型。
+optimum-cli export onnx --model BAAI/bge-small-zh-v1.5 models/bge
+
+export CS_EMBED_ENGINE=onnx
+export CS_EMBED_MODEL_PATH="$PWD/models/bge/model.onnx"
+export CS_EMBED_VOCAB_PATH="$PWD/models/bge/vocab.txt"
+export CS_EMBED_POOLING=cls          # 默认就是 cls
+export CS_EMBED_MAX_LEN=512          # 默认 512
+export CS_EMBED_THREADS=4            # 传给 ONNX Runtime 的 intra_threads
+# 不设的话会找 native/libaura_onnx_ext.so。
+# export AURA_ONNX_EXT="$PWD/native/libaura_onnx_ext.so"
+# 可选。设了就必须和模型输出维度一致，否则写入前会拒绝。
+# export CS_EMBED_DIM=512
+
+# 期望的生产命令。当前 nightly 的 prod 不接受 ffi（aura#5904），这条会在启动时被拒绝：
+# aura run --preset prod --grant mutate:rebind,network,ffi
+# 在 Aura 放开之前，用 ci 预设拿 ffi，同时保留 network：
+aura run --preset ci --grant network,ffi
+```
+
+`kb_chunks.embedding` 是不限维度的 `vector`。`local-hash` 写 128 维，上面的 bge 写 512 维，aura-onnx 自带的 `tests/fixtures/mini.onnx` 写 4 维。检索只用 `vector_dims` 和查询相同的行做 `<=>`，所以换引擎不会把别的维度卷进同一次近邻。换过引擎之后把文档重新保存一遍，旧维度的分块不会再被召回。进程在 `app:stop` 里调用 `onnx:close-embedder`；重复关闭是安全的。没有走 `app:stop` 的退出，由 aura-onnx 的终结器把还活着的会话关掉。
 
 ## 架构
 
@@ -129,15 +167,15 @@ ASR 文本  --HTTP-->  接入 lib/intake
 
 ### 知识推荐
 
-文档按 `tenant_id` 隔离。正文先按空行分成段，段内再在标点处切开，最后保证每块不超过 160 字。每块用当前向量引擎嵌入，写入 `vector(128)`。旧的 `kb_entries` 只有三维冒烟向量、也没有租户列，启动时如果还是这张占位表就删掉。
+文档按 `tenant_id` 隔离。正文先按空行分成段，段内再在标点处切开，最后保证每块不超过 160 字。每块用当前向量引擎嵌入，写入不限维度的 `vector`。旧的 `kb_entries` 只有三维冒烟向量、也没有租户列，启动时如果还是这张占位表就删掉。已经建成的 `vector(128)` 列会改成不限维度，原来的 128 维数据还在。
 
 向量引擎按名字注册，和工单引擎一样：
 
 | 引擎 | 环境变量 | 行为 |
 | --- | --- | --- |
-| `local-hash` | 默认，`CS_EMBED_ENGINE` 不设或设成这个 | 中文二字组和词做特征哈希，再 L2 归一化。没有外部依赖，测试和 CI 用它 |
+| `local-hash` | 默认，`CS_EMBED_ENGINE` 不设或设成这个 | 中文二字组和词做特征哈希，再 L2 归一化，固定 128 维。没有外部依赖，测试和 CI 用它 |
 | `http` | `CS_EMBED_URL`、`CS_EMBED_MODEL`、`CS_EMBED_KEY` | `POST` 到兼容 OpenAI `/v1/embeddings` 的地址。调用带 `'response`，好读取状态码。返回的向量如果不是 128 维，会投影到 128 维再入库 |
-| `onnx` | `CS_EMBED_ENGINE=onnx` | 钩子还在，调用会说明尚未接入。`aura-onnx` 就绪后 `(embed:register! "onnx" proc)` 换上即可 |
+| `onnx` | `CS_EMBED_ENGINE=onnx`，以及 `CS_EMBED_MODEL_PATH`、`CS_EMBED_VOCAB_PATH`。可选 `CS_EMBED_POOLING`（默认 `cls`）、`CS_EMBED_MAX_LEN`（默认 `512`）、`CS_EMBED_THREADS`、`CS_EMBED_DIM` | 调 aura-onnx 的 `onnx:make-embedder` / `onnx:embed`。维度跟模型走，不投影。`CS_EMBED_DIM` 设了就必须和输出一致 |
 
 客户一句 `is_final=true` 的转写到达后才检索。稀疏路是纯 Aura 的中文 BM25（二字组 + 词），不装 PostgreSQL 分词扩展。稠密路用 pgvector 的 `<=>` 取余弦距离最近的块。两路名次做 RRF 融合，丢掉低分噪声，返回标题、话术片段、来源、`bm25_score`、`vec_score` 和融合 `score`。同一通话里同一分块只推荐一次。结果经 WebSocket 推送，也会出现在会话快照和 SSE 里。
 
@@ -145,4 +183,4 @@ ASR 文本  --HTTP-->  接入 lib/intake
 
 ## 已知缺口
 
-热更新、同一端口上的 WebSocket、带状态码的 `http-request`、按码位的正则、`webhook:sse`，以及标准库回调里的哈希写入，用的都是当前 main 上已经合入的能力。`onnx` 向量引擎还没接。prod 只授予 `mutate:rebind`，`vector-set!` 不可用，本地哈希把向量一次性做成，不逐维改。
+热更新、同一端口上的 WebSocket、带状态码的 `http-request`、按码位的正则、`webhook:sse`，以及标准库回调里的哈希写入，用的都是当前 main 上已经合入的能力。prod 只授予 `mutate:rebind` 和 `network`，`ffi` 还加不上去（[aura#5904](https://github.com/cybrid-systems/aura/issues/5904)），所以 ONNX 模式先用 `ci` 预设。依赖形态下原生库默认相对进程工作目录（[aura-onnx#2](https://github.com/cybrid-systems/aura-onnx/issues/2)），所以扩展放到项目的 `native/`。`vector-set!` 在 prod 下不可用，本地哈希把向量一次性做成，不逐维改。
