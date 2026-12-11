@@ -1,5 +1,5 @@
 ; 把 sim/sample-call.json 里的合成通话推进正在运行的服务。
-;   CS_BASE=http://127.0.0.1:8080 CS_TOKEN=demo-token aura --preset dev --grant network sim/replay.aura
+;   CS_BASE=http://127.0.0.1:8080 CS_TOKEN=demo-token aura --preset prod --grant mutate:rebind,network sim/replay.aura
 (require "std/string" all:)
 (require "lib/http/client")
 (require "lib/sim")
@@ -23,7 +23,7 @@
 
 (define words (sim:feed call fixture))
 (define ended (sim:end call fixture 60000))
-(define ticket (call "GET" (string-append "/api/v1/ticket?call_id=" (hash-ref fixture "call_id")) #f))
+(define ticket (call "GET" (string-append "/api/v1/tickets/" (hash-ref fixture "call_id")) #f))
 (display "alerts ")
 (display (join-str words))
 (newline)

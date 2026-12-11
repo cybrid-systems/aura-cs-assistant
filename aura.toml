@@ -1,10 +1,11 @@
 name = "aura-cs-assistant"
 entry = "main.aura"
-preset = "dev"
+preset = "prod"
 out = "out"
 
-# Aura nightly 与 CI 镜像 ghcr.io/cybrid-systems/aura:nightly 对齐。
-# 热更新依赖 dev 预设里的 mutate:rebind；网络在运行时用 --grant network 打开。
+# 文档化运行模式：aura run --preset prod --grant mutate:rebind,network
+# Aura 用 main 上尚未打 tag 的 nightly（std/websocket、http-request、mutate:rebind）。
+# aura-pg 固定到 main 的 git 提交，索引里的 0.1.0 还没有 vector。
 [dependencies]
 aura = "nightly"
-aura-pg = { version = "^0.1" }
+aura-pg = { git = "https://github.com/cybrid-systems/aura-pg", version = "^0.1" }

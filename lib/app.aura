@@ -4,7 +4,6 @@
 (require "lib/rules/engine")
 (require "lib/ticket/slots")
 (require "lib/http/server")
-(require "std/webhook" all:)
 
 (define (app:config-from-env)
   (hash "pg-host" (env-str "PGHOST" "127.0.0.1")
@@ -31,10 +30,14 @@
     (if (not (ticket:reload! pool))
         (error "工单配置装载失败")
         #f)
-    (let ((server (http:serve pool cfg)))
-      (hash "pool" pool "server" server "port" (webhook:port server)))))
+    (let ((http (http:serve pool cfg)))
+      (hash "pool" pool
+            "server" (hash-ref http "server")
+            "ws" (hash-ref http "ws")
+            "port" (hash-ref http "port")
+            "ws-port" (hash-ref http "ws-port")))))
 
 (define (app:stop app)
-  (try (webhook:stop! (hash-ref app "server")) (catch (e) #f))
+  (try (http:stop! app) (catch (e) #f))
   (try (db:close (hash-ref app "pool")) (catch (e) #f))
   #t)

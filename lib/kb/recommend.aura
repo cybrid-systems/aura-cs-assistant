@@ -1,2 +1,41 @@
-; 后续阶段：知识推荐（本地 ONNX embedding + 双路召回）。项目版不启用。
+; 知识推荐还没做。这里只证明 pgvector 的 vector 列能在 PostgreSQL 19 上走通：
+; 写入合成向量，再按最近邻取回。
+(require "aura-pg/client" all:)
+(require "lib/db")
+
+(define (near? x want)
+  (and (number? x)
+       (let ((d (if (< x want) (- want x) (- x want))))
+         (< d 0.001))))
+
 (define (kb:ready?) #f)
+
+(define (kb:smoke! pool)
+  (db:with pool
+    (lambda (c)
+      (let ((oid (pg-load-vector! c)))
+        (if (not (number? oid))
+            (error "pgvector 没有装上")
+            (begin
+              (db:exec c "DELETE FROM kb_entries" (list))
+              (db:exec c "INSERT INTO kb_entries (id, title, embedding) VALUES ($1, $2, $3)"
+                       (list "kb-install" "安装说明" #(1.0 0.0 0.0)))
+              (db:exec c "INSERT INTO kb_entries (id, title, embedding) VALUES ($1, $2, $3)"
+                       (list "kb-refund" "退款说明" #(0.0 1.0 0.0)))
+              (db:exec c "INSERT INTO kb_entries (id, title, embedding) VALUES ($1, $2, $3)"
+                       (list "kb-warranty" "保修说明" #(0.0 0.0 1.0)))
+              (let ((row (db:one c
+                           "SELECT title, embedding FROM kb_entries ORDER BY embedding <=> $1 LIMIT 1"
+                           (list #(0.0 1.0 0.0)))))
+                (if (not row)
+                    (error "vector 近邻没有结果")
+                    (let ((title (list-ref row 0))
+                          (vec (list-ref row 1)))
+                      (if (and (string=? title "退款说明")
+                               (vector? vec)
+                               (= (vector-length vec) 3)
+                               (near? (vector-ref vec 0) 0.0)
+                               (near? (vector-ref vec 1) 1.0)
+                               (near? (vector-ref vec 2) 0.0))
+                          (hash "title" title "dim" (vector-length vec) "oid" oid)
+                          (error "vector 近邻结果不对")))))))))))

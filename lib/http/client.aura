@@ -1,80 +1,47 @@
-; 最小 HTTP/1.1 客户端。std/net 的 http-get / http-post 不能带 Authorization，所以直接用 socket。
-(require "std/socket" all:)
+; 出站 HTTP。需要鉴权头时走 std/net 的 http-request。
+; http-request 只返回响应体，不返回状态码，所以能从 JSON 里读到的 status 优先，
+; 否则按正文判断。传输失败是以 http-request: 开头的错误，而不是空串。
+(require "std/net" all:)
 (require "std/string" all:)
 (require "lib/util")
 
-(define (header-value head name)
-  (let loop ((lines (string-split head "\r\n")))
-    (if (null? lines)
-        ""
-        (let* ((line (car lines))
-               (colon (if (string=? line "") -1 (string-index line ":" 0))))
-          (if (and (> colon 0)
-                   (string=? (string-downcase (string-trim (substring line 0 colon))) name))
-              (string-trim (substring line (+ colon 1) (string-length line)))
-              (loop (cdr lines)))))))
+(define (auth-headers token)
+  (let ((h (hash "Accept" "application/json" "Content-Type" "application/json")))
+    (if (and (string? token) (> (string-length token) 0))
+        (hash-set! h "Authorization" (string-append "Bearer " token))
+        #f)
+    h))
 
-(define (response-complete? buf)
-  (let ((sep (if (string? buf) (string-index buf "\r\n\r\n" 0) -1)))
-    (if (< sep 0)
-        #f
-        (let* ((head (substring buf 0 sep))
-               (need (string->number (header-value head "content-length")))
-               (body (substring buf (+ sep 4) (string-length buf))))
-          (and (number? need) (>= (string-byte-length body) (as-int need)))))))
+(define (error-text v)
+  (cond ((string? v) v)
+        ((eq? v #f) "")
+        (else "")))
 
-(define (read-response sock budget-ms)
-  (let ((deadline (+ (monotonic-ms) budget-ms)))
-    (let loop ((buf ""))
-      (cond ((response-complete? buf) buf)
-            ((>= (monotonic-ms) deadline) buf)
-            (else
-             (let ((got (tcp-recv-timeout sock 65536 500)))
-               (cond ((eq? got 'timeout) (loop buf))
-                     ((and (string? got) (> (string-length got) 0))
-                      (loop (string-append buf got)))
-                     (else buf))))))))
+(define (http:request method url body headers timeout-sec)
+  (let ((sec (if (and (number? timeout-sec) (>= timeout-sec 1)) (as-int timeout-sec) 30)))
+    (try (http-request method url
+                       (if (string? body) body "")
+                       (if (hash? headers) headers (hash))
+                       sec)
+         (catch (e) (if (string? e) (string-append "http-request: " e) "http-request: failed")))))
 
-(define (status-code buf)
-  (let ((sp (if (string? buf) (string-index buf " " 0) -1)))
-    (if (< sp 0)
-        0
-        (let ((sp2 (string-index buf " " (+ sp 1))))
-          (let ((n (string->number (substring buf (+ sp 1) (if (< sp2 0) (string-length buf) sp2)))))
-            (if (number? n) (as-int n) 0))))))
-
-(define (response-body buf)
-  (let ((sep (if (string? buf) (string-index buf "\r\n\r\n" 0) -1)))
-    (if (< sep 0) "" (substring buf (+ sep 4) (string-length buf)))))
-
-(define (http:raw host port method path token body timeout-ms)
-  (let ((sock (tcp-connect host port)))
-    (if (not (number? sock))
-        (list 0 "")
-        (try
-          (let* ((auth (if (and (string? token) (> (string-length token) 0))
-                           (string-append "Authorization: Bearer " token "\r\n")
-                           ""))
-                 (payload (if (string? body) body ""))
-                 (req (string-append method " " path " HTTP/1.1\r\n"
-                                     "Host: " host ":" (number->string port) "\r\n"
-                                     auth
-                                     "Content-Type: application/json\r\n"
-                                     "Content-Length: " (number->string (string-byte-length payload)) "\r\n"
-                                     "Connection: close\r\n\r\n"
-                                     payload)))
-            (tcp-send sock req)
-            (let ((buf (read-response sock timeout-ms)))
-              (tcp-close sock)
-              (list (status-code buf) (response-body buf))))
-          (catch (e)
-            (try (tcp-close sock) (catch (e2) #f))
-            (list 0 (if (string? e) e "")))))))
+(define (body-status body)
+  (cond ((not (string? body)) 0)
+        ((string-prefix? body "http-request:") 0)
+        (else
+         (let ((v (try (json-parse body) (catch (e) #f))))
+           (cond ((and (hash? v) (number? (hash-ref v "http_status" #f)))
+                  (as-int (hash-ref v "http_status")))
+                 ((string-contains? (string-downcase body) "unauthorized") 401)
+                 ((string-contains? (string-downcase body) "method not allowed") 405)
+                 (else 200))))))
 
 (define (http:call host port method path token obj timeout-ms)
-  (http:raw host port method path token
-            (if (hash? obj) (json-encode obj) "")
-            timeout-ms))
+  (let ((url (string-append "http://" host ":" (number->string port) path))
+        (body (if (hash? obj) (json-encode obj) ""))
+        (sec (max 1 (as-int (/ (+ timeout-ms 999) 1000)))))
+    (let ((raw (http:request method url body (auth-headers token) sec)))
+      (list (body-status raw) (error-text raw)))))
 
 (define (parse-base url)
   (let* ((rest (if (string-prefix? url "http://")

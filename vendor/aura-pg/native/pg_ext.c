@@ -17,8 +17,16 @@
  * string without the version byte; bytea → bytes; date → "YYYY-MM-DD";
  * timestamp → "YYYY-MM-DD HH:MM:SS[.ffffff]" (trailing zeros trimmed);
  * timestamptz → the same + "+00"; uuid → canonical text; one-dimensional
- * int4[]/int8[]/float4[]/float8[] → vector. A malformed row or an
+ * int4[]/int8[]/float4[]/float8[] → vector. pgvector `vector` (int16 dim,
+ * int16 unused 0, then dim big-endian float32s) decodes the same way once
+ * set_vector_oid has registered that database's OID: the floats land in the
+ * typed-cell float arena and make_rows_typed builds the vector in one host
+ * call, the same path as float4[] with no NULLs. A malformed row or an
  * unsupported OID returns an error value; the caller falls back to Aura.
+ *
+ *   set_vector_oid (Int) -> Int
+ *     remember a pg_type OID that decode_rows should treat as pgvector.
+ *     Several OIDs can be registered (different databases). Not pure.
  *
  *   cc -std=c11 -O2 -shared -fPIC -I <aura>/include -I <aura>/lib pg_ext.c -o libaura_pg_ext.so
  */
@@ -62,7 +70,23 @@ static aura_v int8_value(int64_t v) {
     return g_host->make_float((double)v);
 }
 
+/* pgvector OIDs are assigned when the extension is created, so they are
+ * not in the builtin switch. Empty unless set_vector_oid is called. */
+enum { MAX_VECTOR_OIDS = 16 };
+static uint32_t g_vector_oids[MAX_VECTOR_OIDS];
+static int g_nvec;
+
+static int is_vector_oid(uint32_t oid) {
+    int i;
+    for (i = 0; i < g_nvec; ++i)
+        if (g_vector_oids[i] == oid)
+            return 1;
+    return 0;
+}
+
 static int is_supported(uint32_t oid) {
+    if (g_nvec != 0 && is_vector_oid(oid))
+        return 1;
     switch (oid) {
     case 16: case 17: case 19: case 20: case 21: case 23: case 25: case 26: case 114:
     case 700: case 701: case 1007: case 1016: case 1021: case 1022: case 1042: case 1043:
@@ -212,9 +236,43 @@ static aura_v array_value(decoder* dc, const uint8_t* p, int32_t len, uint32_t o
     return result;
 }
 
+/* pgvector binary: int16 dim, int16 unused=0, float32[dim] big-endian. */
+static int vector_layout(const uint8_t* p, int32_t len, int* dim_out) {
+    int dim, unused;
+    if (len < 4)
+        return 0;
+    dim = rd_s16(p);
+    unused = rd_s16(p + 2);
+    if (unused != 0 || dim < 1 || dim > 16000)
+        return 0;
+    if ((size_t)len != 4u + (size_t)dim * 4u)
+        return 0;
+    *dim_out = dim;
+    return 1;
+}
+
+static aura_v vector_value(decoder* dc, const uint8_t* p, int32_t len) {
+    int dim, k;
+    aura_v* items;
+    aura_v result;
+    if (!vector_layout(p, len, &dim))
+        return dc->err = "pg: bad binary vector", 0;
+    items = malloc(sizeof *items * (size_t)dim);
+    if (!items)
+        return dc->err = "pg: out of memory", 0;
+    for (k = 0; k < dim; ++k)
+        items[k] = g_host->make_float((double)rd_f32(p + 4 + 4 * (size_t)k));
+    result = g_host->make_vector(items, (size_t)dim);
+    free(items);
+    return result;
+}
+
 static aura_v column_value(decoder* dc, uint32_t oid, const uint8_t* p, int32_t len) {
     char text[64];
     int n;
+    /* g_nvec == 0 on the 10k×8 benchmark, so this does not run there. */
+    if (g_nvec != 0 && is_vector_oid(oid))
+        return vector_value(dc, p, len);
     switch (oid) {
     case 16:
         if (len != 1) break;
@@ -301,6 +359,477 @@ static aura_v make_rows_now(const aura_v* cells, size_t nrows, size_t ncols) {
 }
 #endif
 
+#ifdef AURA_EXT_HAS_MAKE_ROWS_TYPED
+/* aura#5856 make_rows_typed: the decoder describes each cell in place and
+ * the host mints every value and pair in bulk. Text and bytes cells point
+ * into the receive buffer; formatted text (date, timestamp, uuid) and
+ * float arrays go to small arenas, addressed by offset until the call. */
+#define CELL_ARENA 0x100u
+
+typedef struct typed_batch {
+    int64_t day;      /* the day day_text holds (rows of one query mostly share days) */
+    int day_len;      /* 0: empty */
+    char day_text[16];
+    aura_cell* cells;
+    char* text;
+    size_t text_len, text_cap;
+    double* nums;
+    size_t nums_len, nums_cap;
+} typed_batch;
+
+/* date_text through the batch's one-day cache. */
+static int cached_date(typed_batch* tb, char* out, size_t cap, int64_t days) {
+    if (tb->day_len <= 0 || tb->day != days) {
+        int n = date_text(tb->day_text, sizeof tb->day_text, days);
+        if (n < 0 || (size_t)n >= sizeof tb->day_text) {
+            tb->day_len = 0; /* too long to cache: format in place */
+            return date_text(out, cap, days);
+        }
+        tb->day = days;
+        tb->day_len = n;
+    }
+    if ((size_t)tb->day_len >= cap)
+        return -1;
+    memcpy(out, tb->day_text, (size_t)tb->day_len + 1);
+    return tb->day_len;
+}
+
+/* timestamp_text with the date part from the cache; same text. */
+static int cached_timestamp(typed_batch* tb, char* out, size_t cap, int64_t us) {
+    const int64_t day_us = 86400000000LL;
+    int64_t days = us / day_us;
+    int64_t rest, secs, frac;
+    int n;
+    if (us % day_us < 0)
+        days -= 1;
+    rest = us - days * day_us;
+    secs = rest / 1000000;
+    frac = rest % 1000000;
+    n = cached_date(tb, out, cap, days);
+    if (n < 0 || (size_t)n + 17 > cap)
+        return -1;
+    out[n] = ' ';
+    two(out + n + 1, (int)(secs / 3600));
+    out[n + 3] = ':';
+    two(out + n + 4, (int)(secs % 3600 / 60));
+    out[n + 6] = ':';
+    two(out + n + 7, (int)(secs % 60));
+    n += 9;
+    if (frac != 0) {
+        int k = 6, j;
+        char f[6];
+        for (j = 5; j >= 0; --j) {
+            f[j] = (char)('0' + frac % 10);
+            frac /= 10;
+        }
+        while (k > 1 && f[k - 1] == '0')
+            --k;
+        out[n++] = '.';
+        for (j = 0; j < k; ++j)
+            out[n++] = f[j];
+    }
+    out[n] = 0;
+    return n;
+}
+
+static int has_make_rows_typed(void) {
+    return g_host->size >= offsetof(aura_host_api, make_rows_typed) + sizeof(void*) &&
+           g_host->make_rows_typed != 0;
+}
+
+/* Reserve n bytes at the arena tail and return them; the caller fills them.
+ * Offsets, not pointers, go into cells: a later realloc moves the arena. */
+static char* arena_reserve(typed_batch* tb, size_t n) {
+    if (tb->text_len + n > tb->text_cap) {
+        size_t cap = tb->text_cap ? tb->text_cap : 4096;
+        char* grown;
+        while (cap < tb->text_len + n)
+            cap *= 2;
+        grown = realloc(tb->text, cap);
+        if (!grown)
+            return NULL;
+        tb->text = grown;
+        tb->text_cap = cap;
+    }
+    return tb->text + tb->text_len;
+}
+
+static int arena_text(typed_batch* tb, aura_cell* cell, const char* p, size_t n) {
+    if (tb->text_len + n > tb->text_cap) {
+        size_t cap = tb->text_cap ? tb->text_cap : 4096;
+        char* grown;
+        while (cap < tb->text_len + n)
+            cap *= 2;
+        grown = realloc(tb->text, cap);
+        if (!grown)
+            return -1;
+        tb->text = grown;
+        tb->text_cap = cap;
+    }
+    memcpy(tb->text + tb->text_len, p, n);
+    cell->kind = CELL_ARENA | AURA_CELL_STRING;
+    cell->len = (uint32_t)n;
+    cell->u.i = (int64_t)tb->text_len;
+    tb->text_len += n;
+    return 0;
+}
+
+/* pgvector binary into the float arena (one bulk vector, no per-element
+ * make_float). 1 ok, 0 malformed, -1 out of memory. */
+static int arena_vector(typed_batch* tb, aura_cell* cell, const uint8_t* p, int32_t len) {
+    int dim, k;
+    if (!vector_layout(p, len, &dim))
+        return 0;
+    if (tb->nums_len + (size_t)dim > tb->nums_cap) {
+        size_t cap = tb->nums_cap ? tb->nums_cap : 1024;
+        double* grown;
+        while (cap < tb->nums_len + (size_t)dim)
+            cap *= 2;
+        grown = realloc(tb->nums, cap * sizeof *grown);
+        if (!grown)
+            return -1;
+        tb->nums = grown;
+        tb->nums_cap = cap;
+    }
+    for (k = 0; k < dim; ++k)
+        tb->nums[tb->nums_len + (size_t)k] = (double)rd_f32(p + 4 + 4 * (size_t)k);
+    cell->kind = CELL_ARENA | AURA_CELL_FLOATS;
+    cell->len = (uint32_t)dim;
+    cell->u.i = (int64_t)tb->nums_len;
+    tb->nums_len += (size_t)dim;
+    return 1;
+}
+
+/* float4[] / float8[] without NULLs as a FLOATS cell; 1 when it applies. */
+static int arena_floats(typed_batch* tb, aura_cell* cell, const uint8_t* p, int32_t len, uint32_t oid) {
+    int32_t ndim, n, k;
+    size_t off = 20, el_len = oid == 1021 ? 4 : 8;
+    if (len < 12)
+        return 0;
+    ndim = rd_s32(p);
+    if (ndim == 0) {
+        cell->kind = CELL_ARENA | AURA_CELL_FLOATS;
+        cell->len = 0;
+        cell->u.i = (int64_t)tb->nums_len;
+        return 1;
+    }
+    if (ndim != 1 || rd_s32(p + 4) != 0 || len < 20)
+        return 0; /* NULLs or several dimensions: the generic path */
+    n = rd_s32(p + 12);
+    if (n < 0 || (size_t)len != off + (size_t)n * (4 + el_len))
+        return 0;
+    if (tb->nums_len + (size_t)n > tb->nums_cap) {
+        size_t cap = tb->nums_cap ? tb->nums_cap : 1024;
+        double* grown;
+        while (cap < tb->nums_len + (size_t)n)
+            cap *= 2;
+        grown = realloc(tb->nums, cap * sizeof *grown);
+        if (!grown)
+            return -1;
+        tb->nums = grown;
+        tb->nums_cap = cap;
+    }
+    for (k = 0; k < n; ++k) {
+        if (rd_s32(p + off) != (int32_t)el_len)
+            return 0;
+        off += 4;
+        tb->nums[tb->nums_len + (size_t)k] = oid == 1021 ? (double)rd_f32(p + off) : rd_f64(p + off);
+        off += el_len;
+    }
+    cell->kind = CELL_ARENA | AURA_CELL_FLOATS;
+    cell->len = (uint32_t)n;
+    cell->u.i = (int64_t)tb->nums_len;
+    tb->nums_len += (size_t)n;
+    return 1;
+}
+
+static void cell_int(aura_cell* cell, int64_t v) {
+    cell->kind = AURA_CELL_INT;
+    cell->len = 0;
+    cell->u.i = v;
+}
+
+static void cell_float(aura_cell* cell, double v) {
+    cell->kind = AURA_CELL_FLOAT;
+    cell->len = 0;
+    cell->u.f = v;
+}
+
+static void cell_data(aura_cell* cell, uint32_t kind, const uint8_t* p, size_t n) {
+    cell->kind = kind;
+    cell->len = (uint32_t)n;
+    cell->u.p = p;
+}
+
+static void cell_value(aura_cell* cell, aura_v v) {
+    cell->kind = AURA_CELL_VALUE;
+    cell->len = 0;
+    cell->u.v = v;
+}
+
+/* Out of line so column_cell's hot switch does not grow. 0, or -1. */
+static int column_cell_vector(decoder* dc, typed_batch* tb, aura_cell* cell, uint32_t oid, const uint8_t* p,
+                              int32_t len) {
+    if (g_nvec != 0 && is_vector_oid(oid)) {
+        int vr = arena_vector(tb, cell, p, len);
+        if (vr < 0)
+            return dc->err = "pg: out of memory", -1;
+        if (vr == 0)
+            return dc->err = "pg: bad binary vector", -1;
+        return 0;
+    }
+    dc->err = "pg: binary decode unsupported for type oid";
+    return -1;
+}
+
+/* Same values as column_value, as a typed cell. 0, or -1 with dc->err. */
+static int column_cell(decoder* dc, typed_batch* tb, aura_cell* cell, uint32_t oid, const uint8_t* p,
+                       int32_t len) {
+    char text[64];
+    int n, r;
+    if ((size_t)len > 0xffffffffu)
+        return dc->err = "pg: column too long", -1;
+    switch (oid) {
+    case 16:
+        if (len != 1) break;
+        cell_value(cell, p[0] != 0 ? (aura_v)AURA_V_TRUE : (aura_v)AURA_V_FALSE);
+        return 0;
+    case 21:
+        if (len != 2) break;
+        cell_int(cell, rd_s16(p));
+        return 0;
+    case 23:
+        if (len != 4) break;
+        cell_int(cell, rd_s32(p));
+        return 0;
+    case 26:
+        if (len != 4) break;
+        cell_int(cell, (int64_t)rd_u32(p));
+        return 0;
+    case 20:
+        if (len != 8) break;
+        cell_int(cell, rd_s64(p));
+        return 0;
+    case 700:
+        if (len != 4) break;
+        cell_float(cell, (double)rd_f32(p));
+        return 0;
+    case 701:
+        if (len != 8) break;
+        cell_float(cell, rd_f64(p));
+        return 0;
+    case 25: case 1043: case 19: case 1042: case 114:
+        cell_data(cell, AURA_CELL_STRING, p, (size_t)len);
+        return 0;
+    case 3802:
+        if (len < 1) break;
+        cell_data(cell, AURA_CELL_STRING, p + 1, (size_t)len - 1);
+        return 0;
+    case 17:
+        cell_data(cell, AURA_CELL_BYTES, p, (size_t)len);
+        return 0;
+    case 1082:
+    case 1114: case 1184:
+    case 2950:
+        break; /* formatted below */
+    case 1021: case 1022:
+        r = arena_floats(tb, cell, p, len, oid);
+        if (r < 0)
+            return dc->err = "pg: out of memory", -1;
+        if (r > 0)
+            return 0;
+        /* fall through */
+    case 1007: case 1016: {
+        aura_v v = array_value(dc, p, len, oid);
+        if (dc->err)
+            return -1;
+        cell_value(cell, v);
+        return 0;
+    }
+    default:
+        /* Known OIDs never land here, so the benchmark's switch stays put.
+         * pgvector is dynamic and only checked on this cold path. */
+        return column_cell_vector(dc, tb, cell, oid, p, len);
+    }
+    switch (oid) {
+    case 1082:
+        if (len != 4) break;
+        n = cached_date(tb, text, sizeof text, rd_s32(p));
+        if (n < 0) break;
+        return arena_text(tb, cell, text, (size_t)n) == 0 ? 0 : (dc->err = "pg: out of memory", -1);
+    case 1114: case 1184: {
+        size_t off = tb->text_len;
+        char* dst;
+        if (len != 8) break;
+        dst = arena_reserve(tb, 32);
+        if (!dst)
+            return dc->err = "pg: out of memory", -1;
+        n = cached_timestamp(tb, dst, 32, rd_s64(p));
+        if (n < 0) break;
+        if (oid == 1184) {
+            if ((size_t)n + 3 > 32) break;
+            memcpy(dst + n, "+00", 3);
+            n += 3;
+        }
+        cell->kind = CELL_ARENA | AURA_CELL_STRING;
+        cell->len = (uint32_t)n;
+        cell->u.i = (int64_t)off;
+        tb->text_len = off + (size_t)n;
+        return 0;
+    }
+    case 2950: {
+        static const char hex[] = "0123456789abcdef";
+        int i, o = 0;
+        if (len != 16) break;
+        for (i = 0; i < 16; ++i) {
+            if (i == 4 || i == 6 || i == 8 || i == 10)
+                text[o++] = '-';
+            text[o++] = hex[p[i] >> 4];
+            text[o++] = hex[p[i] & 15];
+        }
+        return arena_text(tb, cell, text, (size_t)o) == 0 ? 0 : (dc->err = "pg: out of memory", -1);
+    }
+    default:
+        break;
+    }
+    dc->err = "pg: bad binary column length";
+    return -1;
+}
+
+static aura_v decode_rows_typed(const aura_bytes_view* buf, size_t pos, const uint32_t* oids, size_t ncols,
+                                aura_v null) {
+    typed_batch tb;
+    size_t cap = 256, nrows = 0, i;
+    decoder dc;
+    aura_v out[2];
+    const char* err = 0;
+    memset(&tb, 0, sizeof tb);
+    {
+        /* Size the cell, text and float buffers from the complete DataRows
+         * already in buf (a header walk), so the decode does not realloc. */
+        size_t scan = pos, rows = 0, body = 0;
+        while (scan + 5 <= buf->len && buf->data[scan] == 'D') {
+            uint32_t mlen = rd_u32(buf->data + scan + 1);
+            if (mlen < 6 || scan + 1 + (size_t)mlen > buf->len)
+                break;
+            ++rows;
+            body += mlen;
+            scan += 1 + (size_t)mlen;
+        }
+        if (rows > cap)
+            cap = rows;
+        tb.text_cap = 2 * body + 64;
+        tb.text = malloc(tb.text_cap);
+        /* float4[] is 8 wire bytes per double (length + value). pgvector is
+         * 4. Only the vector case sizes for that; the 10k×8 bench has no
+         * vector OID registered, so it keeps the old body/8 allocation. */
+        {
+            int vec_cols = 0;
+            if (g_nvec != 0) {
+                size_t ci;
+                for (ci = 0; ci < ncols; ++ci)
+                    if (is_vector_oid(oids[ci]))
+                        vec_cols = 1;
+            }
+            tb.nums_cap = (vec_cols ? body / 4 : body / 8) + 16;
+        }
+        tb.nums = malloc(tb.nums_cap * sizeof *tb.nums);
+        if (!tb.text || !tb.nums) {
+            free(tb.text);
+            free(tb.nums);
+            return fail("pg: out of memory");
+        }
+    }
+    tb.cells = malloc(sizeof *tb.cells * cap * ncols);
+    if (!tb.cells) {
+        free(tb.text);
+        free(tb.nums);
+        return fail("pg: out of memory");
+    }
+    dc.null = null;
+    dc.err = 0;
+    while (pos + 5 <= buf->len && buf->data[pos] == 'D') {
+        uint32_t mlen = rd_u32(buf->data + pos + 1);
+        const uint8_t* body = buf->data + pos + 5;
+        size_t end, c;
+        int16_t n;
+        aura_cell* row;
+        if (mlen < 6 || pos + 1 + (size_t)mlen > buf->len)
+            break; /* incomplete: the caller reads more */
+        end = pos + 1 + (size_t)mlen;
+        n = rd_s16(body);
+        if (n < 0 || (size_t)n != ncols) {
+            err = "pg: DataRow column count does not match the RowDescription";
+            break;
+        }
+        if (nrows == cap) {
+            aura_cell* grown = realloc(tb.cells, sizeof *tb.cells * cap * 2 * ncols);
+            if (!grown) {
+                err = "pg: out of memory";
+                break;
+            }
+            tb.cells = grown;
+            cap *= 2;
+        }
+        row = tb.cells + nrows * ncols;
+        c = pos + 7;
+        for (i = 0; i < ncols; ++i) {
+            int32_t len;
+            if (c + 4 > end)
+                break;
+            len = rd_s32(buf->data + c);
+            c += 4;
+            if (len < 0) {
+                cell_value(&row[i], null);
+                continue;
+            }
+            if (c + (size_t)len > end)
+                break;
+            if (column_cell(&dc, &tb, &row[i], oids[i], buf->data + c, len) != 0)
+                break;
+            c += (size_t)len;
+        }
+        if (dc.err || i != ncols) {
+            err = dc.err ? dc.err : "pg: malformed DataRow";
+            break;
+        }
+        ++nrows;
+        pos = end;
+    }
+    if (!err) {
+        for (i = 0; i < nrows * ncols; ++i) {
+            aura_cell* cell = &tb.cells[i];
+            if (!(cell->kind & CELL_ARENA))
+                continue;
+            cell->kind &= ~CELL_ARENA;
+            if (cell->kind == AURA_CELL_STRING)
+                cell->u.p = tb.text + cell->u.i;
+            else
+                cell->u.p = tb.nums + cell->u.i;
+        }
+        out[0] = g_host->make_rows_typed(tb.cells, nrows, ncols);
+    }
+    free(tb.cells);
+    free(tb.text);
+    free(tb.nums);
+    if (err)
+        return fail(err);
+    out[1] = g_host->make_int((int64_t)pos);
+    return g_host->make_vector(out, 2);
+}
+#else
+static int has_make_rows_typed(void) { return 0; }
+static aura_v decode_rows_typed(const aura_bytes_view* buf, size_t pos, const uint32_t* oids, size_t ncols,
+                                aura_v null) {
+    (void)buf;
+    (void)pos;
+    (void)oids;
+    (void)ncols;
+    (void)null;
+    return fail("pg: make_rows_typed unavailable");
+}
+#endif
+
 static aura_v pg_decode_rows(const aura_v* args, size_t nargs) {
     aura_bytes_view buf, oidv;
     int64_t off = 0;
@@ -338,6 +867,13 @@ static aura_v pg_decode_rows(const aura_v* args, size_t nargs) {
             free(rows);
             return fail("pg: binary decode unsupported for type oid");
         }
+    }
+    if (ncols > 0 && has_make_rows_typed()) {
+        aura_v result = decode_rows_typed(&buf, (size_t)off, oids, ncols, args[3]);
+        free(oids);
+        free(cols);
+        free(rows);
+        return result;
     }
     dc.null = args[3];
     dc.err = 0;
@@ -409,6 +945,20 @@ static aura_v pg_decode_rows(const aura_v* args, size_t nargs) {
     return g_host->make_vector(out, 2);
 }
 
+static aura_v pg_set_vector_oid(const aura_v* args, size_t nargs) {
+    int64_t oid = 0;
+    int i;
+    if (nargs != 1 || g_host->as_int(args[0], &oid) != 0 || oid <= 0 || oid > 0xffffffffLL)
+        return fail("pg: set_vector_oid expects a type oid");
+    for (i = 0; i < g_nvec; ++i)
+        if (g_vector_oids[i] == (uint32_t)oid)
+            return g_host->make_int(oid);
+    if (g_nvec >= MAX_VECTOR_OIDS)
+        return fail("pg: too many vector oids");
+    g_vector_oids[g_nvec++] = (uint32_t)oid;
+    return g_host->make_int(oid);
+}
+
 static aura_v pg_supported(const aura_v* args, size_t nargs) {
     int64_t oid = 0;
     if (nargs != 1 || g_host->as_int(args[0], &oid) != 0 || oid < 0 || oid > 0xffffffffLL)
@@ -435,5 +985,6 @@ int aura_ext_init(const aura_host_api* host, void (*reg)(const aura_prim_desc*))
         return -1; /* needs aura#5841; aura-pg falls back to the Aura decoder */
     publish(reg, "decode_rows", "(Bytes Int Bytes Any) -> Vector", 0, pg_decode_rows);
     publish(reg, "supported", "(Int) -> Int", AURA_EXT_PURE, pg_supported);
+    publish(reg, "set_vector_oid", "(Int) -> Int", 0, pg_set_vector_oid);
     return 0;
 }

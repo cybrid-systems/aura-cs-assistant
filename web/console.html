@@ -84,6 +84,7 @@
     </section>
   </main>
   <script>
+    window.CS_WS_PORT = 0;
     const stateNames = { active: "通话中", closed: "已结束" };
     const speakerNames = { customer: "客户", agent: "坐席" };
     const levelNames = { important: "重要", hint: "提示", urgent: "紧急" };
@@ -246,10 +247,10 @@
       if (!changes.length) { setStatus("没有修改"); return; }
       let last = null;
       for (const change of changes) {
-        const res = await fetch("/api/v1/ticket/field", {
+        const res = await fetch("/api/v1/tickets/" + encodeURIComponent(activeCall || callId()) + "/fields", {
           method: "POST",
           headers: { Authorization: "Bearer " + token(), "Content-Type": "application/json" },
-          body: JSON.stringify({ call_id: activeCall || callId(), field_key: change.key, value: change.value })
+          body: JSON.stringify({ field_key: change.key, value: change.value })
         });
         if (!res.ok) { setStatus("工单保存失败"); return; }
         last = await res.json();
@@ -259,10 +260,10 @@
     }
 
     async function confirmTicket() {
-      const res = await fetch("/api/v1/ticket/confirm", {
+      const res = await fetch("/api/v1/tickets/" + encodeURIComponent(activeCall || callId()) + "/confirm", {
         method: "POST",
         headers: { Authorization: "Bearer " + token(), "Content-Type": "application/json" },
-        body: JSON.stringify({ call_id: activeCall || callId() })
+        body: "{}"
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { setStatus(data.error || "确认失败"); return; }
@@ -284,39 +285,57 @@
       });
     }
 
-    async function poll(gen) {
+    let socket = null;
+    let sawSnapshot = false;
+
+    function applyView(data, reset) {
+      if (reset) {
+        afterSeg = -1;
+        afterAlert = 0;
+        document.getElementById("transcript").textContent = "";
+        document.getElementById("alerts").textContent = "";
+      }
+      document.getElementById("call-state").textContent = stateNames[data.state] || data.state || "未连接";
+      appendSegments(data.segments || []);
+      appendAlerts(data.alerts || []);
+      if (data.ticket) renderTicket(data.ticket);
+      if (data.state === "closed") {
+        running = false;
+        setStatus("通话已结束");
+        if (socket) socket.close();
+      } else {
+        setStatus("监听中");
+      }
+    }
+
+    function listen(gen) {
       if (!running || gen !== generation) return;
-      const q = new URLSearchParams({
-        call_id: callId(),
-        after_segment: String(afterSeg),
-        after_alert: String(afterAlert),
-        wait_ms: "8000"
-      });
-      try {
-        const res = await fetch("/api/v1/live?" + q.toString(), {
-          headers: { Authorization: "Bearer " + token() }
-        });
+      const port = window.CS_WS_PORT;
+      if (!port) { setStatus("没有 WebSocket 端口"); return; }
+      const url = "ws://" + location.hostname + ":" + port + "/live?call_id="
+        + encodeURIComponent(callId()) + "&token=" + encodeURIComponent(token());
+      sawSnapshot = false;
+      socket = new WebSocket(url);
+      socket.addEventListener("message", (ev) => {
         if (gen !== generation) return;
-        if (res.status === 401) { setStatus("鉴权失败"); running = false; return; }
-        if (res.status === 404) { setStatus("等待通话 " + callId()); setTimeout(() => poll(gen), 1000); return; }
-        if (!res.ok) { setStatus("服务返回 " + res.status); setTimeout(() => poll(gen), 1000); return; }
-        const data = await res.json();
-        document.getElementById("call-state").textContent = stateNames[data.state] || data.state;
-        appendSegments(data.segments || []);
-        appendAlerts(data.alerts || []);
-        if (data.ticket) renderTicket(data.ticket);
-        if (data.state === "closed") {
-          running = false;
-          setStatus("通话已结束");
+        let data = {};
+        try { data = JSON.parse(ev.data); } catch (err) { return; }
+        if (data.type === "error") {
+          setStatus(data.error || "监听失败");
           return;
         }
-        setStatus("监听中");
-        poll(gen);
-      } catch (err) {
-        if (gen !== generation) return;
+        if (data.type === "snapshot") {
+          sawSnapshot = true;
+          applyView(data, true);
+        } else if (data.type === "update" && sawSnapshot) {
+          applyView(data, false);
+        }
+      });
+      socket.addEventListener("close", () => {
+        if (!running || gen !== generation) return;
         setStatus("连接中断，正在重试");
-        setTimeout(() => poll(gen), 1000);
-      }
+        setTimeout(() => listen(gen), 1000);
+      });
     }
 
     document.getElementById("start").addEventListener("click", () => {
@@ -330,11 +349,13 @@
       document.getElementById("ticket").textContent = "";
       setStatus("正在连接");
       loadRules();
-      poll(generation);
+      if (socket) { try { socket.close(); } catch (err) { /* 旧连接 */ } }
+      listen(generation);
     });
     document.getElementById("stop").addEventListener("click", () => {
       running = false;
       generation += 1;
+      if (socket) socket.close();
       setStatus("已停止");
     });
     document.getElementById("tab-alerts").addEventListener("click", () => showTab("alerts"));
@@ -342,7 +363,7 @@
     document.getElementById("add").addEventListener("click", async () => {
       const word = document.getElementById("word").value.trim();
       if (!word) return;
-      const res = await fetch("/api/v1/rules/upsert", {
+      const res = await fetch("/api/v1/rules", {
         method: "POST",
         headers: { Authorization: "Bearer " + token(), "Content-Type": "application/json" },
         body: JSON.stringify({ word, level: "important", group: "sensitive", enabled: true })

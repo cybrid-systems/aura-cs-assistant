@@ -1,4 +1,4 @@
-; 工单草稿、模板和词槽的 HTTP 入口。路径按动作拆开，因为 std/webhook 不能在同一路径上分方法。
+; 工单草稿、模板和词槽的 HTTP 入口。同一路径按方法分发，通话编号在路径里。
 (require "std/webhook" all:)
 (require "std/string" all:)
 (require "lib/db")
@@ -6,6 +6,7 @@
 (require "lib/ticket/config")
 (require "lib/ticket/draft")
 (require "lib/ticket/initgen")
+(require "lib/live/push")
 
 (define *ticket-pool* #f)
 
@@ -62,9 +63,8 @@
   snap)
 
 (define (call-of req)
-  (let ((q (hash-ref req "query" "")))
-    (let ((call (query-get q "call_id")))
-      (if (valid-id? call 64) call #f))))
+  (let ((call (hash-ref (hash-ref req "params" (hash)) "call_id" "")))
+    (if (valid-id? call 64) call #f)))
 
 (define (h-ticket-get req)
   (let ((call (call-of req)))
@@ -76,11 +76,11 @@
               (json-out 404 (hash "error" "没有这通通话")))))))
 
 (define (h-ticket-field req)
-  (let ((obj (read-json req)))
+  (let ((obj (read-json req))
+        (call (let ((p (call-of req))) (if p p ""))))
     (if (not (hash? obj))
         (json-out 400 (hash "error" "invalid json"))
-        (let ((call (hash-ref obj "call_id" ""))
-              (key (hash-ref obj "field_key" ""))
+        (let ((key (hash-ref obj "field_key" ""))
               (value (hash-ref obj "value" 'missing)))
           (cond ((not (valid-id? call 64)) (json-out 400 (hash "error" "缺少 call_id")))
                 ((not (valid-id? key 64)) (json-out 400 (hash "error" "缺少 field_key")))
@@ -88,20 +88,21 @@
                 (else
                  (let ((result (ticket:edit! *ticket-pool* (hash-ref req "tenant") call key value)))
                    (if (= (car result) 200)
-                       (json-out 200 (ticket:ready-body (cdr result)))
+                       (begin
+                         (live:push! *ticket-pool* (hash-ref req "tenant") call)
+                         (json-out 200 (ticket:ready-body (cdr result))))
                        (json-out (car result) (hash "error" (cdr result)))))))))))
 
 (define (h-ticket-confirm req)
-  (let ((obj (read-json req)))
-    (if (not (hash? obj))
-        (json-out 400 (hash "error" "invalid json"))
-        (let ((call (hash-ref obj "call_id" "")))
-          (if (not (valid-id? call 64))
-              (json-out 400 (hash "error" "缺少 call_id"))
-              (let ((result (ticket:confirm! *ticket-pool* (hash-ref req "tenant") call)))
-                (if (= (car result) 200)
-                    (json-out 200 (ticket:ready-body (cdr result)))
-                    (json-out (car result) (hash "error" (cdr result))))))))))
+  (let ((call (call-of req)))
+    (if (not call)
+        (json-out 400 (hash "error" "缺少 call_id"))
+        (let ((result (ticket:confirm! *ticket-pool* (hash-ref req "tenant") call)))
+          (if (= (car result) 200)
+              (begin
+                (live:push! *ticket-pool* (hash-ref req "tenant") call)
+                (json-out 200 (ticket:ready-body (cdr result))))
+              (json-out (car result) (hash "error" (cdr result))))))))
 
 (define (h-ticket-config req)
   (json-out 200 (ready-snapshot (ticket:snapshot (hash-ref req "tenant")))))
@@ -175,12 +176,12 @@
                                "samples" clean)))))))))))
 
 (define (ticket:install-routes! server guard)
-  (webhook:route! server "/api/v1/ticket" (list "GET") (guard h-ticket-get))
-  (webhook:route! server "/api/v1/ticket/field" (list "POST") (guard h-ticket-field))
-  (webhook:route! server "/api/v1/ticket/confirm" (list "POST") (guard h-ticket-confirm))
+  (webhook:route! server "/api/v1/tickets/:call_id" (list "GET") (guard h-ticket-get))
+  (webhook:route! server "/api/v1/tickets/:call_id/fields" (list "POST") (guard h-ticket-field))
+  (webhook:route! server "/api/v1/tickets/:call_id/confirm" (list "POST") (guard h-ticket-confirm))
   (webhook:route! server "/api/v1/ticket/config" (list "GET") (guard h-ticket-config))
   (webhook:route! server "/api/v1/ticket/audit" (list "GET") (guard h-ticket-audit))
-  (webhook:route! server "/api/v1/ticket/slots/upsert" (list "POST") (guard h-slot-upsert))
-  (webhook:route! server "/api/v1/ticket/templates/upsert" (list "POST") (guard h-template-upsert))
+  (webhook:route! server "/api/v1/ticket/slots" (list "POST") (guard h-slot-upsert))
+  (webhook:route! server "/api/v1/ticket/templates" (list "POST") (guard h-template-upsert))
   (webhook:route! server "/api/v1/ticket/init" (list "POST") (guard h-init))
   (webhook:route! server "/api/v1/ticket/init/apply" (list "POST") (guard h-init-apply)))

@@ -1,0 +1,26 @@
+; 把一通通话的当前视图推给已订阅的 WebSocket 和 SSE。
+(require "lib/intake")
+(require "lib/live/hub")
+(require "lib/util")
+
+(define (ready-field f)
+  (hash-set! f "enum_values" (json-array (hash-ref f "enum_values" (list))))
+  f)
+
+(define (live:frame kind view)
+  (hash-set! view "type" kind)
+  (hash-set! view "segments" (json-array (hash-ref view "segments")))
+  (hash-set! view "alerts" (json-array (hash-ref view "alerts")))
+  (let ((ticket (hash-ref view "ticket" #f)))
+    (if (hash? ticket)
+        (begin
+          (hash-set! ticket "fields" (json-array (map ready-field (hash-ref ticket "fields" (list)))))
+          (hash-set! ticket "missing_required" (json-array (hash-ref ticket "missing_required" (list)))))
+        #f))
+  view)
+
+(define (live:push! pool tenant call)
+  (let ((view (intake:live pool tenant call -1 0)))
+    (if view
+        (hub:publish! tenant call (json-encode (live:frame "update" view)))
+        #f)))

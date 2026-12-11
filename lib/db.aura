@@ -1,11 +1,12 @@
-; PostgreSQL 19 访问层。使用已发布的 aura-pg 0.1.0（扩展查询与连接池）。
-; 该版本没有迁移模块，建表语句放在本文件。
+; PostgreSQL 19 访问层。aura-pg 用 main 上的 git 引用（含 vector 解码）。
+; 建表语句放在本文件。知识表只用于 pgvector 冒烟，不是推荐器。
 (require "aura-pg/client" all:)
 (require "aura-pg/pool" all:)
 (require "std/string" all:)
 
 (define schema-statements
   (list
+    "CREATE EXTENSION IF NOT EXISTS vector"
     "CREATE TABLE IF NOT EXISTS tenants (
        id TEXT PRIMARY KEY,
        name TEXT NOT NULL)"
@@ -126,7 +127,11 @@
     "CREATE INDEX IF NOT EXISTS idx_alerts_call ON alerts (tenant_id, call_id, id)"
     "CREATE INDEX IF NOT EXISTS idx_segments_call ON transcript_segments (tenant_id, call_id, segment_index)"
     "CREATE INDEX IF NOT EXISTS idx_rules_tenant ON alert_rules (tenant_id, enabled)"
-    "CREATE INDEX IF NOT EXISTS idx_ticket_audit_tenant ON ticket_audit (tenant_id, id)"))
+    "CREATE INDEX IF NOT EXISTS idx_ticket_audit_tenant ON ticket_audit (tenant_id, id)"
+    "CREATE TABLE IF NOT EXISTS kb_entries (
+       id TEXT PRIMARY KEY,
+       title TEXT NOT NULL,
+       embedding vector(3) NOT NULL)"))
 
 (define default-words
   (list
@@ -184,7 +189,7 @@
   (db:with pool
     (lambda (c)
       (db:exec c
-        "TRUNCATE ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
+        "TRUNCATE kb_entries, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
         (list)))))
 
 (define (db:seed-tenant! c tenant)

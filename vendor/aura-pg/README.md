@@ -36,19 +36,127 @@ Aura 的 PostgreSQL 客户端包：用纯 Aura 实现 PG wire v3，不依赖 lib
 (pg-with-connection pool (lambda (c) (pg-rows (pg-execute c "SELECT 1" (list)))))
 ```
 
-连接池可以被多个 fiber 共用：空闲槽位放在 buffered channel 里，同时存在的连接不超过 size；池耗尽时 `pg-pool-acquire` 用 `fiber:sleep` 轮询等待（默认 30 秒，`pg-pool-open` 第三个参数可改），超时报 `pg: pool exhausted`。一个连接对象同一时刻只给一个 fiber 用。
+连接池可以被多个 fiber 共用：空闲槽位放在 buffered channel 里，同时存在的连接不超过 size；池耗尽时 `pg-pool-acquire` 用 `fiber:sleep` 轮询等待（默认 30 秒），超时报 `pg: pool exhausted`。一个连接对象同一时刻只给一个 fiber 用。
+
+第三个参数可以是等待毫秒数，也可以是一个选项 alist：
+
+```scheme
+(define pool (pg-pool-open 8 connect
+  '((wait-ms . 30000)          ; 借出等待，默认 30 s
+    (idle-ms . 60000)          ; 空闲超过 60 s 的连接借出前关闭重建
+    (max-lifetime-ms . 1800000); 连接存活上限 30 min
+    (health-check . #t)        ; 复用前 ping（默认开）
+    (health-check-ms . 5000))))
+(pg-pool-maintain pool)        ; 顺手关掉已空闲/过期/已断开的空闲连接
+```
+
+池没有后台 fiber：空闲超时和存活上限在下次借出或 `pg-pool-maintain` 时生效。归还时不是 idle（事务中或失败事务后）或已关闭的连接会直接关掉，槽位下次借出时重连。`pg-ping` 可单独用来做健康检查（空查询，可选超时毫秒）。
+
+扩展查询可以按连接缓存 Parse 结果：同一 SQL 第二次起只发 Bind/Describe/Execute/Sync，不再 Parse。
+
+```scheme
+(pg-execute-cached c "SELECT id, name FROM users WHERE id = $1" (list 42))
+;; binary 结果： (pg-execute-cached c sql params 'binary)
+```
+
+缓存命中后如果服务端说计划失效（如 `ALTER TABLE` 改了结果类型，SQLSTATE `0A000`，或语句被 `DEALLOCATE`，`26000`），会清掉该条缓存、重新 Parse 并重试一次。`pg-prepare` / `pg-execute-prepared` / `pg-deallocate` 用于手动管理命名语句。
+
+参数类型在第一次 Parse 时由服务端推断，之后同一 SQL 的调用沿用该类型；参数类型会变时请写显式 cast（如 `$1::text`），或改用每次重 Parse 的 `pg-execute`。
 
 本包声明 `capabilities = ["network"]`，应用不授予 network 时连接会被拒（`effect-denied`）。
+
+### COPY
+
+```scheme
+;; COPY ... FROM STDIN：chunks 是 bytes/string 列表，或自己流式发
+(pg-copy-in c "COPY jobs (id, payload) FROM STDIN" (list "1\thello\n"))
+(define s (pg-copy-in-start c "COPY jobs FROM STDIN"))
+(pg-copy-send s row-bytes)
+(pg-copy-end s)
+
+;; COPY ... TO STDOUT：整块返回，或逐 CopyData 块回调
+(define all (pg-copy-out c "COPY jobs TO STDOUT"))
+(define sink (make-bytes 0 0))
+(pg-copy-out-stream c "COPY jobs TO STDOUT"
+                    (lambda (chunk) (set! sink (bytes-append sink chunk))))
+```
+
+### 迁移
+
+```scheme
+(pg-migrate c "migrations")        ; 目录下 *.sql 按文件名顺序
+(pg-migrate-status c "migrations") ; ((file . "applied"|"pending"|"changed") ...)
+```
+
+迁移读写文件，需要文件系统 read/write 权限（例如 `--grant network,write`）。每个文件在一个事务里执行并写入 `aura_pg_migrations (version, checksum, applied_at)`；已应用文件内容变了报 `migration checksum changed`。`pg_advisory_lock(5705, 13)` 串行化并发 runner。文件里不要写 BEGIN/COMMIT，也不要在里面跑 `CREATE INDEX CONCURRENTLY`。
+
+### 读写路由
+
+```scheme
+(define r (pg-router-open primary-thunk (list replica-a replica-b) '((size . 4))))
+(pg-router-read r "SELECT * FROM jobs WHERE id = $1" (list 42))
+(pg-router-write r "UPDATE jobs SET state = $1 WHERE id = $2" (list "running" 42))
+```
+
+读查询在副本间轮转，包在 `BEGIN READ ONLY` 里；副本连接失败/掉线会换下一个，全挂后回退主库（仍只读）。`25006`（试图写）直接报错，不会因为回退而落到主库执行。写只走主库。主库自身不做自动选主，交给外部 HA。
+
+### 队列
+
+```scheme
+(define q (pg-queue-open c "jobs"))
+(define id (pg-queue-push q "{\"task\":1}"))
+(define job (pg-queue-pop q 30000))     ; ((id . 1) (payload . "...") (attempts . 1))
+(pg-queue-ack q (cdr (assq 'id job)))
+(pg-queue-fail q (cdr (assq 'id job)) 5000) ; 5 s 后重试，超过 max-attempts 记 failed
+```
+
+表由 `pg-queue-open` 建（`state` / `attempts` / `run_at`）；认领用 `FOR UPDATE SKIP LOCKED`，多个消费者不会拿到同一行。`pg-queue-push` 发 `NOTIFY` 唤醒正在等 `pg-queue-pop` 的消费者；未收到通知也会每秒重查一次，重试延迟也能被拾取。
+
+### TLS（可选，依赖 aura-tls）
+
+明文 `pg-connect` 仍是默认路径；TLS 只在 `aura-pg/tls` 里，需要 [aura-tls](https://github.com/cybrid-systems/aura-tls) 及其原生部件：
+
+```scheme
+(require "aura-pg/tls" all:)
+(define c (pg-connect-tls "db.example.com" 5432 "app" "appdb" pw
+                          '((ca-file . "/etc/ssl/certs/ca-certificates.crt")
+                            (server-name . "db.example.com"))))
+```
+
+`pg-connect-tls` 先发 PostgreSQL SSLRequest，服务端回 `S` 后把 socket 交给 aura-tls 做握手，启动消息与 SCRAM 全在 TLS 上；服务端回 `N` 默认报错，可显式 `(allow-plaintext . #t)`。默认校验证书链与主机名（`ca-file` / `ca-path` / `server-name`），`(verify . #f)` 才关闭。
+
+应用需要 `aura add aura-tls --path <aura-tls>`、`[allow-native] aura-tls = true`、`--grant network,ffi`，并构建 `native/libaura_tls_ext.so`（`AURA_TLS_EXT` 指定路径）。CI 的 TLS job 用 `ssl=on` 的 PostgreSQL 17 和 19 跑明文 + TLS 两套测试。
+
+### vector（pgvector）
+
+`vector` 没有固定 OID，是 `CREATE EXTENSION vector` 时写进 `pg_type` 的。读列之前登记一次（进程内保留，二进制参数用最近一次的 OID）：
+
+```scheme
+(pg-load-vector! c)    ; => OID；没装扩展则 #f
+(pg-execute c "INSERT INTO items (embedding) VALUES ($1)" (list #(1.0 2.0 3.0)))
+(pg-rows (pg-execute c "SELECT embedding FROM items WHERE id = $1" (list 1)))
+;; => ((#(1.0 2.0 3.0)))
+```
+
+数值 vector 作为参数时走文本格式 `[1.0,2.0,3.0]`。`(pg-vector-binary vec)` 只把这一个参数改成 pgvector 二进制（int16 维度、int16 0、随后维度个大端 float32），并在 Parse 里带上类型 OID。维度跟列定义走：`vector(3)` 对不上由服务端报错，连接仍可用，不用把列 cast 成 `float4[]`。
+
+还没登记 OID 时，文本结果保持字符串，二进制结果报 `pg: binary decode unsupported for type oid N`，不丢字段。
+
+装了 pg-native 并且登记了 OID 之后，二进制 `vector` 列走和 `float4[]` 相同的批量路径：float 写入 arena，一次 `make_rows_typed` 造出整列 vector，不再逐元素 `make_float`。
 
 ## 模块
 
 | 模块 | 内容 |
 |---|---|
-| `aura-pg/client` | 连接、认证、查询、事务、LISTEN/NOTIFY |
-| `aura-pg/pool` | 固定大小连接池，可跨 fiber 共用 |
+| `aura-pg/client` | 连接、认证、查询、事务、LISTEN/NOTIFY、COPY、ping、预编译语句缓存 |
+| `aura-pg/tls` | 可选 TLS：PostgreSQL SSLRequest + aura-tls，SCRAM 叠在 TLS 之上 |
+| `aura-pg/pool` | 固定大小连接池，可跨 fiber 共用；借出等待、空闲/存活上限、借出前健康检查 |
+| `aura-pg/migrate` | 有序 SQL 迁移：事务 + 校验和 + advisory lock |
+| `aura-pg/router` | 主库 + 读副本路由，副本失效回退，读只读事务 |
+| `aura-pg/queue` | 表 + LISTEN/NOTIFY + SKIP LOCKED 的作业队列 |
 | `aura-pg/wire` | 消息编解码 |
 | `aura-pg/scram` | SCRAM-SHA-256（RFC 5802 / 7677） |
-| `aura-pg/decode` | 列解码。文本格式：bool、整数、浮点、bytea、一维数值数组，其余为字符串。二进制格式：bool、int2/4/8、float4/8、文本类、jsonb、bytea、date、timestamp(tz)、uuid、一维 int4/int8/float4/float8 数组（pgvector 请转成 `float4[]`），其他类型报 `pg: binary decode unsupported for type oid N`。NULL 为 `'null` |
+| `aura-pg/decode` | 列解码。文本格式：bool、整数、浮点、bytea、一维数值数组，登记 OID 后的 pgvector `vector`，其余为字符串。二进制格式：bool、int2/4/8、float4/8、文本类、jsonb、bytea、date、timestamp(tz)、uuid、一维 int4/int8/float4/float8 数组，以及登记后的 `vector`。其他类型报 `pg: binary decode unsupported for type oid N`。NULL 为 `'null` |
 
 ## 测试
 
@@ -77,22 +185,22 @@ aura add pg-native --path <aura-pg>/native
 
 装上后，所有列都是二进制且类型受支持的结果集走原生解码，否则仍走纯 Aura。需要 Aura ≥ aura#5841（host 能构造混合值 vector / list），更早的 host 上加载失败、自动退回。
 
-CI（`.github/workflows/ci.yml`）：一个无服务 job 只跑夹具；另外用 GitHub Actions 的 `postgres:16` / `postgres:17` 服务容器（开启 SCRAM）跑集成测试和基准。
+CI（`.github/workflows/ci.yml`）：一个无服务 job 只跑夹具；另外用 GitHub Actions 的 `postgres:16` / `postgres:17` / `postgres:19` 服务容器（开启 SCRAM）跑集成测试和基准。`postgres 19 pgvector` 用已发布的 `pgvector/pgvector:pg19`（PostgreSQL 19 官方镜像加上 pgvector，测试里 `CREATE EXTENSION vector`；`AURA_PG_VECTOR=1` 时扩展缺失会失败）。TLS job 覆盖 PostgreSQL 17 和 19。
 
 ## 现状与限制
 
-- 1 万行 × 8 列（int4、int8、text、float8、bool、timestamp、bytea、float4[]），本机 PG 17，解释器（Aura main ab9f0566a）：
+- 1 万行 × 8 列（int4、int8、text、float8、bool、timestamp、bytea、float4[]），本机 PG 17.12，解释器（Aura dev cfa89cd）：
 
   | 路径 | 查询端到端 | 只算解码 |
   |---|---|---|
-  | 纯 Aura，文本格式 | 5.2 s | — |
-  | 纯 Aura，二进制格式 | 13.1 s | 10.7 s |
-  | 原生解码（pg-native），二进制格式 | 58–130 ms | 14–24 ms |
+  | 纯 Aura，文本格式 | 2.3 s | — |
+  | 纯 Aura，二进制格式 | 5.4 s | 5.4 s |
+  | 原生解码（pg-native），二进制格式 | 17–22 ms | 1–2 ms |
 
-  原生解码离 3 ms 的目标还差约 5–8 倍：callgrind 里每行约 1.2 万条指令几乎都在 host 侧逐值构造 Aura 值（`make_list` 每个 pair 约 560 条，`make_string` 约 1.2k），见 aura#5856。
+  原生解码达到 3 ms 目标（best-of-5，两次 1–2 ms），结果与纯 Aura 解码逐值相同。此前的瓶颈是 host 逐值构造 Aura 值（aura#5856），经 `make_rows_typed`、日期文本缓存与 DataRow 预扫后降到约 2.6k Ir/行。PostgreSQL 19 上同一基准的原生解码 best-of-5 仍是 3 ms；`vector` 列走同一条 FLOATS 批量路径，不改这条热路径的分配。
 - 在 Aura 修复 aura#5839 之前，包里在 catch 中先复制错误消息再清理。
 - `--jit` 暂时解析不到包内自名 require（aura#5840），会退回解释器，结果不变。
-- 非目标：COPY、主备切换、迁移、TLS（等 aura-tls）。
+- 非目标：主库自动选主（读副本路由/回退见 `aura-pg/router`，主备切换交给外部 HA）。TLS 由可选的 `aura-pg/tls` + aura-tls 提供；`pg-connect` 明文路径不变。
 
 ## 许可
 

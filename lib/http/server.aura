@@ -1,13 +1,25 @@
-; HTTP 入口。std/webhook 是请求-响应模型，没有 WebSocket，也没有流式响应，告警用长轮询推到坐席页。
+; HTTP 入口。方法分发和 :call_id 路径参数走 std/webhook。
+; 坐席页的转写、告警和工单预填走 std/websocket 推送。
+; 同一条 HTTP 连接上的 Upgrade 交给 webhook:on-upgrade!，再转发到 WebSocket 端口。
 (require "std/webhook" all:)
+(require "std/websocket" all:)
+(require "std/socket" all:)
+(require "std/net" all:)
+(require "std/bytes" all:)
 (require "std/string" all:)
 (require "lib/util")
 (require "lib/intake")
 (require "lib/rules/engine")
 (require "lib/ticket/http")
+(require "lib/live/hub")
+(require "lib/live/push")
 
 (define *pool* #f)
 (define *page* "")
+(define *ws* #f)
+(define *tokens* (list))
+(define *http* #f)
+(define *ws-note* "")
 
 (define (make-auth tokens)
   (lambda (req)
@@ -18,6 +30,14 @@
             (if (and (not (string=? tok "")) (string=? tok (list-ref (car ts) 1)))
                 (begin (hash-set! req "tenant" (list-ref (car ts) 0)) #t)
                 (loop (cdr ts))))))))
+
+(define (tenant-of token)
+  (let loop ((ts *tokens*))
+    (if (null? ts)
+        #f
+        (if (and (not (string=? token "")) (string=? token (list-ref (car ts) 1)))
+            (list-ref (car ts) 0)
+            (loop (cdr ts))))))
 
 (define (read-json req)
   (try
@@ -38,6 +58,10 @@
     (try (proc req)
          (catch (e) (json-out 500 (hash "error" (if (string? e) e "internal")))))))
 
+(define (call-param req)
+  (let ((call (hash-ref (hash-ref req "params" (hash)) "call_id" "")))
+    (if (valid-id? call 64) call #f)))
+
 (define (h-start req)
   (let ((obj (read-json req)))
     (if (not (hash? obj))
@@ -50,70 +74,75 @@
               (json-out 200 (intake:start *pool* (hash-ref req "tenant") call agent t0)))))))
 
 (define (h-end req)
-  (let ((obj (read-json req)))
-    (if (not (hash? obj))
-        (json-out 400 (hash "error" "invalid json"))
-        (let ((call (jstr obj "call_id"))
-              (ended (jnum obj "ended_at_ms")))
-          (if (or (not (valid-id? call 64)) (not (nonneg? ended)))
-              (json-out 400 (hash "error" "缺少 call_id 或 ended_at_ms"))
-              (let ((row (intake:end *pool* (hash-ref req "tenant") call ended)))
-                (if row
-                    (json-out 200 row)
-                    (json-out 404 (hash "error" "没有这通通话")))))))))
+  (let ((call (call-param req))
+        (obj (read-json req)))
+    (if (not call)
+        (json-out 400 (hash "error" "缺少 call_id"))
+        (if (not (hash? obj))
+            (json-out 400 (hash "error" "invalid json"))
+            (let ((ended (jnum obj "ended_at_ms")))
+              (if (not (nonneg? ended))
+                  (json-out 400 (hash "error" "缺少 ended_at_ms"))
+                  (let ((row (intake:end *pool* (hash-ref req "tenant") call ended)))
+                    (if row
+                        (begin
+                          (live:push! *pool* (hash-ref req "tenant") call)
+                          (json-out 200 row))
+                        (json-out 404 (hash "error" "没有这通通话"))))))))))
 
 (define (h-segment req)
-  (let ((obj (read-json req)))
-    (if (not (hash? obj))
-        (json-out 400 (hash "error" "invalid json"))
-        (let ((call (jstr obj "call_id"))
-              (seg (jnum obj "segment_index"))
-              (speaker (jstr obj "speaker"))
-              (text (jtext obj "text"))
-              (start-ms (jnum obj "start_ms"))
-              (end-ms (jnum obj "end_ms"))
-              (final? (jbool obj "is_final" #t)))
-          (if (or (not (valid-id? call 64))
-                  (not (nonneg? seg))
-                  (not (valid-speaker? speaker))
-                  (not (string? text))
-                  (not (nonneg? start-ms))
-                  (not (nonneg? end-ms)))
-              (json-out 400 (hash "error" "转写字段不完整"))
-              (let ((row (intake:segment *pool* (hash-ref req "tenant") call seg speaker text start-ms end-ms final?)))
-                (if row
-                    (json-out 200 row)
-                    (json-out 404 (hash "error" "没有这通通话")))))))))
-
-(define (with-arrays view)
-  (hash-set! view "segments" (json-array (hash-ref view "segments")))
-  (hash-set! view "alerts" (json-array (hash-ref view "alerts")))
-  (let ((ticket (hash-ref view "ticket" #f)))
-    (if (hash? ticket) (ticket:ready-body ticket) #f))
-  view)
-
-; 把请求里的字符串复制出来。处理函数会 fiber:sleep，原字符串跨过这次挂起后不能再拿去查库。
-(define (h-live req)
-  (let* ((tenant (string-append (hash-ref req "tenant") ""))
-         (query (hash-ref req "query" ""))
-         (call (string-append (query-get query "call_id") ""))
-         (after-seg (query-num query "after_segment" -1))
-         (after-alert (query-num query "after_alert" 0))
-         (wait (let ((n (query-num query "wait_ms" 0)))
-                 (cond ((< n 0) 0) ((> n 20000) 20000) (else n))))
-         (deadline (+ (monotonic-ms) wait)))
-    (if (not (valid-id? call 64))
+  (let ((call (call-param req))
+        (obj (read-json req)))
+    (if (not call)
         (json-out 400 (hash "error" "缺少 call_id"))
-        (let loop ()
-          (let ((view (intake:live *pool* tenant call after-seg after-alert)))
-            (cond ((not view) (json-out 404 (hash "error" "没有这通通话")))
-                  ((or (not (null? (hash-ref view "segments")))
-                       (not (null? (hash-ref view "alerts")))
-                       (<= wait 0)
-                       (>= (monotonic-ms) deadline)
-                       (string=? (hash-ref view "state") "closed"))
-                   (json-out 200 (with-arrays view)))
-                  (else (begin (fiber:sleep 100) (loop)))))))))
+        (if (not (hash? obj))
+            (json-out 400 (hash "error" "invalid json"))
+            (let ((seg (jnum obj "segment_index"))
+                  (speaker (jstr obj "speaker"))
+                  (text (jtext obj "text"))
+                  (start-ms (jnum obj "start_ms"))
+                  (end-ms (jnum obj "end_ms"))
+                  (final? (jbool obj "is_final" #t)))
+              (if (or (not (nonneg? seg))
+                      (not (valid-speaker? speaker))
+                      (not (string? text))
+                      (not (nonneg? start-ms))
+                      (not (nonneg? end-ms)))
+                  (json-out 400 (hash "error" "转写字段不完整"))
+                  (let ((row (intake:segment *pool* (hash-ref req "tenant") call seg speaker text start-ms end-ms final?)))
+                    (if row
+                        (begin
+                          (if (string=? (hash-ref row "status" "") "stored")
+                              (live:push! *pool* (hash-ref req "tenant") call)
+                              #f)
+                          (json-out 200 row))
+                        (json-out 404 (hash "error" "没有这通通话"))))))))))
+
+(define (h-snapshot req)
+  (let ((call (call-param req)))
+    (if (not call)
+        (json-out 400 (hash "error" "缺少 call_id"))
+        (let ((view (intake:live *pool* (hash-ref req "tenant") call -1 0)))
+          (if view
+              (json-out 200 (live:frame "snapshot" view))
+              (json-out 404 (hash "error" "没有这通通话")))))))
+
+(define (h-events req)
+  (let ((call (call-param req))
+        (tenant (string-append (hash-ref req "tenant") "")))
+    (if (not call)
+        (json-out 400 (hash "error" "缺少 call_id"))
+        (let ((view (intake:live *pool* tenant call -1 0)))
+          (if (not view)
+              (json-out 404 (hash "error" "没有这通通话"))
+              (webhook:stream
+                (lambda (write!)
+                  (write! (string-append "event: snapshot\ndata: "
+                                         (json-encode (live:frame "snapshot" view))
+                                         "\n\n")))
+                (hash "Content-Type" "text/event-stream"
+                      "Cache-Control" "no-cache"
+                      "X-Accel-Buffering" "no")))))))
 
 (define (shape-rows body key)
   (hash-set! body key (json-array (hash-ref body key)))
@@ -140,36 +169,155 @@
                 (json-out 200 (shape-rows (intake:rules *pool* (hash-ref req "tenant")) "rules"))))))))
 
 (define (h-page req)
-  (html-out *page*))
+  (html-out (string-replace *page* "window.CS_WS_PORT = 0"
+                            (string-append "window.CS_WS_PORT = " (number->string (ws:port *ws*))))))
 
 (define (h-health req)
-  (json-out 200 (hash "ok" #t)))
+  (json-out 200 (hash "ok" #t "ws_port" (ws:port *ws*))))
+
+(define (ws-token req)
+  (let ((header (bearer-token (hash-ref (hash-ref req "headers" (hash)) "authorization" "")))
+        (query (query-get (hash-ref req "query" "") "token")))
+    (if (string=? header "") query header)))
+
+(define (ws-auth req)
+  (let ((tenant (tenant-of (ws-token req))))
+    (if tenant
+        (begin (hash-set! req "tenant" tenant) #t)
+        #f)))
+
+; 回调跑在 std/websocket 的 fiber 上。这个 fiber 里可以改本文件的哈希，
+; 再调用别的模块做 hash-set! 会被 prod 拒绝。快照改走本进程的 HTTP 快照接口。
+(define (ws-on-open conn req)
+  (try (ws-on-open-body conn req)
+       (catch (e) (set! *ws-note* (if (string? e) e "open-fail")))))
+
+(define (ws-on-open-body conn req)
+  (let ((tenant (string-append (hash-ref req "tenant" "") ""))
+        (call (string-append (query-get (hash-ref req "query" "") "call_id") ""))
+        (auth (hash-ref (hash-ref req "headers" (hash)) "authorization" ""))
+        (token (query-get (hash-ref req "query" "") "token")))
+    (let ((header (if (string=? auth "") (string-append "Bearer " token) auth)))
+      (if (not (valid-id? call 64))
+          (begin
+            (ws:send! conn "{\"type\":\"error\",\"error\":\"missing call\"}")
+            (ws:close! conn))
+          (let ((body (http-request "GET"
+                        (string-append "http://127.0.0.1:"
+                                       (number->string (webhook:port *http*))
+                                       "/api/v1/sessions/" call)
+                        ""
+                        (hash "Authorization" header)
+                        5)))
+            (hub:subscribe! tenant call (lambda (text) (ws:send! conn text)))
+            (if (string? body) (ws:send! conn body) (ws:close! conn)))))))
+
+(define (ws-on-close conn code reason)
+  (let ((id (hash-ref conn "sub" #f)))
+    (if (number? id) (hub:unsubscribe! id) #f)))
+
+(define (send-all! sock bv)
+  (let ((total (bytes-length bv)))
+    (let loop ((sent 0))
+      (if (>= sent total)
+          #t
+          (let ((n (try (tcp-send-bytes sock bv sent) (catch (e) -1))))
+            (if (and (number? n) (> n 0))
+                (loop (+ sent n))
+                #f))))))
+
+(define (pump! from to)
+  (let loop ()
+    (let ((chunk (try (tcp-recv-bytes-timeout from 16384 3600000) (catch (e) #f))))
+      (if (and (bytes? chunk) (> (bytes-length chunk) 0) (send-all! to chunk))
+          (loop)
+          #f))))
+
+(define (header-of req name)
+  (hash-ref (hash-ref req "headers" (hash)) name ""))
+
+(define (rebuild-upgrade req)
+  (let ((query (hash-ref req "query" ""))
+        (path (hash-ref req "path" ""))
+        (host (let ((h (header-of req "host"))) (if (string=? h "") "127.0.0.1" h)))
+        (key (header-of req "sec-websocket-key"))
+        (ver (let ((v (header-of req "sec-websocket-version"))) (if (string=? v "") "13" v)))
+        (auth (header-of req "authorization")))
+    (string->bytes
+      (string-append
+        "GET " path (if (string=? query "") "" (string-append "?" query)) " HTTP/1.1\r\n"
+        "Host: " host "\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: " key "\r\n"
+        "Sec-WebSocket-Version: " ver "\r\n"
+        (if (string=? auth "") "" (string-append "Authorization: " auth "\r\n"))
+        "\r\n"))))
+
+(define (close-pair a b)
+  (try (tcp-close a) (catch (e) #f))
+  (try (tcp-close b) (catch (e) #f)))
+
+(define (on-upgrade req sock)
+  (let ((path (hash-ref req "path" ""))
+        (up (string-downcase (header-of req "upgrade"))))
+    (if (and (string=? up "websocket")
+             (or (string=? path "/live") (string=? path "/api/v1/live")))
+        (let ((up-sock (tcp-connect "127.0.0.1" (ws:port *ws*))))
+          (if (not (number? up-sock))
+              (json-out 502 (hash "error" "websocket upstream"))
+              (begin
+                (send-all! up-sock (rebuild-upgrade req))
+                (fiber:spawn (lambda () (pump! sock up-sock) (close-pair sock up-sock)))
+                (fiber:spawn (lambda () (pump! up-sock sock) (close-pair sock up-sock)))
+                'taken)))
+        #f)))
 
 (define (http:serve pool cfg)
   (set! *pool* pool)
+  (set! *tokens* (hash-ref cfg "tokens"))
   (let ((page (read-file "web/console.html")))
     (if (or (not (string? page)) (string=? page ""))
         (error "缺少 web/console.html")
         (set! *page* page)))
-  (let ((server (webhook:make
-                  (hash "host" (hash-ref cfg "http-host")
-                        "port" (hash-ref cfg "http-port")
-                        "auth" (make-auth (hash-ref cfg "tokens"))
-                        "max-body" 262144
-                        "max-inflight" 64
-                        "read-timeout-ms" 5000))))
-    (webhook:route! server "/" (list "GET") (guard h-page) (hash "public" #t))
-    (webhook:route! server "/favicon.ico" (list "GET")
-      (lambda (req) (hash "status" 204 "body" "")) (hash "public" #t))
-    (webhook:route! server "/api/v1/health" (list "GET") (guard h-health) (hash "public" #t))
-    (webhook:route! server "/api/v1/sessions/start" (list "POST") (guard h-start))
-    (webhook:route! server "/api/v1/sessions/end" (list "POST") (guard h-end))
-    (webhook:route! server "/api/v1/sessions/segments" (list "POST") (guard h-segment))
-    (webhook:route! server "/api/v1/live" (list "GET") (guard h-live))
-    (webhook:route! server "/api/v1/rules" (list "GET") (guard h-rules-get))
-    (webhook:route! server "/api/v1/rules/upsert" (list "POST") (guard h-rules-post))
-    (webhook:route! server "/api/v1/rules/audit" (list "GET") (guard h-audit))
-    (ticket:http-bind! pool)
-    (ticket:install-routes! server guard)
-    (webhook:start! server)
-    server))
+  (let ((ws (ws:make (hash "host" "127.0.0.1"
+                           "port" 0
+                           "path" (list "/live" "/api/v1/live")
+                           "auth" ws-auth
+                           "max-frame" 65536
+                           "max-message" 262144))))
+    (ws:on-open! ws ws-on-open)
+    (ws:on-close! ws ws-on-close)
+    (ws:start! ws)
+    (set! *ws* ws)
+    (let ((server (webhook:make
+                    (hash "host" (hash-ref cfg "http-host")
+                          "port" (hash-ref cfg "http-port")
+                          "auth" (make-auth *tokens*)
+                          "max-body" 262144
+                          "max-inflight" 64
+                          "read-timeout-ms" 5000
+                          "keep-alive" #t))))
+      (webhook:on-upgrade! server on-upgrade)
+      (webhook:route! server "/" (list "GET") (guard h-page) (hash "public" #t))
+      (webhook:route! server "/favicon.ico" (list "GET")
+        (lambda (req) (hash "status" 204 "body" "")) (hash "public" #t))
+      (webhook:route! server "/api/v1/health" (list "GET") (guard h-health) (hash "public" #t))
+      (webhook:route! server "/api/v1/sessions" (list "POST") (guard h-start))
+      (webhook:route! server "/api/v1/sessions/:call_id" (list "GET") (guard h-snapshot))
+      (webhook:route! server "/api/v1/sessions/:call_id/segments" (list "POST") (guard h-segment))
+      (webhook:route! server "/api/v1/sessions/:call_id/end" (list "POST") (guard h-end))
+      (webhook:route! server "/api/v1/sessions/:call_id/events" (list "GET") (guard h-events))
+      (webhook:route! server "/api/v1/rules" (list "GET") (guard h-rules-get))
+      (webhook:route! server "/api/v1/rules" (list "POST") (guard h-rules-post))
+      (webhook:route! server "/api/v1/rules/audit" (list "GET") (guard h-audit))
+      (ticket:http-bind! pool)
+      (ticket:install-routes! server guard)
+      (webhook:start! server)
+      (set! *http* server)
+      (hash "server" server "ws" ws "port" (webhook:port server) "ws-port" (ws:port ws)))))
+
+(define (http:stop! app)
+  (try (webhook:stop! (hash-ref app "server")) (catch (e) #f))
+  (try (ws:stop! (hash-ref app "ws")) (catch (e) #f))
+  #t)
