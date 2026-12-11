@@ -46,7 +46,7 @@ CS_FIXTURE=sim/sample-ticket.json CS_TOKEN=demo-token aura --preset prod --grant
 
 `CS_TOKENS` 的格式是 `租户:坐席:角色:令牌`(角色 `admin`/`agent`/`readonly`;旧的 `租户:令牌` 仍按 agent 解析),多个租户用逗号隔开。请求带 `Authorization: Bearer <令牌>`。浏览器的 WebSocket 不能自带这个头，所以坐席页把令牌放在查询参数 `token` 里，别的客户端仍然可以带头。
 
-热更新只走 `(mutate :rebind ...)`。进程用 prod 预设，并授予 `mutate:rebind`、`network`（`net` 同样）和 `ffi`（ONNX 需要）。入口文件里的 `sensitive-words` 和 `ticket-config` 会登记进工作区，规则、工单和演进审批都直接 rebind。`set-code`、`eval` 和 `mutate :set-body` 不参与热更新。rebind 失败就换回旧定义，并把库写回提交前的快照。
+热更新分两条:敏感词 `sensitive-words` 返回 `rules:rows` 的全局数据,规则变更直接原子换数据(set!),不再 rebind 代码;工单 `ticket-config` 和演进审批仍走 `(mutate :rebind ...)`。进程用 prod 预设,授予 `mutate:rebind`、`network`(`net` 同样)和 `ffi`(ONNX 需要)。`set-code`、`eval` 和 `mutate :set-body` 不参与热更新。工单/演进 rebind 失败就换回旧定义,并把库写回提交前的快照。
 
 测试会清空 `PGDATABASE` 里的业务表，不要指向有数据的库。库里需要 `CREATE EXTENSION vector`（`pgvector/pgvector:pg19` 镜像已带扩展）：
 
@@ -99,7 +99,7 @@ aura run --preset prod --grant mutate:rebind,network,ffi
 ASR 文本  --HTTP-->  接入 lib/intake
                          |-- PostgreSQL 19（aura-pg main，含 vector）
                          |-- 敏感词 lib/alert（std/text 的 Aho-Corasick）
-                         |-- 规则 lib/rules（mutate :rebind）
+                         |-- 规则 lib/rules（数据热更 rules:rows）
                          |-- 工单 lib/ticket（可插拔引擎，当前是词槽规则）
                          +-- 知识 lib/kb（BM25 + pgvector，RRF 融合）
 坐席页 web/console.html <--WebSocket-- lib/http（std/websocket）
@@ -112,11 +112,11 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | --- | --- |
 | `lib/intake` | 会话开始、转写片段、会话结束 |
 | `lib/alert` | 多模式匹配；同一通话同一词 5 分钟内不重复告警 |
-| `lib/rules` | 告警规则存 PostgreSQL，变更写审计，并用 rebind 换上新词表 |
+| `lib/rules` | 告警规则存 PostgreSQL，变更写审计，并原子换上新数据（rules:rows） |
 | `lib/ticket` | 工单引擎、词槽抽取、模板热更新、草稿和初始化生成器 |
 | `lib/http` | 方法路由、路径参数、静态页、WebSocket、SSE |
 | `lib/kb` | 知识文档、分块、BM25 与 pgvector 双路召回、推荐卡片和采纳反馈 |
-| `lib/evo` | 采纳率、候选提案、离线回放和 `mutate:rebind` 审批回滚 |
+| `lib/evo` | 采纳率、候选提案、离线回放和规则数据热更；工单配置仍 `mutate:rebind` |
 
 只对 `is_final=true` 的片段做匹配。部分结果会入库，但不会告警。告警带 `anchor_index`，坐席页可以点回原句。
 
@@ -152,9 +152,9 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `GET` | `/api/v1/evo/proposals` | 本租户演进提案 |
 | `POST` | `/api/v1/evo/proposals/generate` | 从坐席修改样本生成提案并离线回放。可选 `sensitive_word` |
 | `POST` | `/api/v1/evo/proposals/:id/replay` | 重跑离线回放 |
-| `POST` | `/api/v1/evo/proposals/:id/approve` | 回放通过后审批，先提交数据库，再 `mutate:rebind` |
+| `POST` | `/api/v1/evo/proposals/:id/approve` | 回放通过后审批，先提交数据库，再重载规则数据；工单配置仍 `mutate:rebind` |
 | `POST` | `/api/v1/evo/proposals/:id/reject` | 拒绝提案 |
-| `POST` | `/api/v1/evo/proposals/:id/rollback` | 恢复生效前快照并 rebind |
+| `POST` | `/api/v1/evo/proposals/:id/rollback` | 恢复生效前快照并重载规则数据;工单配置 rebind |
 
 出站调用用 `http-request` 末尾的 `'response` 读取状态码和响应头，JSON 正文不再另带状态。WebSocket 和 HTTP 共用 `CS_HTTP_PORT`。坐席页连当前页面的主机和端口，路径是 `/live`；`/api/v1/live` 同样可以升级。`GET /api/v1/health` 只回答服务是否在听。
 
@@ -184,7 +184,7 @@ ASR 文本  --HTTP-->  接入 lib/intake
 
 `POST /api/v1/evo/proposals/generate` 用这些样本归纳候选，不调用模型。枚举字段若被坐席改成合法值，且客户原句里稳定出现未登录的汉字表面词，就提案往词典追加 `表面词=标准值`。文本字段若坐席填入的值直接出现在客户原句里，关键词字段追加这个值，正则字段则把稳定前缀并进现有捕获式。请求体可以带 `sensitive_word` 提交敏感词提案。`evo:register-llm-proposer!` 留给以后的语言模型提案，默认不注册。
 
-每条提案先在内存里用当前配置和候选配置重跑本租户已确认通话，不改工作区也不写抽取结果。`regressed` 为 0 且 `improved` 大于 0 才算 `gate_passed`。回放没通过不能审批。审批先提交数据库，再 `mutate :rebind`，并写 `evo_audit`。rebind 失败就按提交前的快照把库写回去，并装回旧定义。回滚同样先改库再 rebind。坐席页「演进」页签可以看到这些数和按钮。
+每条提案先在内存里用当前配置和候选配置重跑本租户已确认通话，不改工作区也不写抽取结果。`regressed` 为 0 且 `improved` 大于 0 才算 `gate_passed`。回放没通过不能审批。审批先提交数据库，再重载规则数据，并写 `evo_audit`；工单配置仍 `mutate:rebind`。失败就按提交前的快照把库写回去。回滚同样先改库再重载规则数据。坐席页「演进」页签可以看到这些数和按钮。
 
 ### 知识推荐
 

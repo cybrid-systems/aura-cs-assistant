@@ -454,7 +454,7 @@
                 (evo:apply-sensitive! c tenant proposal)
                 (evo:mark-approved! c tenant proposal old "" before)))))
         (let ((src (db:with pool (lambda (c) (rules:source-from c)))))
-          (rules:install-raw! src)
+          (rules:reload! pool)
           (db:with pool
             (lambda (c)
               (evo:audit! c tenant (hash-ref proposal "id") "approve" "rebind ok sensitive")))
@@ -471,7 +471,7 @@
                                                              "before_pattern" before))
                       (evo:reset-proposal! c tenant (hash-ref proposal "id") "replayed")))))
             (catch (e2) #f))
-          (try (rules:install-raw! old) (catch (e2) #f))
+          (try (rules:reload! pool) (catch (e2) #f))
           (cons 500 (evo:err-text e "审批失败"))))))))
 
 (define (evo:approve! pool tenant id)
@@ -558,7 +558,7 @@
                   (lambda ()
                     (evo:restore-sensitive! c tenant proposal)
                     (evo:mark-rolled! c tenant (hash-ref proposal "id"))))))
-            (rules:install-raw! snap)
+            (rules:reload! pool)
             (db:with pool
               (lambda (c)
                 (evo:audit! c tenant (hash-ref proposal "id") "rollback" "rebind ok sensitive")))
@@ -575,7 +575,7 @@
                           (evo:mark-approved! c tenant proposal current ""
                                               (hash-ref proposal "before_pattern" "")))))))
                 (catch (e2) #f))
-              (try (rules:install-raw! current) (catch (e2) #f))
+              (try (rules:reload! pool) (catch (e2) #f))
               (cons 500 (evo:err-text e "回滚失败"))))))))
 
 (define (evo:rollback! pool tenant id)

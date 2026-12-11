@@ -1,10 +1,10 @@
 ; 坐席助手服务。
 ; aura run --preset prod --grant mutate:rebind,network,ffi
 ;
-; 热更新只 rebind 这两个定义。授予 mutate:rebind 时，入口源码登记进工作区。
+; sensitive-words 走数据热更(rules:rows);ticket-config 仍可按定义热更新。
 ; set-code 和 mutate :set-body 仍然拒绝。
-(define (sensitive-words)
-  (list))
+(require "lib/rules/engine")
+(define (sensitive-words) (rules:rows))
 
 (define (ticket-config)
   (list))

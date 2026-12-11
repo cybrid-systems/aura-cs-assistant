@@ -1,9 +1,9 @@
 ; 端到端：WebSocket 推送、路径路由、prod 下的 rebind、租户隔离、告警去重、
 ; 词槽工单回放，以及知识推荐的双路召回和采纳反馈。
-; 测试文件是入口。授予 mutate:rebind 时，这里的两个定义就是工作区。
+; 测试文件是入口。sensitive-words 返回 rules:rows;ticket-config 是可热更新定义。
 ; 过程在 lib/e2e_body.aura，require 返回后再跑。
-(define (sensitive-words)
-  (list))
+(require "lib/rules/engine")
+(define (sensitive-words) (rules:rows))
 
 (define (ticket-config)
   (list))

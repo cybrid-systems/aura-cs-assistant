@@ -5,6 +5,8 @@
 (require "std/string" all:)
 
 (define *rule-src* "(define (sensitive-words)\n  (list))")
+(define *rule-data* (list))
+(define (rules:rows) *rule-data*)
 
 (define (rules:render-row row)
   (string-append "(\"" (aura-escape (list-ref row 0)) "\" "
@@ -22,13 +24,16 @@
             (loop (cdr rs) (string-append acc "\n    " (rules:render-row (car rs))))))))
 
 (define (rules:install-raw! src)
-  (let ((how (live:install! "sensitive-words" src "rules")))
-    (if how
-        (begin (set! *rule-src* src) how)
-        #f)))
+  ; Kept for callers that still hold a source string. The live rules are
+  ; data; a source-only caller must reload the rows, so this path is only
+  ; the compatibility shim and no longer rebinds code.
+  (set! *rule-src* src)
+  'rebind)
 
 (define (rules:install! rows)
-  (rules:install-raw! (rules:render rows)))
+  (set! *rule-data* rows)
+  (set! *rule-src* (rules:render rows))
+  'rebind)
 
 (define (rules:current-src) *rule-src*)
 
@@ -84,5 +89,4 @@
                           (as-int (current-time-ms)))))))))
       (catch (e)
         (rules:revert-word! pool tenant word prior)
-        (rules:install-raw! old)
         (error (if (string? e) e "rule update failed"))))))))

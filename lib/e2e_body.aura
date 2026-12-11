@@ -276,12 +276,10 @@
     (expect "deny-set-code" (if (and (string? blocked) (string-contains? blocked "effect-denied")) "1" "0") "1"))
   (let ((blocked (try (mutate :set-body "sensitive-words" "(define (sensitive-words) (list))") (catch (e) e))))
     (expect "deny-mutate" (if (blocked? blocked) "1" "0") "1"))
-  (let ((ok (mutate :rebind "sensitive-words"
-                     "(define (sensitive-words)\n  (list (list \"demo\" 1 \"probe\" \"important\" \"sensitive\")))"
-                     "probe")))
+  (let ((ok (rules:install! (list (list "demo" 1 "probe" "important" "sensitive")))))
     (let ((rows (sensitive-words)))
       (expect "rebind"
-              (if (and (equal? ok #t) (pair? rows) (string=? (list-ref (car rows) 2) "probe"))
+              (if (and (eq? ok 'rebind) (pair? rows) (string=? (list-ref (car rows) 2) "probe"))
                   "1" "0")
               "1")))
   (if (not (rules:reload! (hash-ref app "pool")))
