@@ -5,6 +5,7 @@
 (require "lib/ticket/engine")
 (require "lib/ticket/extract")
 (require "lib/ticket/slot_rule")
+(require "lib/evo/metrics")
 
 (define (draft-member? s xs)
   (and (pair? xs)
@@ -43,11 +44,12 @@
   (if (string=? (hash-ref field "source" "") "user")
       #f
       (db:exec c
-        "INSERT INTO ticket_draft_fields (tenant_id, call_id, field_key, label, value, source, confidence, low_confidence, anchor_index) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (tenant_id, call_id, field_key) DO UPDATE SET label = EXCLUDED.label, value = EXCLUDED.value, source = EXCLUDED.source, confidence = EXCLUDED.confidence, low_confidence = EXCLUDED.low_confidence, anchor_index = EXCLUDED.anchor_index WHERE ticket_draft_fields.source <> 'user'"
+        "INSERT INTO ticket_draft_fields (tenant_id, call_id, field_key, label, value, source, confidence, low_confidence, anchor_index, auto_value) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (tenant_id, call_id, field_key) DO UPDATE SET label = EXCLUDED.label, value = EXCLUDED.value, source = EXCLUDED.source, confidence = EXCLUDED.confidence, low_confidence = EXCLUDED.low_confidence, anchor_index = EXCLUDED.anchor_index, auto_value = EXCLUDED.auto_value WHERE ticket_draft_fields.source <> 'user'"
         (list tenant call (hash-ref field "field_key") (hash-ref field "label")
               (hash-ref field "value") (hash-ref field "source")
               (hash-ref field "confidence") (hash-ref field "low_confidence")
-              (hash-ref field "anchor_index")))))
+              (hash-ref field "anchor_index")
+              (hash-ref field "value")))))
 
 (define (drop-stale! c tenant call keys)
   (let ((rows (db:all c "SELECT field_key FROM ticket_draft_fields WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
@@ -104,7 +106,8 @@
         "source" ""
         "confidence" 0
         "low_confidence" #f
-        "anchor_index" -1))
+        "anchor_index" -1
+        "auto_value" ""))
 
 (define (stored-out field row)
   (hash "field_key" (hash-ref field "field_key")
@@ -116,7 +119,8 @@
         "source" (list-ref row 2)
         "confidence" (list-ref row 3)
         "low_confidence" (list-ref row 4)
-        "anchor_index" (list-ref row 5)))
+        "anchor_index" (list-ref row 5)
+        "auto_value" (if (string? (list-ref row 6)) (list-ref row 6) "")))
 
 (define (missing-keys fields)
   (let loop ((fs fields) (acc (list)))
@@ -139,7 +143,7 @@
                     "updated_at_ms" 0 "confirmed_at_ms" 0
                     "fields" (list) "missing_required" (list))
               (let ((header (db:one c "SELECT state, template_key, engine, updated_at_ms, confirmed_at_ms FROM ticket_drafts WHERE tenant_id = $1 AND call_id = $2" (list tenant call)))
-                    (stored (row-map (db:all c "SELECT field_key, value, source, confidence, low_confidence, anchor_index FROM ticket_draft_fields WHERE tenant_id = $1 AND call_id = $2" (list tenant call)))))
+                    (stored (row-map (db:all c "SELECT field_key, value, source, confidence, low_confidence, anchor_index, auto_value FROM ticket_draft_fields WHERE tenant_id = $1 AND call_id = $2" (list tenant call)))))
                 (let ((fields (map (lambda (field)
                                      (let ((row (hash-ref stored (hash-ref field "field_key") #f)))
                                        (if row (stored-out field row) (blank-out field))))
@@ -189,7 +193,7 @@
                            ((not (value-ok? field value)) (cons 400 "不在枚举值域内"))
                            (else
                             (db:exec c
-                              "INSERT INTO ticket_draft_fields (tenant_id, call_id, field_key, label, value, source, confidence, low_confidence, anchor_index) VALUES ($1, $2, $3, $4, $5, 'user', 100, FALSE, -1) ON CONFLICT (tenant_id, call_id, field_key) DO UPDATE SET label = EXCLUDED.label, value = EXCLUDED.value, source = 'user', confidence = 100, low_confidence = FALSE, anchor_index = -1"
+                              "INSERT INTO ticket_draft_fields (tenant_id, call_id, field_key, label, value, source, confidence, low_confidence, anchor_index, auto_value) VALUES ($1, $2, $3, $4, $5, 'user', 100, FALSE, -1, '') ON CONFLICT (tenant_id, call_id, field_key) DO UPDATE SET label = EXCLUDED.label, value = EXCLUDED.value, source = 'user', confidence = 100, low_confidence = FALSE, anchor_index = -1"
                               (list tenant call key (hash-ref field "label") value))
                             (db:exec c
                               "UPDATE ticket_drafts SET updated_at_ms = $3 WHERE tenant_id = $1 AND call_id = $2"
@@ -212,4 +216,6 @@
                      (db:exec c
                        "UPDATE ticket_drafts SET state = 'confirmed', confirmed_at_ms = $3, updated_at_ms = $3 WHERE tenant_id = $1 AND call_id = $2"
                        (list tenant call now))
-                     (cons 200 (ticket:present c tenant call)))))))))))
+                     (let ((done (ticket:present c tenant call)))
+                       (evo:capture! c tenant call done)
+                       (cons 200 done)))))))))))

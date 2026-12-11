@@ -1,0 +1,130 @@
+; 采纳率口径、提案归纳和离线回放门控。不连数据库。
+(require "lib/evo/metrics")
+(require "lib/evo/propose")
+(require "lib/evo/replay")
+(require "lib/util")
+
+(define (show name value)
+  (display name)
+  (display " ")
+  (display (if (string? value) value (if (number? value) (number->string value) (if value "1" "0"))))
+  (newline))
+
+(define (sample call template field auto final source context)
+  (evo:sample call template field auto final source context))
+
+(define rows
+  (list (sample "c1" "service" "issue" "制冷故障" "制冷故障" "slot" "空调不制冷")
+        (sample "c2" "service" "issue" "" "制冷故障" "user" "空调不凉快")
+        (sample "c3" "service" "issue" "制冷故障" "咨询" "user" "想咨询一下")
+        (sample "c4" "service" "issue" "" "" "slot" "")
+        (sample "c9" "other" "issue" "" "安装" "user" "要安装")))
+
+(define agg (evo:aggregate rows "service"))
+(define issue
+  (let loop ((fs (hash-ref agg "fields" (list))))
+    (cond ((null? fs) #f)
+          ((string=? (hash-ref (car fs) "field_key") "issue") (car fs))
+          (else (loop (cdr fs))))))
+
+(show "agg-tickets" (hash-ref agg "confirmed_tickets"))
+(show "agg-filled" (hash-ref issue "filled"))
+(show "agg-fill" (hash-ref issue "fill_rate"))
+(show "agg-adopt" (hash-ref issue "adoption_rate"))
+(show "agg-modify" (hash-ref issue "modify_rate"))
+(show "agg-manual" (hash-ref issue "manual_fill_rate"))
+(show "agg-filter" (length (hash-ref (evo:aggregate rows "other") "fields")))
+
+(define (fld key label type policy enums)
+  (hash "field_key" key "label" label "field_type" type "required" #f
+        "fill_policy" policy "enum_values" enums "max_length" 40))
+
+(define template
+  (hash "key" "service"
+        "summary" ""
+        "fields" (list (fld "issue" "问题类型" "select" "slot" (list "制冷故障" "安装" "咨询"))
+                       (fld "model" "产品型号" "text" "slot" (list))
+                       (fld "address" "联系地址" "text" "slot" (list)))
+        "slots" (hash "issue" (hash "extractor" "dictionary" "pattern" "不制冷=制冷故障|安装=安装|咨询=咨询")
+                      "model" (hash "extractor" "keyword" "pattern" "KF-72LW|KFR-35GW")
+                      "address" (hash "extractor" "regex" "pattern" "(地址在)([^，。！；？,!;?. ]{1,32})"))
+        "maps" (hash "issue" "issue" "model" "model" "address" "address")))
+
+(define dict-samples
+  (list (sample "a" "service" "issue" "" "制冷故障" "user" "杭州市西湖区文三路空调不凉快")
+        (sample "b" "service" "issue" "" "制冷故障" "user" "杭州市西湖区文三路很不凉快")
+        (sample "c" "service" "issue" "制冷故障" "制冷故障" "slot" "杭州市西湖区文三路空调不制冷")))
+
+(define dicts (evo:induce dict-samples template (list)))
+(define dict (if (pair? dicts) (car dicts) #f))
+(show "dict-kind" (if dict (hash-ref dict "kind") "none"))
+(show "dict-surface" (if dict (hash-ref dict "surface") "none"))
+(show "dict-pattern" (if (and dict (string-contains? (hash-ref dict "pattern") "不凉快=制冷故障")) "1" "0"))
+
+(define kw-samples
+  (list (sample "a" "service" "model" "" "XY-100" "user" "请看型号是XY-100")
+        (sample "b" "service" "model" "" "XY-100" "user" "型号是XY-100，谢谢")))
+(define kws (evo:text-proposals kw-samples template))
+(define kw (if (pair? kws) (car kws) #f))
+(show "kw-kind" (if kw (hash-ref kw "kind") "none"))
+(show "kw-pattern" (if (and kw (string-contains? (hash-ref kw "pattern") "XY-100")) "1" "0"))
+
+(define anchor-samples
+  (list (sample "a" "service" "address" "" "文三路1号" "user" "请记一下，住在文三路1号。")
+        (sample "b" "service" "address" "" "文三路2号" "user" "好的，住在文三路2号。")))
+(define anchors (evo:text-proposals anchor-samples template))
+(define anchor (if (pair? anchors) (car anchors) #f))
+(show "anchor-kind" (if anchor (hash-ref anchor "kind") "none"))
+(show "anchor-pattern" (if anchor (hash-ref anchor "pattern") "none"))
+
+(evo:register-llm-proposer!
+  (lambda (samples)
+    (list (hash "kind" "sensitive" "word" "爆料" "level" "important" "group" "sensitive" "enabled" #t))))
+(define hooked (evo:induce (list) template (list)))
+(show "llm" (if (and (pair? hooked) (string=? (hash-ref (car hooked) "word") "爆料")) "1" "0"))
+(evo:register-llm-proposer! #f)
+
+(define (seg text)
+  (list (hash "segment_index" 0 "speaker" "customer" "text" text)))
+
+(define (issue-template pattern)
+  (hash "key" "service"
+        "summary" ""
+        "fields" (list (fld "issue" "问题类型" "select" "slot" (list "制冷故障" "安装" "咨询")))
+        "slots" (hash "issue" (hash "extractor" "dictionary" "pattern" pattern))
+        "maps" (hash "issue" "issue")))
+
+(define pass
+  (evo:replay-templates
+    (issue-template "不制冷=制冷故障|安装=安装|咨询=咨询")
+    (issue-template "不制冷=制冷故障|安装=安装|咨询=咨询|不凉快=制冷故障")
+    (list (hash "segments" (seg "空调不制冷") "gold" (hash "issue" "制冷故障"))
+          (hash "segments" (seg "很不凉快") "gold" (hash "issue" "制冷故障")))))
+(show "gate-pass" (hash-ref pass "gate_passed"))
+(show "gate-improved" (hash-ref pass "improved"))
+(show "gate-regressed" (hash-ref pass "regressed"))
+(show "gate-unchanged" (hash-ref pass "unchanged"))
+(show "gate-adopt-before" (hash-ref pass "adoption_before"))
+(show "gate-adopt-after" (hash-ref pass "adoption_after"))
+
+(define blocked
+  (evo:replay-templates
+    (issue-template "不制冷=制冷故障|安装=安装")
+    (issue-template "不制冷=咨询|安装=安装")
+    (list (hash "segments" (seg "空调不制冷") "gold" (hash "issue" "制冷故障")))))
+(show "gate-block" (hash-ref blocked "gate_passed"))
+(show "gate-block-regressed" (hash-ref blocked "regressed"))
+
+(define side
+  (evo:replay-templates
+    (issue-template "不制冷=制冷故障")
+    (issue-template "安装=安装")
+    (list (hash "segments" (seg "想安装一台") "gold" (hash "issue" "制冷故障")))))
+(show "gate-side" (if (and (not (hash-ref side "gate_passed")) (> (hash-ref side "regressed") 0)) "1" "0"))
+
+(define hits (evo:with-alert-hits (evo:empty-report 1) 2))
+(show "alert-gate" (hash-ref hits "gate_passed"))
+(show "alert-improved" (hash-ref hits "improved"))
+
+(display "evo ok")
+(newline)

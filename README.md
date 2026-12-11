@@ -42,7 +42,7 @@ CS_FIXTURE=sim/sample-ticket.json CS_TOKEN=demo-token aura --preset prod --grant
 
 `CS_TOKENS` 的格式是 `租户:令牌`，多个租户用逗号隔开。请求带 `Authorization: Bearer <令牌>`。浏览器的 WebSocket 不能自带这个头，所以坐席页把令牌放在查询参数 `token` 里，别的客户端仍然可以带头。
 
-热更新只走 `(mutate :rebind ...)`。进程用 prod 预设，并授予 `mutate:rebind` 和 `network`（`net` 同样）。入口文件里的 `sensitive-words` 和 `ticket-config` 会登记进工作区，规则和工单配置直接 rebind。`set-code` 和 `mutate :set-body` 会被拒绝。
+热更新只走 `(mutate :rebind ...)`。进程用 prod 预设，并授予 `mutate:rebind` 和 `network`（`net` 同样）。入口文件里的 `sensitive-words` 和 `ticket-config` 会登记进工作区，规则、工单和演进审批都直接 rebind。`set-code`、`eval` 和 `mutate :set-body` 不参与热更新。rebind 失败就换回旧定义，并把库写回提交前的快照。
 
 测试会清空 `PGDATABASE` 里的业务表，不要指向有数据的库。库里需要 `CREATE EXTENSION vector`（`pgvector/pgvector:pg19` 镜像已带扩展）：
 
@@ -111,6 +111,7 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `lib/ticket` | 工单引擎、词槽抽取、模板热更新、草稿和初始化生成器 |
 | `lib/http` | 方法路由、路径参数、静态页、WebSocket、SSE |
 | `lib/kb` | 知识文档、分块、BM25 与 pgvector 双路召回、推荐卡片和采纳反馈 |
+| `lib/evo` | 采纳率、候选提案、离线回放和 `mutate:rebind` 审批回滚 |
 
 只对 `is_final=true` 的片段做匹配。部分结果会入库，但不会告警。告警带 `anchor_index`，坐席页可以点回原句。
 
@@ -142,6 +143,13 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `POST` | `/api/v1/kb/search` | `{query, top_k?}`，手动试双路检索 |
 | `GET` | `/api/v1/sessions/:call_id/recommendations` | 本通话已经推过的推荐 |
 | `POST` | `/api/v1/recommendations/:rec_id/feedback` | `{action: "adopt" 或 "dismiss"}` |
+| `GET` | `/api/v1/evo/metrics` | 本租户采纳率。查询参数 `template_id` 按模板键过滤 |
+| `GET` | `/api/v1/evo/proposals` | 本租户演进提案 |
+| `POST` | `/api/v1/evo/proposals/generate` | 从坐席修改样本生成提案并离线回放。可选 `sensitive_word` |
+| `POST` | `/api/v1/evo/proposals/:id/replay` | 重跑离线回放 |
+| `POST` | `/api/v1/evo/proposals/:id/approve` | 回放通过后审批，先提交数据库，再 `mutate:rebind` |
+| `POST` | `/api/v1/evo/proposals/:id/reject` | 拒绝提案 |
+| `POST` | `/api/v1/evo/proposals/:id/rollback` | 恢复生效前快照并 rebind |
 
 出站调用用 `http-request` 末尾的 `'response` 读取状态码和响应头，JSON 正文不再另带状态。WebSocket 和 HTTP 共用 `CS_HTTP_PORT`。坐席页连当前页面的主机和端口，路径是 `/live`；`/api/v1/live` 同样可以升级。`GET /api/v1/health` 只回答服务是否在听。
 
@@ -164,6 +172,14 @@ ASR 文本  --HTTP-->  接入 lib/intake
 模板和词槽存在各自的表里。变更和告警规则一样：事务里写库并提交，再把整份配置 rebind 上去、写审计。rebind 失败就换回旧定义，并按提交前的快照把库写回去。
 
 `POST /api/v1/ticket/init` 根据字段名、类型、枚举和可选样例给出初始映射。对得上的标 `recommended`（电话、订单号、姓名、地址、日期、枚举词典；样例里出现的值会提高置信度）。敏感字段（证件、银行卡、密码）标成不填充。摘要类字段走模板拼接。对不上的标 `manual`，由实施人员补规则后再 `init/apply`。新租户第一次启动会装一份「服务工单」模板，供上面的样例通话使用。
+
+### 演进
+
+确认工单时记下每个字段的自动抽取原值、坐席最终值、来源和客户转写。`GET /api/v1/evo/metrics` 按模板和字段给出已确认工单数、填充率、自动采纳率、人工修改率和人工补填率。采纳率的分母是原来抽到非空值的字段，修改率是其中被改成 `user` 的占比，补填率的分母是原来为空的字段。
+
+`POST /api/v1/evo/proposals/generate` 用这些样本归纳候选，不调用模型。枚举字段若被坐席改成合法值，且客户原句里稳定出现未登录的汉字表面词，就提案往词典追加 `表面词=标准值`。文本字段若坐席填入的值直接出现在客户原句里，关键词字段追加这个值，正则字段则把稳定前缀并进现有捕获式。请求体可以带 `sensitive_word` 提交敏感词提案。`evo:register-llm-proposer!` 留给以后的语言模型提案，默认不注册。
+
+每条提案先在内存里用当前配置和候选配置重跑本租户已确认通话，不改工作区也不写抽取结果。`regressed` 为 0 且 `improved` 大于 0 才算 `gate_passed`。回放没通过不能审批。审批先提交数据库，再 `mutate :rebind`，并写 `evo_audit`。rebind 失败就按提交前的快照把库写回去，并装回旧定义。回滚同样先改库再 rebind。坐席页「演进」页签可以看到这些数和按钮。
 
 ### 知识推荐
 

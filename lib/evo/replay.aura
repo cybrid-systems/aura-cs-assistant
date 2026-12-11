@@ -1,0 +1,110 @@
+; 离线回放。只在内存里用两份模板重跑抽取，不碰工作区，也不写库。
+(require "std/string" all:)
+(require "lib/evo/metrics")
+(require "lib/ticket/slot_rule")
+
+(define (evo:fresh-tally)
+  (hash "improved" 0 "regressed" 0 "unchanged" 0
+        "adopt_b" 0 "adopt_a" 0 "gold_n" 0
+        "fill_b" 0 "fill_a" 0 "slot_n" 0))
+
+(define (evo:text-at v)
+  (if (string? v) v ""))
+
+(define (evo:predict template segments)
+  (let ((fields (slot-rule:fill (hash "template" template
+                                      "segments" segments
+                                      "alerts" (list)
+                                      "prior" (hash))))
+        (h (hash)))
+    (let loop ((fs fields))
+      (if (null? fs)
+          h
+          (begin
+            (hash-set! h (hash-ref (car fs) "field_key" "") (evo:text-at (hash-ref (car fs) "value" "")))
+            (loop (cdr fs)))))))
+
+(define (evo:bump! h gold before after)
+  (hash-set! h "slot_n" (+ (hash-ref h "slot_n") 1))
+  (if (string=? before after)
+      (hash-set! h "unchanged" (+ (hash-ref h "unchanged") 1))
+      (if (string=? after gold)
+          (hash-set! h "improved" (+ (hash-ref h "improved") 1))
+          (hash-set! h "regressed" (+ (hash-ref h "regressed") 1))))
+  (if (not (string=? gold ""))
+      (begin
+        (hash-set! h "gold_n" (+ (hash-ref h "gold_n") 1))
+        (if (string=? before gold) (hash-set! h "adopt_b" (+ (hash-ref h "adopt_b") 1)) #f)
+        (if (string=? after gold) (hash-set! h "adopt_a" (+ (hash-ref h "adopt_a") 1)) #f))
+      #f)
+  (if (not (string=? before "")) (hash-set! h "fill_b" (+ (hash-ref h "fill_b") 1)) #f)
+  (if (not (string=? after "")) (hash-set! h "fill_a" (+ (hash-ref h "fill_a") 1)) #f)
+  h)
+
+(define (evo:tally-case! h before after case)
+  (let ((pred-b (evo:predict before (hash-ref case "segments" (list))))
+        (pred-a (evo:predict after (hash-ref case "segments" (list))))
+        (gold (hash-ref case "gold" (hash))))
+    (let loop ((fs (hash-ref before "fields" (list))))
+      (if (null? fs)
+          h
+          (let ((field (car fs)))
+            (if (not (string=? (hash-ref field "fill_policy" "slot") "slot"))
+                (loop (cdr fs))
+                (let ((key (hash-ref field "field_key" "")))
+                  (evo:bump! h
+                             (evo:text-at (hash-ref gold key ""))
+                             (evo:text-at (hash-ref pred-b key ""))
+                             (evo:text-at (hash-ref pred-a key "")))
+                  (loop (cdr fs)))))))))
+
+(define (evo:report-from tally total-cases)
+  (let ((improved (hash-ref tally "improved"))
+        (regressed (hash-ref tally "regressed")))
+    (hash "total_cases" total-cases
+          "improved" improved
+          "regressed" regressed
+          "unchanged" (hash-ref tally "unchanged")
+          "adoption_before" (evo:pct (hash-ref tally "adopt_b") (hash-ref tally "gold_n"))
+          "adoption_after" (evo:pct (hash-ref tally "adopt_a") (hash-ref tally "gold_n"))
+          "fill_before" (evo:pct (hash-ref tally "fill_b") (hash-ref tally "slot_n"))
+          "fill_after" (evo:pct (hash-ref tally "fill_a") (hash-ref tally "slot_n"))
+          "alert_hits" 0
+          "gate_passed" (and (= regressed 0) (> improved 0)))))
+
+(define (evo:empty-report total-cases)
+  (evo:report-from (evo:fresh-tally) total-cases))
+
+(define (evo:replay-templates before after cases)
+  (if (or (not (hash? before)) (not (hash? after)))
+      (evo:empty-report (if (pair? cases) (length cases) 0))
+      (let ((tally (evo:fresh-tally)))
+        (let loop ((cs cases))
+          (if (null? cs)
+              (evo:report-from tally (length cases))
+              (begin
+                (evo:tally-case! tally before after (car cs))
+                (loop (cdr cs))))))))
+
+(define (evo:case-hit? case word)
+  (and (string? word)
+       (not (string=? word ""))
+       (let loop ((ss (hash-ref case "segments" (list))))
+         (and (pair? ss)
+              (or (and (string=? (hash-ref (car ss) "speaker" "") "customer")
+                       (string-contains? (hash-ref (car ss) "text" "") word))
+                  (loop (cdr ss)))))))
+
+(define (evo:count-hits cases word)
+  (let loop ((cs cases) (n 0))
+    (if (null? cs)
+        n
+        (loop (cdr cs) (if (evo:case-hit? (car cs) word) (+ n 1) n)))))
+
+(define (evo:with-alert-hits report hits)
+  (let ((improved (+ (hash-ref report "improved" 0) hits))
+        (regressed (hash-ref report "regressed" 0)))
+    (hash-set! report "improved" improved)
+    (hash-set! report "alert_hits" hits)
+    (hash-set! report "gate_passed" (and (= regressed 0) (> improved 0)))
+    report))

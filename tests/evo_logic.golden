@@ -1,0 +1,27 @@
+agg-tickets 4
+agg-filled 3
+agg-fill 75
+agg-adopt 50
+agg-modify 50
+agg-manual 50
+agg-filter 1
+dict-kind dictionary
+dict-surface 不凉快
+dict-pattern 1
+kw-kind keyword
+kw-pattern 1
+anchor-kind anchor
+anchor-pattern (?:地址在|住在)([^，。！；？,!;?. ]{1,32})
+llm 1
+gate-pass 1
+gate-improved 1
+gate-regressed 0
+gate-unchanged 1
+gate-adopt-before 50
+gate-adopt-after 100
+gate-block 0
+gate-block-regressed 1
+gate-side 1
+alert-gate 1
+alert-improved 2
+evo ok

@@ -52,6 +52,11 @@
     .kb-card .actions { display: flex; gap: 8px; }
     .kb-card .actions button { margin-top: 8px; }
     .kb-empty { color: var(--muted); font-size: 13px; }
+    #evo { overflow: auto; }
+    table.evo { width: 100%; border-collapse: collapse; font-size: 12px; margin: 8px 0; }
+    table.evo th, table.evo td { border-bottom: 1px solid var(--line); padding: 4px 2px; text-align: left; }
+    .evo-card { border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin: 8px 0; }
+    .evo-card button { margin: 6px 6px 0 0; }
     @media (max-width: 960px) { main { grid-template-columns: 1fr; } section { min-height: 0; } }
   </style>
 </head>
@@ -59,7 +64,7 @@
   <header>
     <div>
       <h1>坐席助手</h1>
-      <p>实时转写、敏感词提醒、知识推荐与工单预填</p>
+      <p>实时转写、敏感词提醒、知识推荐、工单预填与演进</p>
     </div>
     <div id="call-state">未连接</div>
   </header>
@@ -88,10 +93,20 @@
         <button id="tab-alerts" class="on" type="button">告警</button>
         <button id="tab-kb" type="button">知识推荐</button>
         <button id="tab-ticket" type="button">工单</button>
+        <button id="tab-evo" type="button">演进</button>
       </div>
       <div id="alerts"></div>
       <div id="kb" hidden></div>
       <div id="ticket" hidden></div>
+      <div id="evo" hidden>
+        <div id="evo-metrics"></div>
+        <label for="evo-word">敏感词提案</label>
+        <input id="evo-word" placeholder="可选，例如 爆料">
+        <div class="ticket-bar">
+          <button id="evo-gen" type="button">生成提案</button>
+        </div>
+        <div id="evo-list"></div>
+      </div>
     </section>
   </main>
   <script>
@@ -152,9 +167,12 @@
       document.getElementById("alerts").hidden = name !== "alerts";
       document.getElementById("kb").hidden = name !== "kb";
       document.getElementById("ticket").hidden = name !== "ticket";
+      document.getElementById("evo").hidden = name !== "evo";
       document.getElementById("tab-alerts").classList.toggle("on", name === "alerts");
       document.getElementById("tab-kb").classList.toggle("on", name === "kb");
       document.getElementById("tab-ticket").classList.toggle("on", name === "ticket");
+      document.getElementById("tab-evo").classList.toggle("on", name === "evo");
+      if (name === "evo") loadEvo();
     }
 
     let kbStamp = "";
@@ -476,9 +494,128 @@
       if (socket) socket.close();
       setStatus("已停止");
     });
+    const evoKind = { dictionary: "词典", keyword: "关键词", anchor: "锚点", sensitive: "敏感词" };
+    const evoStatus = { draft: "草稿", replayed: "已回放", approved: "已生效", rejected: "已拒绝", rolled_back: "已回滚" };
+
+    async function api(method, path, body) {
+      const res = await fetch(path, {
+        method,
+        headers: { Authorization: "Bearer " + token(), "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body)
+      });
+      const data = await res.json().catch(() => ({}));
+      return { ok: res.ok, data };
+    }
+
+    function renderMetrics(body) {
+      const box = document.getElementById("evo-metrics");
+      box.textContent = "";
+      const fields = body.fields || [];
+      const note = document.createElement("div");
+      note.className = "ticket-note";
+      note.textContent = "已确认工单 " + (body.confirmed_tickets || 0);
+      box.appendChild(note);
+      if (!fields.length) return;
+      const table = document.createElement("table");
+      table.className = "evo";
+      const head = document.createElement("tr");
+      ["字段", "确认", "填充", "采纳", "修改", "补填"].forEach((label) => {
+        const th = document.createElement("th");
+        th.textContent = label;
+        head.appendChild(th);
+      });
+      table.appendChild(head);
+      fields.forEach((field) => {
+        const tr = document.createElement("tr");
+        [field.field_key, field.confirmed, field.fill_rate + "%", field.adoption_rate + "%", field.modify_rate + "%", field.manual_fill_rate + "%"]
+          .forEach((value) => {
+            const td = document.createElement("td");
+            td.textContent = value;
+            tr.appendChild(td);
+          });
+        table.appendChild(tr);
+      });
+      box.appendChild(table);
+    }
+
+    function renderProposals(rows) {
+      const box = document.getElementById("evo-list");
+      box.textContent = "";
+      if (!rows.length) {
+        const empty = document.createElement("div");
+        empty.className = "ticket-note";
+        empty.textContent = "还没有提案";
+        box.appendChild(empty);
+        return;
+      }
+      rows.forEach((row) => {
+        const card = document.createElement("div");
+        card.className = "evo-card";
+        const title = document.createElement("b");
+        title.textContent = "#" + row.id + " " + (evoKind[row.kind] || row.kind) + " · " + (evoStatus[row.status] || row.status);
+        card.appendChild(title);
+        const text = document.createElement("div");
+        text.className = "ticket-note";
+        text.textContent = row.explanation || row.title || "";
+        card.appendChild(text);
+        const gate = document.createElement("div");
+        gate.className = "ticket-note";
+        gate.textContent = "改进 " + (row.improved || 0) + " · 退化 " + (row.regressed || 0)
+          + (row.gate_passed ? " · 回放通过" : " · 回放未过");
+        card.appendChild(gate);
+        const bar = document.createElement("div");
+        const approve = document.createElement("button");
+        approve.type = "button";
+        approve.textContent = "审批生效";
+        approve.disabled = !(row.status === "replayed" && row.gate_passed);
+        approve.addEventListener("click", () => actProposal(row.id, "approve"));
+        const reject = document.createElement("button");
+        reject.type = "button";
+        reject.className = "ghost";
+        reject.textContent = "拒绝";
+        reject.disabled = !(row.status === "draft" || row.status === "replayed");
+        reject.addEventListener("click", () => actProposal(row.id, "reject"));
+        const rollback = document.createElement("button");
+        rollback.type = "button";
+        rollback.className = "ghost";
+        rollback.textContent = "回滚";
+        rollback.disabled = row.status !== "approved";
+        rollback.addEventListener("click", () => actProposal(row.id, "rollback"));
+        bar.appendChild(approve);
+        bar.appendChild(reject);
+        bar.appendChild(rollback);
+        card.appendChild(bar);
+        box.appendChild(card);
+      });
+    }
+
+    async function loadEvo() {
+      const metrics = await api("GET", "/api/v1/evo/metrics");
+      if (metrics.ok) renderMetrics(metrics.data);
+      const list = await api("GET", "/api/v1/evo/proposals");
+      if (list.ok) renderProposals(list.data.proposals || []);
+      else setStatus((list.data && list.data.error) || "演进数据读取失败");
+    }
+
+    async function actProposal(id, action) {
+      const res = await api("POST", "/api/v1/evo/proposals/" + id + "/" + action, {});
+      setStatus(res.ok ? "提案已更新" : ((res.data && res.data.error) || "操作失败"));
+      loadEvo();
+    }
+
     document.getElementById("tab-alerts").addEventListener("click", () => showTab("alerts"));
     document.getElementById("tab-kb").addEventListener("click", () => showTab("kb"));
     document.getElementById("tab-ticket").addEventListener("click", () => showTab("ticket"));
+    document.getElementById("tab-evo").addEventListener("click", () => showTab("evo"));
+    document.getElementById("evo-gen").addEventListener("click", async () => {
+      const word = document.getElementById("evo-word").value.trim();
+      const body = word ? { sensitive_word: word, sensitive_level: "important", sensitive_group: "sensitive" } : {};
+      setStatus("正在生成提案");
+      const res = await api("POST", "/api/v1/evo/proposals/generate", body);
+      setStatus(res.ok ? "提案已生成" : ((res.data && res.data.error) || "生成失败"));
+      if (res.ok) document.getElementById("evo-word").value = "";
+      loadEvo();
+    });
     document.getElementById("add").addEventListener("click", async () => {
       const word = document.getElementById("word").value.trim();
       if (!word) return;

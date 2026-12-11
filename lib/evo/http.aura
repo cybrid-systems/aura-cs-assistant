@@ -1,0 +1,100 @@
+; 采纳率、提案生成、离线回放、审批和回滚的 HTTP 入口。
+(require "std/webhook" all:)
+(require "std/string" all:)
+(require "lib/db")
+(require "lib/util")
+(require "lib/evo/apply")
+(require "lib/evo/propose")
+
+(define *evo-pool* #f)
+
+(define (evo:http-bind! pool)
+  (set! *evo-pool* pool))
+
+(define (evo:read-json req)
+  (try
+    (let ((body (hash-ref req "body" "")))
+      (if (or (not (string? body)) (string=? (string-trim body) ""))
+          (hash)
+          (let ((v (json-parse body)))
+            (if (hash? v) v #f))))
+    (catch (e) #f)))
+
+(define (evo:emit result)
+  (if (= (car result) 200)
+      (json-out 200 (cdr result))
+      (json-out (car result) (hash "error" (cdr result)))))
+
+(define (evo:id-of req)
+  (let ((s (hash-ref (hash-ref req "params" (hash)) "id" "")))
+    (if (not (string? s))
+        #f
+        (let ((n (string->number s)))
+          (if (and (number? n) (> n 0))
+              (as-int n)
+              #f)))))
+
+(define (evo:ready-metrics body)
+  (hash-set! body "fields" (json-array (hash-ref body "fields" (list))))
+  body)
+
+(define (evo:ready-list rows)
+  (hash "proposals" (json-array rows)))
+
+(define (h-evo-metrics req)
+  (evo:emit (cons 200 (evo:ready-metrics
+                        (evo:metrics-for *evo-pool* (hash-ref req "tenant")
+                                         (query-get (hash-ref req "query" "") "template_id"))))))
+
+(define (h-evo-list req)
+  (evo:emit (cons 200 (evo:ready-list (evo:proposals-for *evo-pool* (hash-ref req "tenant"))))))
+
+(define (h-evo-generate req)
+  (let ((obj (evo:read-json req)))
+    (if (not (hash? obj))
+        (json-out 400 (hash "error" "invalid json"))
+        (let ((word (hash-ref obj "sensitive_word" ""))
+              (level (let ((v (hash-ref obj "sensitive_level" "important")))
+                       (if (string? v) v "important")))
+              (group (let ((v (hash-ref obj "sensitive_group" "sensitive")))
+                       (if (string? v) v "sensitive"))))
+          (let ((extra (if (and (string? word) (not (string=? word "")))
+                           (evo:sensitive-spec word level group (jbool obj "sensitive_enabled" #t))
+                           #f)))
+            (if (and (string? word) (not (string=? word "")) (not extra))
+                (json-out 400 (hash "error" "敏感词不合法"))
+                (let ((result (evo:generate! *evo-pool* (hash-ref req "tenant") extra)))
+                  (evo:emit (cons (car result) (evo:ready-list (hash-ref (cdr result) "proposals" (list))))))))))))
+
+(define (h-evo-replay req)
+  (let ((id (evo:id-of req)))
+    (if (not id)
+        (json-out 400 (hash "error" "缺少提案 id"))
+        (evo:emit (evo:replay! *evo-pool* (hash-ref req "tenant") id)))))
+
+(define (h-evo-approve req)
+  (let ((id (evo:id-of req)))
+    (if (not id)
+        (json-out 400 (hash "error" "缺少提案 id"))
+        (evo:emit (evo:approve! *evo-pool* (hash-ref req "tenant") id)))))
+
+(define (h-evo-reject req)
+  (let ((id (evo:id-of req)))
+    (if (not id)
+        (json-out 400 (hash "error" "缺少提案 id"))
+        (evo:emit (evo:reject! *evo-pool* (hash-ref req "tenant") id)))))
+
+(define (h-evo-rollback req)
+  (let ((id (evo:id-of req)))
+    (if (not id)
+        (json-out 400 (hash "error" "缺少提案 id"))
+        (evo:emit (evo:rollback! *evo-pool* (hash-ref req "tenant") id)))))
+
+(define (evo:install-routes! server guard)
+  (webhook:route! server "/api/v1/evo/metrics" (list "GET") (guard h-evo-metrics))
+  (webhook:route! server "/api/v1/evo/proposals" (list "GET") (guard h-evo-list))
+  (webhook:route! server "/api/v1/evo/proposals/generate" (list "POST") (guard h-evo-generate))
+  (webhook:route! server "/api/v1/evo/proposals/:id/replay" (list "POST") (guard h-evo-replay))
+  (webhook:route! server "/api/v1/evo/proposals/:id/approve" (list "POST") (guard h-evo-approve))
+  (webhook:route! server "/api/v1/evo/proposals/:id/reject" (list "POST") (guard h-evo-reject))
+  (webhook:route! server "/api/v1/evo/proposals/:id/rollback" (list "POST") (guard h-evo-rollback)))

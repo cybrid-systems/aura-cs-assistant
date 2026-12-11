@@ -47,6 +47,8 @@
         (begin (set! *ticket-src* src) how)
         #f)))
 
+(define (ticket:current-src) *ticket-src*)
+
 (define (ticket:reload! pool)
   (ticket:install-raw! (db:with pool (lambda (c) (ticket:source-from c)))))
 

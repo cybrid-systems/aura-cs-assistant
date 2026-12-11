@@ -1,0 +1,611 @@
+; 提案的落库、离线回放、审批热更新和回滚。热更新只走 mutate :rebind。
+(require "std/string" all:)
+(require "lib/db")
+(require "lib/util")
+(require "lib/evo/metrics")
+(require "lib/evo/propose")
+(require "lib/evo/replay")
+(require "lib/ticket/config")
+(require "lib/rules/engine")
+
+(define (evo:payload proposal)
+  (json-encode (hash "pattern" (hash-ref proposal "pattern" "")
+                     "extractor" (hash-ref proposal "extractor" "")
+                     "surface" (hash-ref proposal "surface" "")
+                     "canon" (hash-ref proposal "canon" "")
+                     "word" (hash-ref proposal "word" "")
+                     "level" (hash-ref proposal "level" "")
+                     "group" (hash-ref proposal "group" "")
+                     "enabled" (eq? (hash-ref proposal "enabled" #t) #t))))
+
+(define (evo:parse-json text)
+  (if (or (not (string? text)) (string=? text ""))
+      (hash)
+      (let ((v (try (json-parse text) (catch (e) #f))))
+        (if (hash? v) v (hash)))))
+
+(define (evo:gate? report)
+  (eq? (hash-ref report "gate_passed" #f) #t))
+
+(define (evo:present-hash row)
+  (let ((payload (evo:parse-json (list-ref row 8)))
+        (report (evo:parse-json (list-ref row 9))))
+    (hash "id" (list-ref row 0)
+          "template_key" (evo:text (list-ref row 1))
+          "field_key" (evo:text (list-ref row 2))
+          "slot_key" (evo:text (list-ref row 3))
+          "kind" (evo:text (list-ref row 4))
+          "status" (evo:text (list-ref row 5))
+          "title" (evo:text (list-ref row 6))
+          "explanation" (evo:text (list-ref row 7))
+          "pattern" (evo:text (hash-ref payload "pattern" ""))
+          "extractor" (evo:text (hash-ref payload "extractor" ""))
+          "surface" (evo:text (hash-ref payload "surface" ""))
+          "canon" (evo:text (hash-ref payload "canon" ""))
+          "word" (evo:text (hash-ref payload "word" ""))
+          "level" (evo:text (hash-ref payload "level" ""))
+          "group" (evo:text (hash-ref payload "group" ""))
+          "enabled" (not (eq? (hash-ref payload "enabled" #t) #f))
+          "before_extractor" (evo:text (list-ref row 10))
+          "before_pattern" (evo:text (list-ref row 11))
+          "snapshot_before" (evo:text (list-ref row 12))
+          "replay" report
+          "improved" (let ((n (hash-ref report "improved" 0))) (if (number? n) n 0))
+          "regressed" (let ((n (hash-ref report "regressed" 0))) (if (number? n) n 0))
+          "unchanged" (let ((n (hash-ref report "unchanged" 0))) (if (number? n) n 0))
+          "total_cases" (let ((n (hash-ref report "total_cases" 0))) (if (number? n) n 0))
+          "adoption_before" (let ((n (hash-ref report "adoption_before" 0))) (if (number? n) n 0))
+          "adoption_after" (let ((n (hash-ref report "adoption_after" 0))) (if (number? n) n 0))
+          "fill_before" (let ((n (hash-ref report "fill_before" 0))) (if (number? n) n 0))
+          "fill_after" (let ((n (hash-ref report "fill_after" 0))) (if (number? n) n 0))
+          "gate_passed" (evo:gate? report)
+          "created_at_ms" (list-ref row 13))))
+
+(define (evo:select-row c tenant id)
+  (db:one c
+    "SELECT id, template_key, field_key, slot_key, kind, status, title, explanation, payload, replay_report, before_extractor, before_pattern, snapshot_before, created_at_ms FROM evo_proposals WHERE tenant_id = $1 AND id = $2"
+    (list tenant id)))
+
+(define (evo:fetch c tenant id)
+  (let ((row (evo:select-row c tenant id)))
+    (if row (evo:present-hash row) #f)))
+
+(define (evo:public p)
+  (hash "id" (hash-ref p "id")
+        "template_key" (hash-ref p "template_key" "")
+        "field_key" (hash-ref p "field_key" "")
+        "slot_key" (hash-ref p "slot_key" "")
+        "kind" (hash-ref p "kind" "")
+        "status" (hash-ref p "status" "")
+        "title" (hash-ref p "title" "")
+        "explanation" (hash-ref p "explanation" "")
+        "pattern" (hash-ref p "pattern" "")
+        "surface" (hash-ref p "surface" "")
+        "word" (hash-ref p "word" "")
+        "level" (hash-ref p "level" "")
+        "group" (hash-ref p "group" "")
+        "enabled" (hash-ref p "enabled" #t)
+        "improved" (hash-ref p "improved" 0)
+        "regressed" (hash-ref p "regressed" 0)
+        "unchanged" (hash-ref p "unchanged" 0)
+        "total_cases" (hash-ref p "total_cases" 0)
+        "adoption_before" (hash-ref p "adoption_before" 0)
+        "adoption_after" (hash-ref p "adoption_after" 0)
+        "fill_before" (hash-ref p "fill_before" 0)
+        "fill_after" (hash-ref p "fill_after" 0)
+        "gate_passed" (hash-ref p "gate_passed" #f)
+        "created_at_ms" (hash-ref p "created_at_ms" 0)))
+
+(define (evo:list c tenant)
+  (map (lambda (row) (evo:public (evo:present-hash row)))
+       (db:all c
+         "SELECT id, template_key, field_key, slot_key, kind, status, title, explanation, payload, replay_report, before_extractor, before_pattern, snapshot_before, created_at_ms FROM evo_proposals WHERE tenant_id = $1 ORDER BY id DESC LIMIT 50"
+         (list tenant))))
+
+(define (evo:insert! c tenant proposal)
+  (let ((now (as-int (current-time-ms))))
+    (db:value c
+      "INSERT INTO evo_proposals (tenant_id, template_key, field_key, slot_key, kind, status, title, explanation, payload, before_extractor, before_pattern, snapshot_before, replay_report, created_at_ms, updated_at_ms) VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, $8, '', '', '', '', $9, $9) RETURNING id"
+      (list tenant
+            (hash-ref proposal "template_key" "")
+            (hash-ref proposal "field_key" "")
+            (hash-ref proposal "slot_key" "")
+            (hash-ref proposal "kind" "")
+            (hash-ref proposal "title" "")
+            (hash-ref proposal "explanation" "")
+            (evo:payload proposal)
+            now))))
+
+(define (evo:enabled-slot? slot)
+  (not (eq? (hash-ref slot "enabled" #t) #f)))
+
+(define (evo:build-template tenant template-key override)
+  (let ((snap (ticket:snapshot tenant))
+        (chosen #f))
+    (let loop ((xs (hash-ref snap "templates" (list))))
+      (cond ((null? xs) #f)
+            ((and (string=? (hash-ref (car xs) "template_key" "") template-key)
+                  (hash-ref (car xs) "enabled" #t))
+             (set! chosen (car xs)))
+            (else (loop (cdr xs)))))
+    (if (not chosen)
+        #f
+        (let ((fields (list))
+              (slots (hash))
+              (maps (hash)))
+          (let walk-f ((xs (hash-ref snap "fields" (list))))
+            (if (null? xs)
+                #f
+                (begin
+                  (if (string=? (hash-ref (car xs) "template_key" "") template-key)
+                      (set! fields (cons (car xs) fields))
+                      #f)
+                  (walk-f (cdr xs)))))
+          (let walk-m ((xs (hash-ref snap "mappings" (list))))
+            (if (null? xs)
+                #f
+                (begin
+                  (if (string=? (hash-ref (car xs) "template_key" "") template-key)
+                      (hash-set! maps (hash-ref (car xs) "field_key") (hash-ref (car xs) "slot_key"))
+                      #f)
+                  (walk-m (cdr xs)))))
+          (let walk-s ((xs (hash-ref snap "slots" (list))))
+            (if (null? xs)
+                #f
+                (begin
+                  (let ((slot (car xs)))
+                    (if (evo:enabled-slot? slot)
+                        (let ((key (hash-ref slot "slot_key" "")))
+                          (if (and (hash? override) (string=? key (hash-ref override "slot_key" "")))
+                              (hash-set! slots key (hash "label" (hash-ref slot "label" "")
+                                                        "extractor" (hash-ref override "extractor" "")
+                                                        "pattern" (hash-ref override "pattern" "")))
+                              (hash-set! slots key (hash "label" (hash-ref slot "label" "")
+                                                        "extractor" (hash-ref slot "extractor" "")
+                                                        "pattern" (hash-ref slot "pattern" "")))))
+                        #f))
+                  (walk-s (cdr xs)))))
+          (hash "key" template-key
+                "name" (hash-ref chosen "name" "")
+                "engine" (hash-ref chosen "engine" "slot-rule")
+                "summary" (hash-ref chosen "summary" "")
+                "fields" (reverse fields)
+                "slots" slots
+                "maps" maps)))))
+
+(define (evo:segments c tenant call)
+  (map (lambda (r)
+         (hash "segment_index" (list-ref r 0)
+               "speaker" (evo:text (list-ref r 1))
+               "text" (evo:text (list-ref r 2))))
+       (db:all c
+         "SELECT segment_index, speaker, body FROM transcript_segments WHERE tenant_id = $1 AND call_id = $2 AND is_final ORDER BY segment_index"
+         (list tenant call))))
+
+(define (evo:put-case cases call field value template-key)
+  (let loop ((cs cases) (acc (list)) (found #f))
+    (if (null? cs)
+        (reverse (if found
+                     acc
+                     (cons (hash "call_id" call
+                                 "template_key" template-key
+                                 "gold" (hash field value)
+                                 "segments" #f)
+                           acc)))
+        (let ((case (car cs)))
+          (if (string=? (hash-ref case "call_id" "") call)
+              (begin
+                (hash-set! (hash-ref case "gold") field value)
+                (loop (cdr cs) (cons case acc) #t))
+              (loop (cdr cs) (cons case acc) found))))))
+
+(define (evo:load-cases c tenant template-key)
+  (let ((rows (db:all c
+                "SELECT call_id, template_key, field_key, final_value FROM evo_observations WHERE tenant_id = $1 AND ($2 = '' OR template_key = $2) ORDER BY call_id, field_key"
+                (list tenant (if (string? template-key) template-key ""))))
+        (cases (list)))
+    (let loop ((rs rows))
+      (if (null? rs)
+          (let fill ((cs (reverse cases)) (acc (list)))
+            (if (null? cs)
+                (reverse acc)
+                (fill (cdr cs)
+                      (cons (hash "call_id" (hash-ref (car cs) "call_id")
+                                  "template_key" (hash-ref (car cs) "template_key")
+                                  "gold" (hash-ref (car cs) "gold")
+                                  "segments" (evo:segments c tenant (hash-ref (car cs) "call_id")))
+                            acc))))
+          (begin
+            (set! cases (evo:put-case cases
+                                      (evo:text (list-ref (car rs) 0))
+                                      (evo:text (list-ref (car rs) 2))
+                                      (evo:text (list-ref (car rs) 3))
+                                      (evo:text (list-ref (car rs) 1))))
+            (loop (cdr rs)))))))
+
+(define (evo:live-rule tenant word)
+  (let ((rows (sensitive-words)))
+    (let loop ((rs (if (pair? rows) rows (list))))
+      (if (null? rs)
+          #f
+          (let ((row (car rs)))
+            (if (and (pair? row)
+                     (>= (length row) 5)
+                     (string? (list-ref row 0))
+                     (string=? (list-ref row 0) tenant)
+                     (string=? (evo:text (list-ref row 2)) word))
+                (hash "level" (evo:text (list-ref row 3))
+                      "group" (evo:text (list-ref row 4)))
+                (loop (cdr rs))))))))
+
+(define (evo:sensitive-hits tenant proposal cases)
+  (let ((word (hash-ref proposal "word" ""))
+        (live (evo:live-rule tenant word)))
+    (cond ((not (hash-ref proposal "enabled" #t)) 0)
+          ((not live) (evo:count-hits cases word))
+          ((or (not (string=? (hash-ref live "level" "") (hash-ref proposal "level" "")))
+               (not (string=? (hash-ref live "group" "") (hash-ref proposal "group" ""))))
+           1)
+          (else 0))))
+
+(define (evo:replay-same tenant cases)
+  (let ((tally (evo:fresh-tally)))
+    (let loop ((cs cases))
+      (if (null? cs)
+          (evo:report-from tally (length cases))
+          (let* ((case (car cs))
+                 (key (hash-ref case "template_key" ""))
+                 (template (if (string=? key "") #f (evo:build-template tenant key #f))))
+            (if template
+                (evo:tally-case! tally template template case)
+                #f)
+            (loop (cdr cs)))))))
+
+(define (evo:run-replay c tenant proposal)
+  (let ((kind (hash-ref proposal "kind" ""))
+        (template-key (hash-ref proposal "template_key" "")))
+    (if (string=? kind "sensitive")
+        (let ((cases (evo:load-cases c tenant "")))
+          (evo:with-alert-hits (evo:replay-same tenant cases)
+                               (evo:sensitive-hits tenant proposal cases)))
+        (let ((cases (evo:load-cases c tenant template-key))
+              (before (evo:build-template tenant template-key #f))
+              (after (evo:build-template tenant template-key
+                                         (hash "slot_key" (hash-ref proposal "slot_key" "")
+                                               "extractor" (hash-ref proposal "extractor" "")
+                                               "pattern" (hash-ref proposal "pattern" "")))))
+          (evo:replay-templates before after cases)))))
+
+(define (evo:store-report! c tenant id report)
+  (db:exec c
+    "UPDATE evo_proposals SET status = 'replayed', replay_report = $3, updated_at_ms = $4 WHERE tenant_id = $1 AND id = $2"
+    (list tenant id (json-encode report) (as-int (current-time-ms)))))
+
+(define (evo:replay-id! c tenant id)
+  (let ((proposal (evo:fetch c tenant id)))
+    (if (not proposal)
+        (cons 404 "没有这个提案")
+        (if (not (or (string=? (hash-ref proposal "status") "draft")
+                     (string=? (hash-ref proposal "status") "replayed")))
+            (cons 409 "当前状态不能回放")
+            (begin
+              (evo:store-report! c tenant id (evo:run-replay c tenant proposal))
+              (cons 200 (evo:public (evo:fetch c tenant id))))))))
+
+(define (evo:template-keys samples)
+  (let loop ((ss samples) (acc (list)))
+    (if (null? ss)
+        (reverse acc)
+        (let ((key (hash-ref (car ss) "template_key" "")))
+          (loop (cdr ss)
+                (if (or (string=? key "") (evo:member? key acc))
+                    acc
+                    (cons key acc)))))))
+
+(define (evo:samples-of samples key)
+  (let loop ((ss samples) (acc (list)))
+    (if (null? ss)
+        (reverse acc)
+        (loop (cdr ss)
+              (if (string=? (hash-ref (car ss) "template_key" "") key)
+                  (cons (car ss) acc)
+                  acc)))))
+
+(define (evo:generate! pool tenant extras)
+  (db:with pool
+    (lambda (c)
+      (let* ((samples (evo:load-samples c tenant ""))
+             (keys (evo:template-keys samples))
+             (made (let loop ((ks keys) (acc (list)))
+                     (if (null? ks)
+                         acc
+                         (let ((template (evo:build-template tenant (car ks) #f)))
+                           (loop (cdr ks)
+                                 (if template
+                                     (append (evo:induce (evo:samples-of samples (car ks)) template (list)) acc)
+                                     acc))))))
+             (extra (let ((ok (if extras (evo:valid-proposal? extras) #f)))
+                      (if ok (list ok) (list))))
+             (all (append made extra)))
+        (let ((ids (let loop ((ps all) (acc (list)))
+                     (if (null? ps)
+                         (reverse acc)
+                         (let ((id (evo:insert! c tenant (car ps))))
+                           (loop (cdr ps) (if (number? id) (cons (as-int id) acc) acc)))))))
+          (let ((out (let loop ((is ids) (acc (list)))
+                       (if (null? is)
+                           (reverse acc)
+                           (let ((result (evo:replay-id! c tenant (car is))))
+                             (loop (cdr is)
+                                   (if (= (car result) 200)
+                                       (cons (cdr result) acc)
+                                       acc)))))))
+            (cons 200 (hash "proposals" out))))))))
+
+(define (evo:audit! c tenant id action detail)
+  (db:exec c
+    "INSERT INTO evo_audit (tenant_id, proposal_id, action, detail, created_at_ms) VALUES ($1, $2, $3, $4, $5)"
+    (list tenant id action detail (as-int (current-time-ms)))))
+
+(define (evo:err-text e fallback)
+  (if (string? e) e fallback))
+
+(define (evo:write-slot! c tenant slot-key extractor pattern)
+  (db:exec c
+    "UPDATE ticket_slots SET extractor = $3, pattern = $4 WHERE tenant_id = $1 AND slot_key = $2"
+    (list tenant slot-key extractor pattern)))
+
+(define (evo:slot-row c tenant slot-key)
+  (db:one c
+    "SELECT extractor, pattern FROM ticket_slots WHERE tenant_id = $1 AND slot_key = $2"
+    (list tenant slot-key)))
+
+(define (evo:apply-slot! c tenant proposal)
+  (let ((slot (db:one c
+                "SELECT extractor, pattern FROM ticket_slots WHERE tenant_id = $1 AND slot_key = $2"
+                (list tenant (hash-ref proposal "slot_key" "")))))
+    (if (not slot)
+        #f
+        (begin
+          (db:exec c
+            "UPDATE ticket_slots SET extractor = $3, pattern = $4 WHERE tenant_id = $1 AND slot_key = $2"
+            (list tenant (hash-ref proposal "slot_key" "")
+                  (hash-ref proposal "extractor" "")
+                  (hash-ref proposal "pattern" "")))
+          slot))))
+
+(define (evo:apply-sensitive! c tenant proposal)
+  (db:exec c
+    "INSERT INTO alert_rules (tenant_id, word, level, group_name, enabled) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id, word) DO UPDATE SET level = EXCLUDED.level, group_name = EXCLUDED.group_name, enabled = EXCLUDED.enabled"
+    (list tenant (hash-ref proposal "word" "")
+          (hash-ref proposal "level" "important")
+          (hash-ref proposal "group" "sensitive")
+          (hash-ref proposal "enabled" #t)))
+  #t)
+
+(define (evo:mark-approved! c tenant proposal snapshot before-extractor before-pattern)
+  (db:exec c
+    "UPDATE evo_proposals SET status = 'approved', snapshot_before = $3, before_extractor = $4, before_pattern = $5, updated_at_ms = $6 WHERE tenant_id = $1 AND id = $2"
+    (list tenant (hash-ref proposal "id") snapshot before-extractor before-pattern (as-int (current-time-ms)))))
+
+(define (evo:reset-proposal! c tenant id status)
+  (db:exec c
+    "UPDATE evo_proposals SET status = $3, snapshot_before = '', before_extractor = '', before_pattern = '', updated_at_ms = $4 WHERE tenant_id = $1 AND id = $2"
+    (list tenant id status (as-int (current-time-ms)))))
+
+(define (evo:approve-slot! pool tenant proposal)
+  (let ((old (ticket:current-src))
+        (prior (db:with pool (lambda (c) (evo:slot-row c tenant (hash-ref proposal "slot_key" ""))))))
+    (if (not prior)
+        (cons 409 "词槽不存在")
+        (try
+          (begin
+            (db:with pool
+              (lambda (c)
+                (db:transaction c
+                  (lambda ()
+                    (evo:write-slot! c tenant (hash-ref proposal "slot_key" "")
+                                     (hash-ref proposal "extractor" "")
+                                     (hash-ref proposal "pattern" ""))
+                    (evo:mark-approved! c tenant proposal old
+                                        (evo:text (list-ref prior 0))
+                                        (evo:text (list-ref prior 1)))))))
+            (let ((src (db:with pool (lambda (c) (ticket:source-from c)))))
+              (ticket:install-raw! src)
+              (db:with pool
+                (lambda (c)
+                  (evo:audit! c tenant (hash-ref proposal "id") "approve"
+                              (string-append "rebind ok " (hash-ref proposal "slot_key" "")))))
+              (cons 200 (hash "ok" #t "id" (hash-ref proposal "id") "status" "approved" "how" "rebind"))))
+          (catch (e)
+            (begin
+              (try
+                (begin
+                  (db:with pool
+                    (lambda (c)
+                      (db:transaction c
+                        (lambda ()
+                          (evo:write-slot! c tenant (hash-ref proposal "slot_key" "")
+                                           (evo:text (list-ref prior 0))
+                                           (evo:text (list-ref prior 1)))
+                          (evo:reset-proposal! c tenant (hash-ref proposal "id") "replayed")))))
+                (catch (e2) #f))
+              (try (ticket:install-raw! old) (catch (e2) #f))
+              (cons 500 (evo:err-text e "审批失败")))))))))
+
+(define (evo:sensitive-before tenant word)
+  (let ((live (evo:live-rule tenant word)))
+    (if live
+        (json-encode (hash "existed" #t
+                           "level" (hash-ref live "level")
+                           "group" (hash-ref live "group")
+                           "enabled" #t))
+        "{\"existed\":false}")))
+
+(define (evo:approve-sensitive! pool tenant proposal)
+  (let ((old (rules:current-src))
+        (before (evo:sensitive-before tenant (hash-ref proposal "word" ""))))
+    (try
+      (begin
+        (db:with pool
+          (lambda (c)
+            (db:transaction c
+              (lambda ()
+                (evo:apply-sensitive! c tenant proposal)
+                (evo:mark-approved! c tenant proposal old "" before)))))
+        (let ((src (db:with pool (lambda (c) (rules:source-from c)))))
+          (rules:install-raw! src)
+          (db:with pool
+            (lambda (c)
+              (evo:audit! c tenant (hash-ref proposal "id") "approve" "rebind ok sensitive")))
+          (cons 200 (hash "ok" #t "id" (hash-ref proposal "id") "status" "approved" "how" "rebind"))))
+      (catch (e)
+        (begin
+          (try
+            (begin
+              (db:with pool
+                (lambda (c)
+                  (db:transaction c
+                    (lambda ()
+                      (evo:restore-sensitive! c tenant (hash "word" (hash-ref proposal "word" "")
+                                                             "before_pattern" before))
+                      (evo:reset-proposal! c tenant (hash-ref proposal "id") "replayed")))))
+            (catch (e2) #f))
+          (try (rules:install-raw! old) (catch (e2) #f))
+          (cons 500 (evo:err-text e "审批失败"))))))))
+
+(define (evo:approve! pool tenant id)
+  (let ((proposal (db:with pool (lambda (c) (evo:fetch c tenant id)))))
+    (cond ((not proposal) (cons 404 "没有这个提案"))
+          ((not (string=? (hash-ref proposal "status") "replayed")) (cons 409 "只有回放过的提案可以审批"))
+          ((not (hash-ref proposal "gate_passed" #f)) (cons 409 "回放未通过"))
+          ((string=? (hash-ref proposal "kind") "sensitive")
+           (evo:approve-sensitive! pool tenant proposal))
+          (else (evo:approve-slot! pool tenant proposal)))))
+
+(define (evo:restore-slot! c tenant proposal)
+  (db:exec c
+    "UPDATE ticket_slots SET extractor = $3, pattern = $4 WHERE tenant_id = $1 AND slot_key = $2"
+    (list tenant (hash-ref proposal "slot_key" "")
+          (hash-ref proposal "before_extractor" "")
+          (hash-ref proposal "before_pattern" ""))))
+
+(define (evo:restore-sensitive! c tenant proposal)
+  (let ((state (evo:parse-json (hash-ref proposal "before_pattern" ""))))
+    (if (hash-ref state "existed" #f)
+        (db:exec c
+          "UPDATE alert_rules SET level = $3, group_name = $4, enabled = $5 WHERE tenant_id = $1 AND word = $2"
+          (list tenant (hash-ref proposal "word" "")
+                (hash-ref state "level" "important")
+                (hash-ref state "group" "sensitive")
+                (not (eq? (hash-ref state "enabled" #t) #f))))
+        (db:exec c
+          "DELETE FROM alert_rules WHERE tenant_id = $1 AND word = $2"
+          (list tenant (hash-ref proposal "word" ""))))))
+
+(define (evo:mark-rolled! c tenant id)
+  (db:exec c
+    "UPDATE evo_proposals SET status = 'rolled_back', updated_at_ms = $3 WHERE tenant_id = $1 AND id = $2"
+    (list tenant id (as-int (current-time-ms)))))
+
+(define (evo:rollback-slot! pool tenant proposal)
+  (let ((snap (hash-ref proposal "snapshot_before" ""))
+        (current (ticket:current-src)))
+    (if (string=? snap "")
+        (cons 409 "没有生效前快照")
+        (try
+          (begin
+            (db:with pool
+              (lambda (c)
+                (db:transaction c
+                  (lambda ()
+                    (evo:restore-slot! c tenant proposal)
+                    (evo:mark-rolled! c tenant (hash-ref proposal "id"))))))
+            (ticket:install-raw! snap)
+            (db:with pool
+              (lambda (c)
+                (evo:audit! c tenant (hash-ref proposal "id") "rollback"
+                            (string-append "rebind ok " (hash-ref proposal "slot_key" "")))))
+            (cons 200 (hash "ok" #t "id" (hash-ref proposal "id") "status" "rolled_back" "how" "rebind")))
+          (catch (e)
+            (begin
+              (try
+                (begin
+                  (db:with pool
+                    (lambda (c)
+                      (db:transaction c
+                        (lambda ()
+                          (evo:write-slot! c tenant (hash-ref proposal "slot_key" "")
+                                           (hash-ref proposal "extractor" "")
+                                           (hash-ref proposal "pattern" ""))
+                          (evo:mark-approved! c tenant proposal current
+                                              (hash-ref proposal "before_extractor" "")
+                                              (hash-ref proposal "before_pattern" "")))))))
+                (catch (e2) #f))
+              (try (ticket:install-raw! current) (catch (e2) #f))
+              (cons 500 (evo:err-text e "回滚失败"))))))))
+
+(define (evo:rollback-sensitive! pool tenant proposal)
+  (let ((snap (hash-ref proposal "snapshot_before" ""))
+        (current (rules:current-src)))
+    (if (string=? snap "")
+        (cons 409 "没有生效前快照")
+        (try
+          (begin
+            (db:with pool
+              (lambda (c)
+                (db:transaction c
+                  (lambda ()
+                    (evo:restore-sensitive! c tenant proposal)
+                    (evo:mark-rolled! c tenant (hash-ref proposal "id"))))))
+            (rules:install-raw! snap)
+            (db:with pool
+              (lambda (c)
+                (evo:audit! c tenant (hash-ref proposal "id") "rollback" "rebind ok sensitive")))
+            (cons 200 (hash "ok" #t "id" (hash-ref proposal "id") "status" "rolled_back" "how" "rebind")))
+          (catch (e)
+            (begin
+              (try
+                (begin
+                  (db:with pool
+                    (lambda (c)
+                      (db:transaction c
+                        (lambda ()
+                          (evo:apply-sensitive! c tenant proposal)
+                          (evo:mark-approved! c tenant proposal current ""
+                                              (hash-ref proposal "before_pattern" "")))))))
+                (catch (e2) #f))
+              (try (rules:install-raw! current) (catch (e2) #f))
+              (cons 500 (evo:err-text e "回滚失败"))))))))
+
+(define (evo:rollback! pool tenant id)
+  (let ((proposal (db:with pool (lambda (c) (evo:fetch c tenant id)))))
+    (cond ((not proposal) (cons 404 "没有这个提案"))
+          ((not (string=? (hash-ref proposal "status") "approved")) (cons 409 "只有已生效的提案可以回滚"))
+          ((string=? (hash-ref proposal "kind") "sensitive")
+           (evo:rollback-sensitive! pool tenant proposal))
+          (else (evo:rollback-slot! pool tenant proposal)))))
+
+(define (evo:reject! pool tenant id)
+  (db:with pool
+    (lambda (c)
+      (let ((proposal (evo:fetch c tenant id)))
+        (cond ((not proposal) (cons 404 "没有这个提案"))
+              ((not (or (string=? (hash-ref proposal "status") "draft")
+                        (string=? (hash-ref proposal "status") "replayed")))
+               (cons 409 "当前状态不能拒绝"))
+              (else
+               (db:exec c
+                 "UPDATE evo_proposals SET status = 'rejected', updated_at_ms = $3 WHERE tenant_id = $1 AND id = $2"
+                 (list tenant id (as-int (current-time-ms))))
+               (evo:audit! c tenant id "reject" (hash-ref proposal "kind" ""))
+               (cons 200 (hash "ok" #t "id" id "status" "rejected"))))))))
+
+(define (evo:replay! pool tenant id)
+  (db:with pool (lambda (c) (evo:replay-id! c tenant id))))
+
+(define (evo:metrics-for pool tenant template-id)
+  (db:with pool (lambda (c) (evo:metrics c tenant template-id))))
+
+(define (evo:proposals-for pool tenant)
+  (db:with pool (lambda (c) (evo:list c tenant))))

@@ -30,6 +30,11 @@
 (define (rules:install! rows)
   (rules:install-raw! (rules:render rows)))
 
+(define (rules:current-src) *rule-src*)
+
+(define (rules:source-from c)
+  (rules:render (db:load-rules c)))
+
 (define (rules:reload! pool)
   (let ((rows (db:with pool (lambda (c) (db:load-rules c)))))
     (rules:install! rows)))

@@ -117,6 +117,7 @@
        confidence INT NOT NULL,
        low_confidence BOOLEAN NOT NULL,
        anchor_index INT NOT NULL DEFAULT -1,
+       auto_value TEXT NOT NULL DEFAULT '',
        PRIMARY KEY (tenant_id, call_id, field_key),
        FOREIGN KEY (tenant_id, call_id) REFERENCES ticket_drafts (tenant_id, call_id))"
     "CREATE TABLE IF NOT EXISTS ticket_audit (
@@ -130,6 +131,44 @@
     "CREATE INDEX IF NOT EXISTS idx_segments_call ON transcript_segments (tenant_id, call_id, segment_index)"
     "CREATE INDEX IF NOT EXISTS idx_rules_tenant ON alert_rules (tenant_id, enabled)"
     "CREATE INDEX IF NOT EXISTS idx_ticket_audit_tenant ON ticket_audit (tenant_id, id)"
+    "ALTER TABLE ticket_draft_fields ADD COLUMN IF NOT EXISTS auto_value TEXT NOT NULL DEFAULT ''"
+    "CREATE TABLE IF NOT EXISTS evo_observations (
+       tenant_id TEXT NOT NULL,
+       call_id TEXT NOT NULL,
+       template_key TEXT NOT NULL,
+       field_key TEXT NOT NULL,
+       auto_value TEXT NOT NULL,
+       final_value TEXT NOT NULL,
+       source TEXT NOT NULL,
+       context_text TEXT NOT NULL,
+       confirmed_at_ms BIGINT NOT NULL,
+       PRIMARY KEY (tenant_id, call_id, field_key))"
+    "CREATE TABLE IF NOT EXISTS evo_proposals (
+       id BIGSERIAL PRIMARY KEY,
+       tenant_id TEXT NOT NULL,
+       template_key TEXT NOT NULL,
+       field_key TEXT NOT NULL,
+       slot_key TEXT NOT NULL DEFAULT '',
+       kind TEXT NOT NULL,
+       status TEXT NOT NULL,
+       title TEXT NOT NULL,
+       explanation TEXT NOT NULL,
+       payload TEXT NOT NULL,
+       before_extractor TEXT NOT NULL DEFAULT '',
+       before_pattern TEXT NOT NULL DEFAULT '',
+       snapshot_before TEXT NOT NULL DEFAULT '',
+       replay_report TEXT NOT NULL DEFAULT '',
+       created_at_ms BIGINT NOT NULL,
+       updated_at_ms BIGINT NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS evo_audit (
+       id BIGSERIAL PRIMARY KEY,
+       tenant_id TEXT NOT NULL,
+       proposal_id BIGINT,
+       action TEXT NOT NULL,
+       detail TEXT NOT NULL,
+       created_at_ms BIGINT NOT NULL)"
+    "CREATE INDEX IF NOT EXISTS idx_evo_obs ON evo_observations (tenant_id, template_key, field_key)"
+    "CREATE INDEX IF NOT EXISTS idx_evo_proposals ON evo_proposals (tenant_id, id)"
     "DO $$ BEGIN IF to_regclass('public.kb_entries') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'kb_entries' AND column_name = 'tenant_id') THEN DROP TABLE kb_entries; END IF; END $$"
     "CREATE SEQUENCE IF NOT EXISTS kb_doc_seq"
     "CREATE TABLE IF NOT EXISTS kb_docs (
@@ -231,7 +270,7 @@
   (db:with pool
     (lambda (c)
       (db:exec c
-        "TRUNCATE kb_feedback, kb_recommendations, kb_chunks, kb_docs, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
+        "TRUNCATE evo_audit, evo_proposals, evo_observations, kb_feedback, kb_recommendations, kb_chunks, kb_docs, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
         (list))
       (db:exec c "ALTER SEQUENCE IF EXISTS kb_doc_seq RESTART WITH 1" (list)))))
 

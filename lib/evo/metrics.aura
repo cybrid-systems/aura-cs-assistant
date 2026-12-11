@@ -1,0 +1,171 @@
+; 已确认工单的字段留痕和采纳率。按租户隔离，口径在这里算，不依赖 SQL 方言。
+(require "std/string" all:)
+(require "lib/db")
+(require "lib/util")
+
+(define (evo:text v)
+  (if (string? v) v ""))
+
+(define (evo:pct n d)
+  (if (or (not (number? n)) (not (number? d)) (<= d 0))
+      0
+      (as-int (/ (* n 100) d))))
+
+(define (evo:sample call template field auto final source context)
+  (hash "call_id" (evo:text call)
+        "template_key" (evo:text template)
+        "field_key" (evo:text field)
+        "auto_value" (evo:text auto)
+        "final_value" (evo:text final)
+        "source" (evo:text source)
+        "context" (evo:text context)))
+
+(define (evo:row->sample r)
+  (evo:sample (list-ref r 0) (list-ref r 1) (list-ref r 2)
+              (list-ref r 3) (list-ref r 4) (list-ref r 5)
+              (if (>= (length r) 7) (list-ref r 6) "")))
+
+(define (evo:keep? sample template-id)
+  (or (not (string? template-id))
+      (string=? template-id "")
+      (string=? (hash-ref sample "template_key" "") template-id)))
+
+(define (evo:string<? a b)
+  (let ((na (string-length a))
+        (nb (string-length b)))
+    (let loop ((i 0))
+      (cond ((and (>= i na) (>= i nb)) #f)
+            ((>= i na) #t)
+            ((>= i nb) #f)
+            ((< (string-ref a i) (string-ref b i)) #t)
+            ((> (string-ref a i) (string-ref b i)) #f)
+            (else (loop (+ i 1)))))))
+
+(define (evo:field<? a b)
+  (evo:string<? (string-append (hash-ref a "template_key" "") "\t" (hash-ref a "field_key" ""))
+                (string-append (hash-ref b "template_key" "") "\t" (hash-ref b "field_key" ""))))
+
+(define (evo:insert-sorted x xs)
+  (cond ((null? xs) (list x))
+        ((evo:field<? x (car xs)) (cons x xs))
+        (else (cons (car xs) (evo:insert-sorted x (cdr xs))))))
+
+(define (evo:seen? id xs)
+  (and (pair? xs)
+       (or (string=? id (car xs))
+           (evo:seen? id (cdr xs)))))
+
+(define (evo:blank-group s)
+  (hash "template_key" (hash-ref s "template_key" "")
+        "field_key" (hash-ref s "field_key" "")
+        "confirmed" 0
+        "filled" 0
+        "slot_total" 0
+        "adopted" 0
+        "modified" 0
+        "empty_total" 0
+        "manual_filled" 0))
+
+(define (evo:find-group groups key)
+  (let loop ((gs groups))
+    (cond ((null? gs) #f)
+          ((string=? (hash-ref (car gs) "field_key") key) (car gs))
+          (else (loop (cdr gs))))))
+
+(define (evo:add-sample! g s)
+  (let ((auto (hash-ref s "auto_value" ""))
+        (final (hash-ref s "final_value" ""))
+        (source (hash-ref s "source" "")))
+    (hash-set! g "confirmed" (+ (hash-ref g "confirmed") 1))
+    (if (not (string=? final ""))
+        (hash-set! g "filled" (+ (hash-ref g "filled") 1))
+        #f)
+    (if (string=? auto "")
+        (begin
+          (hash-set! g "empty_total" (+ (hash-ref g "empty_total") 1))
+          (if (and (string=? source "user") (not (string=? final "")))
+              (hash-set! g "manual_filled" (+ (hash-ref g "manual_filled") 1))
+              #f))
+        (begin
+          (hash-set! g "slot_total" (+ (hash-ref g "slot_total") 1))
+          (if (string=? source "user")
+              (hash-set! g "modified" (+ (hash-ref g "modified") 1))
+              (hash-set! g "adopted" (+ (hash-ref g "adopted") 1)))))
+    g))
+
+(define (evo:finish-group g)
+  (hash "template_key" (hash-ref g "template_key")
+        "field_key" (hash-ref g "field_key")
+        "confirmed" (hash-ref g "confirmed")
+        "filled" (hash-ref g "filled")
+        "fill_rate" (evo:pct (hash-ref g "filled") (hash-ref g "confirmed"))
+        "slot_total" (hash-ref g "slot_total")
+        "adopted" (hash-ref g "adopted")
+        "adoption_rate" (evo:pct (hash-ref g "adopted") (hash-ref g "slot_total"))
+        "modified" (hash-ref g "modified")
+        "modify_rate" (evo:pct (hash-ref g "modified") (hash-ref g "slot_total"))
+        "empty_total" (hash-ref g "empty_total")
+        "manual_filled" (hash-ref g "manual_filled")
+        "manual_fill_rate" (evo:pct (hash-ref g "manual_filled") (hash-ref g "empty_total"))))
+
+(define (evo:aggregate samples template-id)
+  (let ((groups (list))
+        (calls (list)))
+    (let loop ((ss samples))
+      (if (null? ss)
+          (hash "template_id" (if (string? template-id) template-id "")
+                "confirmed_tickets" (length calls)
+                "fields" (map evo:finish-group groups))
+          (let ((s (car ss)))
+            (if (not (evo:keep? s template-id))
+                (loop (cdr ss))
+                (let ((id (hash-ref s "call_id" ""))
+                      (key (hash-ref s "field_key" "")))
+                  (if (not (evo:seen? id calls))
+                      (set! calls (cons id calls))
+                      #f)
+                  (let ((g (evo:find-group groups key)))
+                    (if g
+                        (evo:add-sample! g s)
+                        (set! groups (evo:insert-sorted (evo:add-sample! (evo:blank-group s) s) groups))))
+                  (loop (cdr ss)))))))))
+
+(define (evo:context c tenant call)
+  (let ((rows (db:all c
+                "SELECT body FROM transcript_segments WHERE tenant_id = $1 AND call_id = $2 AND speaker = 'customer' AND is_final ORDER BY segment_index"
+                (list tenant call))))
+    (let loop ((rs rows) (acc ""))
+      (if (or (null? rs) (>= (string-length acc) 4000))
+          acc
+          (let ((line (evo:text (list-ref (car rs) 0))))
+            (loop (cdr rs)
+                  (if (string=? acc "")
+                      line
+                      (string-append acc "\n" line))))))))
+
+(define (evo:capture! c tenant call body)
+  (let ((ctx (evo:context c tenant call))
+        (template (evo:text (hash-ref body "template_key" "")))
+        (now (as-int (current-time-ms))))
+    (let loop ((fs (hash-ref body "fields" (list))))
+      (if (null? fs)
+          #t
+          (let ((f (car fs)))
+            (db:exec c
+              "INSERT INTO evo_observations (tenant_id, call_id, template_key, field_key, auto_value, final_value, source, context_text, confirmed_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (tenant_id, call_id, field_key) DO UPDATE SET template_key = EXCLUDED.template_key, auto_value = EXCLUDED.auto_value, final_value = EXCLUDED.final_value, source = EXCLUDED.source, context_text = EXCLUDED.context_text, confirmed_at_ms = EXCLUDED.confirmed_at_ms"
+              (list tenant call template
+                    (evo:text (hash-ref f "field_key" ""))
+                    (evo:text (hash-ref f "auto_value" ""))
+                    (evo:text (hash-ref f "value" ""))
+                    (evo:text (hash-ref f "source" ""))
+                    ctx now))
+            (loop (cdr fs)))))))
+
+(define (evo:load-samples c tenant template-id)
+  (map evo:row->sample
+       (db:all c
+         "SELECT call_id, template_key, field_key, auto_value, final_value, source, context_text FROM evo_observations WHERE tenant_id = $1 AND ($2 = '' OR template_key = $2) ORDER BY template_key, field_key, call_id"
+         (list tenant (if (string? template-id) template-id "")))))
+
+(define (evo:metrics c tenant template-id)
+  (evo:aggregate (evo:load-samples c tenant template-id) template-id))

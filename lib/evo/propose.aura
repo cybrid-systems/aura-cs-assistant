@@ -1,0 +1,383 @@
+; 纯规则归纳。只产出高确定性、能解释的候选：词典表面词、关键词、锚点前缀。
+; 语言模型提案从 evo:register-llm-proposer! 进来，不在这里调用模型。
+(require "std/string" all:)
+(require "lib/util")
+(require "lib/ticket/extract")
+
+(define *evo-llm-proposer* #f)
+
+(define (evo:register-llm-proposer! proc)
+  (set! *evo-llm-proposer* proc)
+  proc)
+
+(define (evo:cjk? c)
+  (and (>= c 19968) (<= c 40959)))
+
+(define (evo:cjk-only? s)
+  (and (string? s)
+       (>= (string-length s) 2)
+       (<= (string-length s) 8)
+       (let loop ((i 0) (n (string-length s)))
+         (or (>= i n)
+             (and (evo:cjk? (string-ref s i))
+                  (loop (+ i 1) n))))))
+
+(define (evo:member? s xs)
+  (and (pair? xs)
+       (or (string=? s (car xs))
+           (evo:member? s (cdr xs)))))
+
+(define (evo:in-all? s texts)
+  (or (null? texts)
+      (and (string-contains? (car texts) s)
+           (evo:in-all? s (cdr texts)))))
+
+(define (evo:in-any? s texts)
+  (and (pair? texts)
+       (or (string-contains? (car texts) s)
+           (evo:in-any? s (cdr texts)))))
+
+(define (evo:shortest texts)
+  (let loop ((ys (cdr texts)) (best (car texts)))
+    (if (null? ys)
+        best
+        (loop (cdr ys)
+              (if (< (string-length (car ys)) (string-length best))
+                  (car ys)
+                  best)))))
+
+(define (evo:scan-at base n texts blocked i)
+  (if (> (+ i n) (string-length base))
+      #f
+      (let ((s (substring base i (+ i n))))
+        (if (and (evo:cjk-only? s)
+                 (evo:in-all? s texts)
+                 (not (evo:in-any? s blocked)))
+            s
+            (evo:scan-at base n texts blocked (+ i 1))))))
+
+; 取所有正例都出现、反例里没有的最长汉字表面词。反例用来挡住地址、型号这类套话。
+(define (evo:best-surface texts blocked)
+  (if (null? texts)
+      #f
+      (let ((base (evo:shortest texts))
+            (limit (min 8 (string-length (evo:shortest texts)))))
+        (let loop ((n limit))
+          (if (< n 2)
+              #f
+              (let ((found (evo:scan-at base n texts blocked 0)))
+                (if found found (loop (- n 1)))))))))
+
+(define (evo:calls samples)
+  (let loop ((ss samples) (acc (list)))
+    (if (null? ss)
+        acc
+        (let ((id (hash-ref (car ss) "call_id" "")))
+          (loop (cdr ss) (if (evo:member? id acc) acc (cons id acc)))))))
+
+(define (evo:contexts samples)
+  (let loop ((ss samples) (acc (list)))
+    (if (null? ss)
+        (reverse acc)
+        (loop (cdr ss) (cons (hash-ref (car ss) "context" "") acc)))))
+
+(define (evo:same-field? s template field)
+  (and (string=? (hash-ref s "template_key" "") template)
+       (string=? (hash-ref s "field_key" "") field)))
+
+(define (evo:correction? s)
+  (and (string=? (hash-ref s "source" "") "user")
+       (not (string=? (hash-ref s "final_value" "") ""))
+       (not (string=? (hash-ref s "auto_value" "") (hash-ref s "final_value" "")))))
+
+(define (evo:field-of template key)
+  (let loop ((fs (hash-ref template "fields" (list))))
+    (cond ((null? fs) #f)
+          ((string=? (hash-ref (car fs) "field_key" "") key) (car fs))
+          (else (loop (cdr fs))))))
+
+(define (evo:slot-of template field-key)
+  (let ((slot-key (hash-ref (hash-ref template "maps" (hash)) field-key "")))
+    (if (or (not (string? slot-key)) (string=? slot-key ""))
+        #f
+        (let ((slot (hash-ref (hash-ref template "slots" (hash)) slot-key #f)))
+          (if (hash? slot) (cons slot-key slot) #f)))))
+
+(define (evo:registered-surface? pattern surface)
+  (let loop ((ps (dict-pairs pattern)))
+    (and (pair? ps)
+         (or (string=? (car (car ps)) surface)
+             (loop (cdr ps))))))
+
+(define (evo:enum-ok? field value)
+  (evo:member? value (hash-ref field "enum_values" (list))))
+
+(define (evo:put-group groups key row)
+  (let loop ((gs groups) (acc (list)) (found #f))
+    (if (null? gs)
+        (reverse (if found acc (cons (cons key (list row)) acc)))
+        (let ((g (car gs)))
+          (if (string=? (car g) key)
+              (loop (cdr gs) (cons (cons key (cons row (cdr g))) acc) #t)
+              (loop (cdr gs) (cons g acc) found))))))
+
+(define (evo:group-by samples template field key-of)
+  (let loop ((ss samples) (groups (list)))
+    (if (null? ss)
+        groups
+        (let ((s (car ss)))
+          (if (not (and (evo:same-field? s template field) (evo:correction? s)))
+              (loop (cdr ss) groups)
+              (loop (cdr ss) (evo:put-group groups (key-of s) s)))))))
+
+(define (evo:blocked samples template field calls)
+  (let loop ((ss samples) (acc (list)))
+    (if (null? ss)
+        acc
+        (let ((s (car ss)))
+          (if (and (evo:same-field? s template field)
+                   (not (evo:member? (hash-ref s "call_id" "") calls)))
+              (loop (cdr ss) (cons (hash-ref s "context" "") acc))
+              (loop (cdr ss) acc))))))
+
+(define (evo:already-hit? kind pattern samples)
+  (let loop ((ss samples))
+    (or (null? ss)
+        (let ((got (slot:extract kind pattern (hash-ref (car ss) "context" ""))))
+          (and (string? got)
+               (string=? got (hash-ref (car ss) "final_value" ""))
+               (loop (cdr ss)))))))
+
+(define (evo:dict-proposals samples template)
+  (let ((key (hash-ref template "key" "")))
+    (let loop ((fs (hash-ref template "fields" (list))) (acc (list)))
+      (if (null? fs)
+          acc
+          (let ((field (car fs)))
+            (if (not (and (string=? (hash-ref field "fill_policy" "") "slot")
+                          (string=? (hash-ref field "field_type" "") "select")))
+                (loop (cdr fs) acc)
+                (let ((bound (evo:slot-of template (hash-ref field "field_key"))))
+                  (if (or (not bound) (not (string=? (hash-ref (cdr bound) "extractor" "") "dictionary")))
+                      (loop (cdr fs) acc)
+                      (loop (cdr fs)
+                            (append (evo:dict-field samples template field (car bound) (cdr bound)) acc))))))))))
+
+(define (evo:dict-field samples template field slot-key slot)
+  (let ((groups (evo:group-by samples (hash-ref template "key" "") (hash-ref field "field_key")
+                              (lambda (s) (hash-ref s "final_value" "")))))
+    (let loop ((gs groups) (acc (list)))
+      (if (null? gs)
+          acc
+          (let ((rows (cdr (car gs)))
+                (canon (car (car gs))))
+            (if (or (< (length rows) 2) (not (evo:enum-ok? field canon)))
+                (loop (cdr gs) acc)
+                (let* ((calls (evo:calls rows))
+                       (blocked (evo:blocked samples (hash-ref template "key" "") (hash-ref field "field_key") calls))
+                       (surface (evo:best-surface (evo:contexts rows) blocked))
+                       (pattern (hash-ref slot "pattern" "")))
+                  (if (or (not surface)
+                          (evo:registered-surface? pattern surface)
+                          (evo:already-hit? "dictionary" pattern rows))
+                      (loop (cdr gs) acc)
+                      (let ((next (if (string=? pattern "")
+                                      (string-append surface "=" canon)
+                                      (string-append pattern "|" surface "=" canon))))
+                        (if (not (slot:pattern-ok? "dictionary" next))
+                            (loop (cdr gs) acc)
+                            (loop (cdr gs)
+                                  (cons (evo:proposal "dictionary" template field slot-key "dictionary" next surface canon
+                                                      (string-append (hash-ref field "label" "") " " surface "=" canon)
+                                                      (string-append "枚举「" (hash-ref field "label" "")
+                                                                     "」在 " (number->string (length rows))
+                                                                     " 通通话里被坐席定为「" canon
+                                                                     "」，客户原句都出现了未登录表面词「" surface "」。"))
+                                        acc))))))))))))
+
+(define (evo:proposal kind template field slot-key extractor pattern surface canon title explanation)
+  (hash "kind" kind
+        "template_key" (hash-ref template "key" "")
+        "field_key" (hash-ref field "field_key" "")
+        "slot_key" slot-key
+        "extractor" extractor
+        "pattern" pattern
+        "surface" surface
+        "canon" canon
+        "word" ""
+        "level" ""
+        "group" ""
+        "enabled" #t
+        "title" title
+        "explanation" explanation))
+
+(define (evo:stop? c)
+  (or (<= c 32)
+      (= c 44) (= c 46) (= c 33) (= c 63) (= c 59)
+      (= c 12290) (= c 65292) (= c 65281) (= c 65311) (= c 65307) (= c 12289)))
+
+(define (evo:prefix-before text value)
+  (let ((i (if (or (not (string? text)) (not (string? value)) (string=? value ""))
+               -1
+               (string-index text value 0))))
+    (if (< i 2)
+        ""
+        (let loop ((j (- i 1)))
+          (if (or (< j 0) (evo:stop? (string-ref text j)))
+              (let ((from (if (> (- i (+ j 1)) 8) (- i 8) (+ j 1))))
+                (let ((prefix (substring text from i)))
+                  (if (evo:cjk-only? prefix) prefix "")))
+              (loop (- j 1)))))))
+
+(define (evo:same-final? rows)
+  (or (null? (cdr rows))
+      (and (string=? (hash-ref (car rows) "final_value" "")
+                     (hash-ref (cadr rows) "final_value" ""))
+           (evo:same-final? (cdr rows)))))
+
+(define (evo:value-in-all? rows)
+  (let loop ((ss rows))
+    (or (null? ss)
+        (and (string-contains? (hash-ref (car ss) "context" "")
+                               (hash-ref (car ss) "final_value" ""))
+             (loop (cdr ss))))))
+
+(define (evo:common-prefix rows)
+  (if (or (null? rows) (not (evo:value-in-all? rows)))
+      ""
+      (let ((first (evo:prefix-before (hash-ref (car rows) "context" "")
+                                      (hash-ref (car rows) "final_value" ""))))
+        (let loop ((ss (cdr rows)))
+          (cond ((string=? first "") "")
+                ((null? ss) first)
+                ((string=? first (evo:prefix-before (hash-ref (car ss) "context" "")
+                                                    (hash-ref (car ss) "final_value" "")))
+                 (loop (cdr ss)))
+                (else ""))))))
+
+(define (evo:merge-regex pattern prefix)
+  (if (or (string-contains? pattern prefix) (not (string-prefix? pattern "(")))
+      #f
+      (let ((end (string-index pattern ")" 0))
+            (noncap (string-prefix? pattern "(?:")))
+        (if (< end (if noncap 4 2))
+            #f
+            (string-append "(?:"
+                           (substring pattern (if noncap 3 1) end)
+                           "|" prefix ")"
+                           (substring pattern (+ end 1) (string-length pattern)))))))
+
+(define (evo:keyword-append pattern value)
+  (if (or (evo:member? value (slot:split-bar pattern))
+          (string-contains? value "|")
+          (string=? value ""))
+      #f
+      (if (string=? pattern "") value (string-append pattern "|" value))))
+
+(define (evo:text-field samples template field slot-key slot)
+  (let ((rows (let loop ((ss samples) (acc (list)))
+                (if (null? ss)
+                    (reverse acc)
+                    (let ((s (car ss)))
+                      (if (and (evo:same-field? s (hash-ref template "key" "") (hash-ref field "field_key"))
+                               (evo:correction? s))
+                          (loop (cdr ss) (cons s acc))
+                          (loop (cdr ss) acc))))))
+        (kind (hash-ref slot "extractor" ""))
+        (pattern (hash-ref slot "pattern" "")))
+    (if (or (< (length rows) 2) (evo:already-hit? kind pattern rows))
+        (list)
+        (cond ((and (string=? kind "keyword") (evo:same-final? rows) (evo:value-in-all? rows))
+               (let ((next (evo:keyword-append pattern (hash-ref (car rows) "final_value" ""))))
+                 (if (and next (slot:pattern-ok? "keyword" next))
+                     (list (evo:proposal "keyword" template field slot-key "keyword" next
+                                         (hash-ref (car rows) "final_value" "") ""
+                                         (string-append (hash-ref field "label" "") " +" (hash-ref (car rows) "final_value" ""))
+                                         (string-append "字段「" (hash-ref field "label" "") "」有 "
+                                                        (number->string (length rows))
+                                                        " 通被坐席填成「" (hash-ref (car rows) "final_value" "")
+                                                        "」，这个值就在客户原句里，关键词表还没有。")))
+                     (list))))
+              ((string=? kind "regex")
+               (let ((prefix (evo:common-prefix rows)))
+                 (let ((next (if (string=? prefix "") #f (evo:merge-regex pattern prefix))))
+                   (if (and next (slot:pattern-ok? "regex" next))
+                       (list (evo:proposal "anchor" template field slot-key "regex" next prefix ""
+                                           (string-append (hash-ref field "label" "") " 锚点 " prefix)
+                                           (string-append "字段「" (hash-ref field "label" "") "」的坐席取值都紧跟在「"
+                                                          prefix "」后面，建议补进锚点规则。")))
+                       (list)))))
+              (else (list))))))
+
+(define (evo:text-proposals samples template)
+  (let loop ((fs (hash-ref template "fields" (list))) (acc (list)))
+    (if (null? fs)
+        acc
+        (let ((field (car fs)))
+          (if (not (and (string=? (hash-ref field "fill_policy" "") "slot")
+                        (not (string=? (hash-ref field "field_type" "") "select"))
+                        (not (string=? (hash-ref field "field_type" "") "multiselect"))))
+              (loop (cdr fs) acc)
+              (let ((bound (evo:slot-of template (hash-ref field "field_key"))))
+                (if (not bound)
+                    (loop (cdr fs) acc)
+                    (loop (cdr fs)
+                          (append (evo:text-field samples template field (car bound) (cdr bound)) acc)))))))))
+
+(define (evo:sensitive-spec word level group enabled)
+  (if (or (not (valid-word? word)) (not (valid-level? level)) (not (valid-word? group)))
+      #f
+      (hash "kind" "sensitive"
+            "template_key" ""
+            "field_key" "sensitive"
+            "slot_key" ""
+            "extractor" ""
+            "pattern" word
+            "surface" ""
+            "canon" ""
+            "word" word
+            "level" level
+            "group" group
+            "enabled" (eq? enabled #t)
+            "title" (string-append "敏感词 " word)
+            "explanation" (string-append "提交敏感词「" word "」，级别 " level "。"))))
+
+(define (evo:valid-proposal? p)
+  (if (not (hash? p))
+      #f
+      (let ((kind (hash-ref p "kind" "")))
+        (cond ((string=? kind "sensitive")
+               (evo:sensitive-spec (hash-ref p "word" "")
+                                   (let ((v (hash-ref p "level" ""))) (if (string=? v "") "important" v))
+                                   (let ((v (hash-ref p "group" ""))) (if (string=? v "") "sensitive" v))
+                                   (hash-ref p "enabled" #t)))
+              ((and (or (string=? kind "dictionary") (string=? kind "keyword") (string=? kind "anchor"))
+                    (string? (hash-ref p "template_key" #f))
+                    (> (string-length (hash-ref p "template_key" "")) 0)
+                    (string? (hash-ref p "field_key" #f))
+                    (string? (hash-ref p "slot_key" #f))
+                    (slot:pattern-ok? (hash-ref p "extractor" "") (hash-ref p "pattern" "")))
+               p)
+              (else #f)))))
+
+(define (evo:llm-proposals samples)
+  (if (not (procedure? *evo-llm-proposer*))
+      (list)
+      (let ((out (try (*evo-llm-proposer* samples) (catch (e) (list)))))
+        (let loop ((xs (if (or (null? out) (pair? out)) out (list))) (acc (list)))
+          (if (null? xs)
+              (reverse acc)
+              (let ((ok (evo:valid-proposal? (car xs))))
+                (loop (cdr xs) (if ok (cons ok acc) acc))))))))
+
+(define (evo:induce samples template extras)
+  (let ((hooked (evo:llm-proposals samples))
+        (extra (let loop ((xs (if (or (null? extras) (pair? extras)) extras (list))) (acc (list)))
+                 (if (null? xs)
+                     (reverse acc)
+                     (let ((ok (evo:valid-proposal? (car xs))))
+                       (loop (cdr xs) (if ok (cons ok acc) acc)))))))
+    (append (evo:dict-proposals samples template)
+            (evo:text-proposals samples template)
+            hooked
+            extra)))

@@ -9,6 +9,7 @@
 (require "lib/rules/engine")
 (require "lib/ticket/http")
 (require "lib/kb/http")
+(require "lib/evo/http")
 (require "lib/live/hub")
 (require "lib/live/push")
 
@@ -260,6 +261,8 @@
       (ticket:install-routes! server guard)
       (kb:http-bind! pool)
       (kb:install-routes! server guard)
+      (evo:http-bind! pool)
+      (evo:install-routes! server guard)
       (webhook:start! server)
       (set! *http* server)
       (hash "server" server "ws" ws "port" (webhook:port server)))))
