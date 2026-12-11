@@ -33,7 +33,13 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           # nightly 跟随 main。热更新、同一端口的 WebSocket 和 http-request 的状态码
-          # 依赖尚未打 tag 的提交（063fc9a 及之后）。aura 没有 version 子命令，--version 失败时不让安装步骤退出。
+          # 依赖尚未打 tag 的提交（a76213c 及之后）。aura 没有 version 子命令，--version 失败时不让安装步骤退出。
           aura --version || true
+      - name: local package catalog
+        run: |
+          # 官方 index 还没有 aura-onnx；从 vendor/ 生成本地 catalog。
+          . scripts/prepare-packages.sh
       - name: test
-        run: aura test --preset prod --grant mutate:rebind,network
+        run: |
+          . .local-packages/env
+          aura test --preset prod --grant mutate:rebind,network,ffi

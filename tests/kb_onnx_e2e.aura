@@ -5,7 +5,8 @@
 ;   CS_EMBED_MODEL_PATH=vendor/aura-onnx/tests/fixtures/mini.onnx
 ;   CS_EMBED_VOCAB_PATH=vendor/aura-onnx/tests/fixtures/vocab.txt
 ;   CS_EMBED_MAX_LEN=16 CS_EMBED_THREADS=1
-;   aura --preset ci --grant network,ffi tests/kb_onnx_e2e.aura
+;   aura --preset prod --grant mutate:rebind,network,ffi tests/kb_onnx_e2e.aura
+;   不设 AURA_ONNX_EXT；aura-onnx 自动从项目的 native/ 找原生库。
 (require "std/string" all:)
 (require "lib/util")
 

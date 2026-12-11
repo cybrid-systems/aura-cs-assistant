@@ -1,5 +1,5 @@
 ; 坐席助手服务。
-; aura run --preset prod --grant mutate:rebind,network
+; aura run --preset prod --grant mutate:rebind,network,ffi
 ;
 ; 热更新只 rebind 这两个定义。授予 mutate:rebind 时，入口源码登记进工作区。
 ; set-code 和 mutate :set-body 仍然拒绝。

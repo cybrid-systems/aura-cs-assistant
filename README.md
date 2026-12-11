@@ -6,10 +6,10 @@
 
 ## 快速开始
 
-需要 Linux 上从当前 Aura main 编出来的 `aura`（包含 `063fc9a`，这些修复还没打 tag），以及本机可连的 PostgreSQL 19，并装好 pgvector。
+需要 Linux 上从当前 Aura main 编出来的 `aura`（包含 `a76213c`：prod 预设接受 ffi），以及本机可连的 PostgreSQL 19，并装好 pgvector。
 
 ```sh
-# nightly 要包含 063fc9a。还没滚到这一版时，从 main 编译出 aura 再放进 PATH。
+# nightly 要包含 a76213c。还没滚到这一版时，从 main 编译出 aura 再放进 PATH。
 curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -20,7 +20,11 @@ export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=aura PGDATABASE=cs
 export CS_TOKENS=demo:demo-token
 export CS_HTTP_HOST=127.0.0.1 CS_HTTP_PORT=8080
 
-aura run --preset prod --grant mutate:rebind,network
+# 当前 Aura nightly 对 git 依赖要求 catalog/index 条目；官方 index 还没有
+# aura-onnx。没有条目时从已提交的 vendor/ 生成本地 catalog：
+. scripts/prepare-packages.sh && . .local-packages/env
+
+aura run --preset prod --grant mutate:rebind,network,ffi
 ```
 
 另一个终端回放一通合成通话：
@@ -42,17 +46,20 @@ CS_FIXTURE=sim/sample-ticket.json CS_TOKEN=demo-token aura --preset prod --grant
 
 `CS_TOKENS` 的格式是 `租户:令牌`，多个租户用逗号隔开。请求带 `Authorization: Bearer <令牌>`。浏览器的 WebSocket 不能自带这个头，所以坐席页把令牌放在查询参数 `token` 里，别的客户端仍然可以带头。
 
-热更新只走 `(mutate :rebind ...)`。进程用 prod 预设，并授予 `mutate:rebind` 和 `network`（`net` 同样）。入口文件里的 `sensitive-words` 和 `ticket-config` 会登记进工作区，规则、工单和演进审批都直接 rebind。`set-code`、`eval` 和 `mutate :set-body` 不参与热更新。rebind 失败就换回旧定义，并把库写回提交前的快照。
+热更新只走 `(mutate :rebind ...)`。进程用 prod 预设，并授予 `mutate:rebind`、`network`（`net` 同样）和 `ffi`（ONNX 需要）。入口文件里的 `sensitive-words` 和 `ticket-config` 会登记进工作区，规则、工单和演进审批都直接 rebind。`set-code`、`eval` 和 `mutate :set-body` 不参与热更新。rebind 失败就换回旧定义，并把库写回提交前的快照。
 
 测试会清空 `PGDATABASE` 里的业务表，不要指向有数据的库。库里需要 `CREATE EXTENSION vector`（`pgvector/pgvector:pg19` 镜像已带扩展）：
 
 ```sh
-aura test --preset prod --grant mutate:rebind,network
+. scripts/prepare-packages.sh && . .local-packages/env
+aura test --preset prod --grant mutate:rebind,network,ffi
 ```
 
 ### 本地 ONNX 向量
 
-默认引擎是 `local-hash`，不装 ONNX Runtime 也能跑、也能测。要换成 [aura-onnx](https://github.com/cybrid-systems/aura-onnx)（锁在 `59d7670`）时，本机需要 g++-14、ONNX Runtime 1.32 的 C 库，以及 `aura_ext.h`。扩展编完放到项目的 `native/`，不要留在 `vendor/aura-onnx` 里，否则锁文件的 tree-hash 对不上。模型文件自己准备，不要提交进 git。
+默认引擎是 `local-hash`，不装 ONNX Runtime 也能跑、也能测。要换成 [aura-onnx](https://github.com/cybrid-systems/aura-onnx)（锁在 `59848f1`）时，本机需要 g++-14、ONNX Runtime 1.32 的 C 库，以及 `aura_ext.h`。扩展编完放到项目的 `native/`，不要留在 `vendor/aura-onnx` 里，否则锁文件的 tree-hash 对不上。模型文件自己准备，不要提交进 git。
+
+未设置 `AURA_ONNX_EXT` 时，aura-onnx 会按「包目录 / `.native` 制品 / `AURA_PATH` / `~/.aura/pkg` → 工作目录 `native/`」的顺序自动查找 `libaura_onnx_ext.so`。本仓库的 `native/` 是其中一条包目录候选，所以扩展正常放在这里即可；`scripts/check-onnx.sh` 覆盖自动查找、显式覆盖和缺失路径。
 
 ```sh
 export ORT_PREFIX=/usr/local
@@ -75,15 +82,13 @@ export CS_EMBED_VOCAB_PATH="$PWD/models/bge/vocab.txt"
 export CS_EMBED_POOLING=cls          # 默认就是 cls
 export CS_EMBED_MAX_LEN=512          # 默认 512
 export CS_EMBED_THREADS=4            # 传给 ONNX Runtime 的 intra_threads
-# 不设的话会找 native/libaura_onnx_ext.so。
+# 不设 AURA_ONNX_EXT；aura-onnx 自动找到上面的 native/。
+# 需要固定到别处时再显式覆盖：
 # export AURA_ONNX_EXT="$PWD/native/libaura_onnx_ext.so"
 # 可选。设了就必须和模型输出维度一致，否则写入前会拒绝。
 # export CS_EMBED_DIM=512
 
-# 期望的生产命令。当前 nightly 的 prod 不接受 ffi（aura#5904），这条会在启动时被拒绝：
-# aura run --preset prod --grant mutate:rebind,network,ffi
-# 在 Aura 放开之前，用 ci 预设拿 ffi，同时保留 network：
-aura run --preset ci --grant network,ffi
+aura run --preset prod --grant mutate:rebind,network,ffi
 ```
 
 `kb_chunks.embedding` 是不限维度的 `vector`。`local-hash` 写 128 维，上面的 bge 写 512 维，aura-onnx 自带的 `tests/fixtures/mini.onnx` 写 4 维。检索只用 `vector_dims` 和查询相同的行做 `<=>`，所以换引擎不会把别的维度卷进同一次近邻。换过引擎之后把文档重新保存一遍，旧维度的分块不会再被召回。进程在 `app:stop` 里调用 `onnx:close-embedder`；重复关闭是安全的。没有走 `app:stop` 的退出，由 aura-onnx 的终结器把还活着的会话关掉。
@@ -199,4 +204,4 @@ ASR 文本  --HTTP-->  接入 lib/intake
 
 ## 已知缺口
 
-热更新、同一端口上的 WebSocket、带状态码的 `http-request`、按码位的正则、`webhook:sse`，以及标准库回调里的哈希写入，用的都是当前 main 上已经合入的能力。prod 只授予 `mutate:rebind` 和 `network`，`ffi` 还加不上去（[aura#5904](https://github.com/cybrid-systems/aura/issues/5904)），所以 ONNX 模式先用 `ci` 预设。依赖形态下原生库默认相对进程工作目录（[aura-onnx#2](https://github.com/cybrid-systems/aura-onnx/issues/2)），所以扩展放到项目的 `native/`。`vector-set!` 在 prod 下不可用，本地哈希把向量一次性做成，不逐维改。
+热更新、同一端口上的 WebSocket、带状态码的 `http-request`、按码位的正则、`webhook:sse`，以及标准库回调里的哈希写入，用的都是当前 main 上已经合入的能力。prod 现在接受 `mutate:rebind`、`network` 和 `ffi`（[aura#5904](https://github.com/cybrid-systems/aura/issues/5904) 已合入 `a76213c`），ONNX 模式不再需要切到 `ci`。aura-onnx 会从包目录自动查找原生库（[aura-onnx#2](https://github.com/cybrid-systems/aura-onnx/issues/2) 已合入 `59848f1`），项目的 `native/` 即可。`vector-set!` 在 prod 下不可用，本地哈希把向量一次性做成，不逐维改。
