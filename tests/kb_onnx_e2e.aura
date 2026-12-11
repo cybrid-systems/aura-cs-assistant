@@ -78,7 +78,7 @@
              (query (string-append title "\n" body)))
         (db:schema! pool)
         (db:reset! pool)
-        (db:with pool (lambda (c) (db:seed-tenant! c "demo")))
+        (db:with-admin pool (lambda (c) (db:seed-tenant! c "demo")))
         (let ((typ (db:with pool
                      (lambda (c)
                        (db:value c "SELECT atttypmod FROM pg_attribute WHERE attrelid = 'public.kb_chunks'::regclass AND attname = 'embedding' AND NOT attisdropped" (list))))))
@@ -86,12 +86,13 @@
           (if (not (and (number? typ) (= typ -1)))
               (error "kb_chunks.embedding 应该是不限维度的 vector")
               #t))
-        (let ((saved (kb:save! pool "demo" "refund-doc" title "售后" body (list "退款"))))
+        (let ((saved (db:with-tenant "demo" (lambda () (kb:save! pool "demo" "refund-doc" title "售后" body (list "退款"))))))
           (if (not (and (pair? saved) (= (car saved) 200)))
               (error "退款文档没有写入")
               #t)
-          (kb:save! pool "demo" "install-doc" "安装说明" "安装"
-                    "预约安装师傅上门安装空调。安装前确认地址。" (list)))
+          (db:with-tenant "demo" (lambda () (kb:save! pool "demo" "install-doc" "安装说明" "安装"
+                    "预约安装师傅上门安装空调。安装前确认地址。" (list))))
+        (db:with-tenant "demo" (lambda ()
         (db:with pool
           (lambda (c)
             (db:exec c "INSERT INTO kb_docs (tenant_id, doc_id, title, category, content, tags, updated_at_ms) VALUES ('demo', 'wide-128', '一百二十八', '', '宽', '', 1)" (list))
@@ -102,8 +103,8 @@
               (if (not (and (pair? row) (string=? (car row) "refund-doc") (number? (cadr row)) (< (cadr row) 0.001)))
                   (error "<=> 没有把同向量的退款分块排到最近")
                   #t))
-            (show "nearest" "refund-doc")))
-        (let ((hits (kb:search pool "demo" query 3)))
+            (show "nearest" "refund-doc"))))))
+        (let ((hits (db:with-tenant "demo" (lambda () (kb:search pool "demo" query 3)))))
           (if (not (pair? hits))
               (error "双路召回没有结果")
               (let ((top (car hits)))

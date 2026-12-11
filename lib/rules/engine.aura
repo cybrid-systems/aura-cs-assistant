@@ -36,8 +36,9 @@
   (rules:render (db:load-rules c)))
 
 (define (rules:reload! pool)
-  (let ((rows (db:with pool (lambda (c) (db:load-rules c)))))
-    (rules:install! rows)))
+  (db:with-admin* (lambda ()
+    (let ((rows (db:with pool (lambda (c) (db:load-rules c)))))
+      (rules:install! rows)))))
 
 ; rebind 不放在数据库事务里。事务还开着时再跑 mutate，调度会停在那里。
 (define (rules:prior c tenant word)
@@ -59,6 +60,7 @@
     (catch (e) #f)))
 
 (define (rules:upsert! pool tenant word level group enabled)
+  (db:with-admin* (lambda ()
   (let ((old *rule-src*)
         (prior (db:with pool (lambda (c) (rules:prior c tenant word)))))
     (try
@@ -83,4 +85,4 @@
       (catch (e)
         (rules:revert-word! pool tenant word prior)
         (rules:install-raw! old)
-        (error (if (string? e) e "rule update failed"))))))
+        (error (if (string? e) e "rule update failed"))))))))

@@ -13,7 +13,7 @@ AURA_BIN="${AURA_BIN:-$(command -v aura || true)}"
 . scripts/prepare-packages.sh >/dev/null
 . .local-packages/env
 export PGDATABASE="${BENCH_PGDATABASE:-${PGDATABASE:-cs_bench}}"
-export CS_TOKENS="${CS_TOKENS:-bench:bench-token}"
+export CS_TOKENS="${CS_TOKENS:-bench:agent:admin:bench-token}"
 export CS_HTTP_PORT="${CS_BENCH_HTTP_PORT:-18080}"
 export AURA_PATH="$ROOT/vendor" AURA_PKG_PROJECT="$ROOT"
 export CS_RESET=1

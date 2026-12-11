@@ -1,7 +1,22 @@
-; 把一通通话的当前视图推给已订阅的 WebSocket 和 SSE。
+; 把一通通话的当前视图推给已订阅的 WebSocket 和 SSE;写入方再通过
+; PostgreSQL LISTEN/NOTIFY 通知其他实例。监听连接独立于连接池,断线重连。
+(require "aura-pg/client" all:)
+(require "std/list" all:)
+(require "std/string" all:)
+(require "lib/db")
 (require "lib/intake")
 (require "lib/live/hub")
 (require "lib/util")
+
+(define live-channel "cs_live")
+(define *listener-on* #f)
+(define *listener-fid* #f)
+(define *instance-id*
+  (env-str "CS_INSTANCE_ID"
+           (string-append (number->string (current-time-ms))
+                          "-" (env-str "CS_HTTP_PORT" "0"))))
+
+(define (live:instance-id) *instance-id*)
 
 (define (ready-field f)
   (hash-set! f "enum_values" (json-array (hash-ref f "enum_values" (list))))
@@ -20,8 +35,79 @@
         #f))
   view)
 
-(define (live:push! pool tenant call)
+(define (live:publish-local! pool tenant call)
   (let ((view (intake:live pool tenant call -1 0)))
     (if view
         (hub:publish! tenant call (json-encode (live:frame "update" view)))
         #f)))
+
+(define (live:notify! pool tenant call)
+  (let ((payload (json-encode (hash "tenant" tenant
+                                    "call" call
+                                    "origin" *instance-id*))))
+    (db:with pool
+      (lambda (c)
+        (pg-notify c live-channel payload)))))
+
+(define (live:handle-payload! pool payload)
+  (let ((h (try (json-parse payload) (catch (e) #f))))
+    (if (not (hash? h))
+        #f
+        (let ((tenant (hash-ref h "tenant" ""))
+              (call (hash-ref h "call" ""))
+              (origin (hash-ref h "origin" "")))
+          (if (and (string? tenant) (string? call)
+                   (not (string=? origin *instance-id*)))
+              (db:with-tenant tenant
+                (lambda () (live:publish-local! pool tenant call)))
+              #f)))))
+
+(define (live:listener-loop pool cfg)
+  (let loop ((backoff 500))
+    (if (not *listener-on*)
+        #f
+        (let ((c (try (pg-connect (hash-ref cfg "pg-host")
+                                   (hash-ref cfg "pg-port")
+                                   (hash-ref cfg "pg-user")
+                                   (hash-ref cfg "pg-database")
+                                   (hash-ref cfg "pg-password")
+                                   3000)
+                      (catch (e) #f))))
+          (if (not c)
+              (begin (fiber:sleep backoff) (loop (min 5000 (* backoff 2))))
+              (begin
+                (try (pg-listen c live-channel) (catch (e) #f))
+                (let inner ()
+                  (if (not *listener-on*)
+                      #f
+                      (let ((m (try (pg-wait-notification c 1000) (catch (e) #f))))
+                        (if m
+                            (let ((payload (cdr (assq 'payload m))))
+                              (if (string? payload)
+                                  (try (live:handle-payload! pool payload) (catch (e) #f))
+                                  #f))
+                            #f)
+                        (if *listener-on* (inner) #f))))
+                (try (pg-close c) (catch (e) #f))
+                (if *listener-on*
+                    (begin (fiber:sleep backoff) (loop 500))
+                    #f)))))))
+
+(define (live:start-listener! pool cfg)
+  (set! *listener-on* #t)
+  (set! *listener-fid*
+        (try (fiber:spawn (lambda () (live:listener-loop pool cfg))) (catch (e) #f)))
+  #t)
+
+(define (live:stop-listener!)
+  (set! *listener-on* #f)
+  (if *listener-fid*
+      (begin (try (fiber:join *listener-fid*) (catch (e) #f))
+             (set! *listener-fid* #f)
+             #t)
+      #t))
+
+(define (live:push! pool tenant call)
+  (let ((ok (live:publish-local! pool tenant call)))
+    (try (live:notify! pool tenant call) (catch (e) #f))
+    ok))

@@ -50,7 +50,8 @@
 (define (ticket:current-src) *ticket-src*)
 
 (define (ticket:reload! pool)
-  (ticket:install-raw! (db:with pool (lambda (c) (ticket:source-from c)))))
+  (db:with-admin* (lambda ()
+    (ticket:install-raw! (db:with pool (lambda (c) (ticket:source-from c)))))))
 
 (define (cfg-rows)
   (let ((cfg (ticket-config)))
@@ -450,6 +451,7 @@
                    (spec-field "summary" "诉求摘要" "text" #f "" "summary" 7 1000 "" "" ""))))
 
 (define (ticket:seed! pool)
+  (db:with-admin* (lambda ()
   (db:with pool
     (lambda (c)
       (db:transaction c
@@ -463,7 +465,7 @@
                     (if (and (number? n) (> n 0))
                         #t
                         (ticket:write-spec! c tenant (ticket:default-spec))))
-                  (loop (cdr rows))))))))))
+                  (loop (cdr rows))))))))))))
 
 (define (ticket:audit-rows c tenant)
   (db:all c

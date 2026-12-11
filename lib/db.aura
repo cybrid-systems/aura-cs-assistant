@@ -4,6 +4,7 @@
 ; 检索时按 vector_dims 过滤，不同维度不会在同一次 <=> 里碰上。
 (require "aura-pg/client" all:)
 (require "aura-pg/pool" all:)
+(require "std/list" all:)
 (require "std/string" all:)
 
 (define schema-statements
@@ -222,6 +223,30 @@
     (list "法律诉讼" "important" "sensitive")
     (list "退款" "important" "sensitive")))
 
+; 行级安全。tenants 是登录/管理表,不套 RLS;业务表全部 ENABLE + FORCE。
+; app.admin='1' 只由启动/全局配置重载路径设置,普通请求不设置。
+(define rls-tables
+  (list "call_sessions" "transcript_segments" "alerts" "alert_rules" "rule_audit"
+        "ticket_templates" "ticket_fields" "ticket_slots" "ticket_mappings"
+        "ticket_drafts" "ticket_draft_fields" "ticket_audit"
+        "evo_observations" "evo_proposals" "evo_audit"
+        "kb_docs" "kb_chunks" "kb_recommendations" "kb_feedback"))
+
+(define (rls-policy table)
+  (string-append
+    "CREATE POLICY tenant_isolation ON " table
+    " USING (current_setting('app.admin', true) = '1' OR tenant_id = current_setting('app.tenant_id', true))"
+    " WITH CHECK (current_setting('app.admin', true) = '1' OR tenant_id = current_setting('app.tenant_id', true))"))
+
+(define rls-statements
+  (append-map
+    (lambda (table)
+      (list (string-append "ALTER TABLE " table " ENABLE ROW LEVEL SECURITY")
+            (string-append "ALTER TABLE " table " FORCE ROW LEVEL SECURITY")
+            (string-append "DROP POLICY IF EXISTS tenant_isolation ON " table)
+            (rls-policy table)))
+    rls-tables))
+
 (define (db:open cfg)
   (pg-pool-open 8
     (lambda ()
@@ -233,9 +258,48 @@
 
 (define (db:close pool) (pg-pool-close pool))
 
-(define (db:with pool proc) (pg-with-connection pool proc))
+; 请求/事务级租户上下文。RLS 用 SET LOCAL app.tenant_id/app.admin 读取。
+; prod 下 vector-set!(std/parameter)会被拒绝,所以这里用闭包 set! 做动态作用域;
+; 只在同步的 db:with 调用栈里设置,不跨请求共享。
+(define *ctx-tenant* "")
+(define *ctx-admin* #f)
+(define (db:current-tenant) *ctx-tenant*)
+(define (db:current-admin) *ctx-admin*)
+(define (db:with-admin* thunk)
+  (let ((prev *ctx-admin*))
+    (set! *ctx-admin* #t)
+    (try (let ((v (thunk))) (set! *ctx-admin* prev) v)
+         (catch (e) (set! *ctx-admin* prev) (raise e)))))
+(define (db:with-tenant tenant thunk)
+  (let ((prev-t *ctx-tenant*) (prev-a *ctx-admin*))
+    (set! *ctx-tenant* (string-append tenant ""))
+    (try (let ((v (thunk))) (set! *ctx-tenant* prev-t) (set! *ctx-admin* prev-a) v)
+         (catch (e) (set! *ctx-tenant* prev-t) (set! *ctx-admin* prev-a) (raise e)))))
 
-(define (db:transaction c proc) (pg-transaction c proc))
+(define (db:apply-context! c)
+  (db:exec c
+    "SELECT set_config('app.tenant_id', $1, true), set_config('app.admin', $2, true)"
+    (list (string-append (db:current-tenant) "")
+          (if (db:current-admin) "1" "0"))))
+
+(define (db:transaction c proc)
+  (if (string=? (pg-status c) "T")
+      (proc)
+      (pg-transaction c proc)))
+
+(define (db:with pool proc)
+  (pg-with-connection pool
+    (lambda (c)
+      (if (or (db:current-admin)
+              (not (string=? (string-append (db:current-tenant) "") "")))
+          (db:transaction c
+            (lambda ()
+              (db:apply-context! c)
+              (proc c)))
+          (proc c)))))
+
+(define (db:with-admin pool proc)
+  (db:with-admin* (lambda () (db:with pool proc))))
 
 (define (db:exec c sql params) (pg-execute c sql params))
 
@@ -257,9 +321,9 @@
     (and (string? tag) (string-suffix? tag " 1"))))
 
 (define (db:schema! pool)
-  (db:with pool
+  (db:with-admin pool
     (lambda (c)
-      (let loop ((ss schema-statements))
+      (let loop ((ss (append schema-statements rls-statements)))
         (if (null? ss)
             #t
             (begin
@@ -267,7 +331,7 @@
               (loop (cdr ss))))))))
 
 (define (db:reset! pool)
-  (db:with pool
+  (db:with-admin pool
     (lambda (c)
       (db:exec c
         "TRUNCATE evo_audit, evo_proposals, evo_observations, kb_feedback, kb_recommendations, kb_chunks, kb_docs, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
@@ -291,13 +355,13 @@
                 (loop (cdr ws))))))))
 
 (define (db:seed! pool tokens)
-  (db:with pool
+  (db:with-admin pool
     (lambda (c)
       (let loop ((ts tokens))
         (if (null? ts)
             #t
             (begin
-              (db:seed-tenant! c (list-ref (car ts) 0))
+              (db:seed-tenant! c (hash-ref (car ts) "tenant"))
               (loop (cdr ts))))))))
 
 (define (db:load-rules c)
