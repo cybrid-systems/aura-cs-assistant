@@ -25,6 +25,9 @@ export CS_HTTP_HOST=127.0.0.1 CS_HTTP_PORT=8080
 . scripts/prepare-packages.sh && . .local-packages/env
 
 aura run --preset prod --grant mutate:rebind,network,ffi
+
+启动服务时建议设置 `GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0`(bench/run.sh 已默认):长跑 800 请求的 RSS 峰值从 2.66 GB 降到 2.06 GB,不牺牲 WS。
+
 ```
 
 另一个终端回放一通合成通话：
