@@ -4,9 +4,9 @@ version = 1
 name = "aura-onnx"
 version = "0.1.0"
 source = "git+https://github.com/cybrid-systems/aura-onnx"
-commit = "59d7670856c0fb22b6786ac52546a3788ccad278"
-tree-hash = "sha256:74994ef4ce6317a49776a6c3ed72ff7b697d8be833e3eed52989210b58c14b28"
-capabilities = ["ffi"]
+commit = "59848f12f2497c01bb646a7a4f646af6a2555b36"
+tree-hash = "sha256:f7de9058e64cab0066329aedb398dbccc319e38a0de34fe147241a3f7172ef81"
+capabilities = ["ffi", "io-read"]
 
 [[package]]
 name = "aura-pg"

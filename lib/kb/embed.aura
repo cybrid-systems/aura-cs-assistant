@@ -2,7 +2,8 @@
 ; http 走 OpenAI /v1/embeddings，并用带 'response 的 http-request 读状态码。
 ; onnx 在 CS_EMBED_ENGINE=onnx 时才 require aura-onnx，并调用
 ; onnx:make-embedder / onnx:embed。进程收尾或重载走 embed:close!。
-; prod 只授予 mutate:rebind，vector-set! 会被拒绝，所以向量用 list->vector 一次造出。
+; prod 授予 mutate:rebind,network,ffi，vector-set! 会被拒绝，所以向量用 list->vector 一次造出。
+(require "std/io" all:)
 (require "std/net" all:)
 (require "std/string" all:)
 (require "lib/util")
@@ -161,50 +162,44 @@
 (define *onnx-handle* #f)
 (define *onnx-dim* 0)
 
-; 编出来的 .so 不要留在 vendor/aura-onnx 里，否则锁文件里的 tree-hash 对不上。
-(define (embed:ext-candidates)
-  (list "native/libaura_onnx_ext.so"
-        "vendor/aura-onnx/native/libaura_onnx_ext.so"))
+; 原生库由 aura-onnx 自己查找（包目录 / .native 制品 / 工作目录），
+; 这里不再手工设置 AURA_ONNX_EXT。编出来的 .so 放在项目的 native/，
+; 不要留在 vendor/aura-onnx 里，否则锁文件的 tree-hash 对不上。
 
-(define (embed:find-ext)
-  (require "std/io" all:)
-  (let loop ((ps (embed:ext-candidates)))
-    (cond ((null? ps) #f)
-          ((file-exists? (car ps)) (car ps))
-          (else (loop (cdr ps))))))
-
+; 测试/诊断用：临时改一个环境变量。调用时需要 ffi。
 (define (embed:setenv! name value)
   (require "std/ffi" all:)
   (let ((fn (c-func (c-load "libc.so.6") "setenv" "(String String Int) -> Int")))
     (if (not (procedure? fn))
-        (error "无法设置 AURA_ONNX_EXT")
+        (error "无法设置环境变量")
         (fn name value 1))))
-
-(define (embed:point-ext!)
-  (if (not (string=? (env-str "AURA_ONNX_EXT" "") ""))
-      #t
-      (let ((path (embed:find-ext)))
-        (if (not path)
-            (error "onnx 向量化找不到原生库。请设置 AURA_ONNX_EXT，或把 libaura_onnx_ext.so 放到 native/")
-            (embed:setenv! "AURA_ONNX_EXT" path)))))
 
 (define (embed:ffi-denied? e)
   (and (string? e) (string-contains? e "ffi")))
 
+; AURA_ONNX_EXT 显式指定时先确认文件存在，避免 aura-onnx 在 dlopen 失败时
+; 只留下一个底层类型错误。未指定时交给 aura-onnx 的包目录查找。
+(define (embed:explicit-ext-missing?)
+  (let ((p (env-str "AURA_ONNX_EXT" "")))
+    (and (not (string=? p ""))
+         (not (file-exists? p)))))
+
 (define (embed:load-onnx!)
   (if *onnx-loaded*
       #t
-      (let ((r (try (begin
-                      (embed:point-ext!)
-                      (require "aura-onnx/lib/onnx" all:)
-                      (set! *onnx-loaded* #t)
-                      #t)
-                    (catch (e) e))))
-        (cond ((eq? r #t) #t)
-              ((embed:ffi-denied? r)
-               (error "onnx 向量化需要授予 ffi。prod 目前只接受 mutate:rebind 和 network，请用 aura run --preset ci --grant network,ffi"))
-              ((string? r) (error r))
-              (else (error "onnx 向量化加载失败"))))))
+      (if (embed:explicit-ext-missing?)
+          (error (string-append "AURA_ONNX_EXT 指定的原生库不存在: "
+                                (env-str "AURA_ONNX_EXT" "")))
+          (let ((r (try (begin
+                          (require "aura-onnx/lib/onnx" all:)
+                          (set! *onnx-loaded* #t)
+                          #t)
+                        (catch (e) e))))
+            (cond ((eq? r #t) #t)
+                  ((embed:ffi-denied? r)
+                   (error "onnx 向量化需要授予 ffi：aura run --preset prod --grant mutate:rebind,network,ffi"))
+                  ((string? r) (error r))
+                  (else (error "onnx 向量化加载失败")))))))
 
 (define (embed:onnx-opts model vocab)
   (let ((opts (hash "model" model

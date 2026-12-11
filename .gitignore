@@ -3,3 +3,4 @@ out/
 aura.lock.local
 native/*.so
 vendor/aura-onnx/native/*.so
+.local-packages/
