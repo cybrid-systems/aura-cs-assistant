@@ -16,6 +16,7 @@ export PGDATABASE="${BENCH_PGDATABASE:-${PGDATABASE:-cs_bench}}"
 export CS_TOKENS="${CS_TOKENS:-bench:agent:admin:bench-token}"
 export CS_HTTP_PORT="${CS_BENCH_HTTP_PORT:-18080}"
 export AURA_PATH="$ROOT/vendor" AURA_PKG_PROJECT="$ROOT"
+export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.stack_cache_size=0}"
 export CS_RESET=1
 unset AURA_SANDBOX AURA_ONNX_EXT CS_EMBED_ENGINE
 

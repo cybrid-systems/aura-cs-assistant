@@ -54,9 +54,20 @@
       (hash-set! okc name (+ 1 (hash-ref okc name)))
       (hash-set! failc name (+ 1 (hash-ref failc name)))))
 
+(define (brief s)
+  (if (string? s) (substring s 0 (min 160 (string-length s))) ""))
+
 (define (req method path obj . timeout-ms)
-  (http:call host http-port method path token obj
-             (if (pair? timeout-ms) (car timeout-ms) 15000)))
+  (let ((r (http:call host http-port method path token obj
+                      (if (pair? timeout-ms) (car timeout-ms) 15000))))
+    (if (not (ok-status? r))
+        (begin
+          (display "bench: req ") (display method) (display " ") (display path)
+          (display " status=") (display (if (pair? r) (car r) 0))
+          (display " body=") (display (brief (if (pair? r) (cadr r) "")))
+          (newline))
+        #f)
+    r))
 
 ; Issue #15: rules are now a data-hot-update path; a single rebind is
 ; expected to finish in a few seconds. Use a 5 s timeout, print a non-2xx
