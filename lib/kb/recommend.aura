@@ -1,41 +1,256 @@
-; 知识推荐还没做。这里只证明 pgvector 的 vector 列能在 PostgreSQL 19 上走通：
-; 写入合成向量，再按最近邻取回。
+; 知识文档、双路召回和通话推荐。
+; 稀疏路是中文 BM25，稠密路用 pgvector 的 <=> 。两路用 RRF 融合。
+; 向量维度与 embed:dim 一致，列类型是 vector(128)。
 (require "aura-pg/client" all:)
 (require "lib/db")
+(require "lib/util")
+(require "lib/kb/text")
+(require "lib/kb/rank")
+(require "lib/kb/embed")
 
-(define (near? x want)
-  (and (number? x)
-       (let ((d (if (< x want) (- want x) (- x want))))
-         (< d 0.001))))
+(define kb:live-k 3)
+(define kb:search-k 5)
+(define *vector-ready* #f)
 
-(define (kb:ready?) #f)
+(define (kb:ready?) #t)
 
-(define (kb:smoke! pool)
+(define (kb:ensure-vector! c)
+  (if *vector-ready*
+      #t
+      (let ((oid (pg-load-vector! c)))
+        (if (number? oid)
+            (begin (set! *vector-ready* #t) #t)
+            (error "pgvector 没有装上")))))
+
+(define (chunk-key doc idx)
+  (string-append doc "#" (number->string (as-int idx))))
+
+(define (source-of category)
+  (if (and (string? category) (> (string-length category) 0)) category "kb"))
+
+(define (clamp01 x)
+  (cond ((not (number? x)) 0.0)
+        ((< x 0.0) 0.0)
+        ((> x 1.0) 1.0)
+        (else x)))
+
+(define (doc-text title body)
+  (string-append (if (string? title) title "") "\n" (if (string? body) body "")))
+
+(define (chunk-row->doc row)
+  (let ((doc (list-ref row 0))
+        (idx (list-ref row 1))
+        (body (list-ref row 2))
+        (title (list-ref row 3))
+        (category (if (string? (list-ref row 4)) (list-ref row 4) "")))
+    (hash "key" (chunk-key doc idx)
+          "text" (doc-text title body)
+          "title" title
+          "snippet" body
+          "source" (source-of category)
+          "doc_id" doc
+          "chunk_index" idx)))
+
+(define (load-docs c tenant)
+  (map chunk-row->doc
+       (db:all c
+         "SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id WHERE c.tenant_id = $1"
+         (list tenant))))
+
+(define (vec-hit row)
+  (let ((doc (list-ref row 0))
+        (idx (list-ref row 1))
+        (body (list-ref row 2))
+        (title (list-ref row 3))
+        (category (if (string? (list-ref row 4)) (list-ref row 4) ""))
+        (dist (list-ref row 5)))
+    (hash "key" (chunk-key doc idx)
+          "vec_score" (clamp01 (- 1.0 (if (number? dist) dist 1.0)))
+          "title" title
+          "snippet" body
+          "source" (source-of category)
+          "doc_id" doc
+          "chunk_index" idx)))
+
+(define (vector-hits c tenant vec top-k)
+  (if (or (not (vector? vec)) (embed:blank? vec))
+      (list)
+      (map vec-hit
+           (db:all c
+             "SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category, (c.embedding <=> $2) FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id WHERE c.tenant_id = $1 ORDER BY c.embedding <=> $2 LIMIT $3"
+             (list tenant vec top-k)))))
+
+(define (public-hit hit)
+  (hash "doc_id" (hash-ref hit "doc_id" "")
+        "chunk_index" (hash-ref hit "chunk_index" 0)
+        "title" (hash-ref hit "title" "")
+        "snippet" (hash-ref hit "snippet" "")
+        "source" (hash-ref hit "source" "")
+        "bm25_score" (hash-ref hit "bm25_score" 0)
+        "vec_score" (hash-ref hit "vec_score" 0)
+        "score" (hash-ref hit "score" 0)))
+
+(define (kb:rank-conn c tenant query top-k)
+  (kb:ensure-vector! c)
+  (if (or (not (string? query)) (null? (kb:features query)))
+      (list)
+      (let ((docs (load-docs c tenant))
+            (k (if (and (number? top-k) (> top-k 0)) (as-int top-k) kb:search-k)))
+        (if (null? docs)
+            (list)
+            (map public-hit
+                 (kb:fuse (kb:bm25-rank query docs k)
+                          (vector-hits c tenant (embed:text query) k)
+                          k))))))
+
+(define (kb:search pool tenant query top-k)
+  (db:with pool (lambda (c) (kb:rank-conn c tenant query top-k))))
+
+(define (insert-hit! c tenant call seg hit)
+  (db:exec c
+    "INSERT INTO kb_recommendations (tenant_id, call_id, doc_id, chunk_index, title, snippet, source, bm25_score, vec_score, score, segment_index, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (tenant_id, call_id, doc_id, chunk_index) DO NOTHING"
+    (list tenant call
+          (hash-ref hit "doc_id")
+          (hash-ref hit "chunk_index")
+          (hash-ref hit "title")
+          (hash-ref hit "snippet")
+          (hash-ref hit "source")
+          (hash-ref hit "bm25_score")
+          (hash-ref hit "vec_score")
+          (hash-ref hit "score")
+          seg
+          (as-int (current-time-ms)))))
+
+(define (kb:on-customer-final! pool tenant call seg text)
   (db:with pool
     (lambda (c)
-      (let ((oid (pg-load-vector! c)))
-        (if (not (number? oid))
-            (error "pgvector 没有装上")
-            (begin
-              (db:exec c "DELETE FROM kb_entries" (list))
-              (db:exec c "INSERT INTO kb_entries (id, title, embedding) VALUES ($1, $2, $3)"
-                       (list "kb-install" "安装说明" #(1.0 0.0 0.0)))
-              (db:exec c "INSERT INTO kb_entries (id, title, embedding) VALUES ($1, $2, $3)"
-                       (list "kb-refund" "退款说明" #(0.0 1.0 0.0)))
-              (db:exec c "INSERT INTO kb_entries (id, title, embedding) VALUES ($1, $2, $3)"
-                       (list "kb-warranty" "保修说明" #(0.0 0.0 1.0)))
-              (let ((row (db:one c
-                           "SELECT title, embedding FROM kb_entries ORDER BY embedding <=> $1 LIMIT 1"
-                           (list #(0.0 1.0 0.0)))))
-                (if (not row)
-                    (error "vector 近邻没有结果")
-                    (let ((title (list-ref row 0))
-                          (vec (list-ref row 1)))
-                      (if (and (string=? title "退款说明")
-                               (vector? vec)
-                               (= (vector-length vec) 3)
-                               (near? (vector-ref vec 0) 0.0)
-                               (near? (vector-ref vec 1) 1.0)
-                               (near? (vector-ref vec 2) 0.0))
-                          (hash "title" title "dim" (vector-length vec) "oid" oid)
-                          (error "vector 近邻结果不对")))))))))))
+      (db:transaction c
+        (lambda ()
+          (let ((hits (kb:rank-conn c tenant text kb:live-k)))
+            (let loop ((hs hits))
+              (if (null? hs)
+                  #t
+                  (begin
+                    (insert-hit! c tenant call seg (car hs))
+                    (loop (cdr hs)))))))))))
+
+(define (text-or v)
+  (if (string? v) v ""))
+
+(define (num-or v)
+  (if (number? v) v 0))
+
+(define (feedback-text v)
+  (if (and (string? v) (or (string=? v "adopt") (string=? v "dismiss"))) v ""))
+
+(define (rec-row->hash row)
+  (hash "id" (num-or (list-ref row 0))
+        "doc_id" (text-or (list-ref row 1))
+        "chunk_index" (num-or (list-ref row 2))
+        "title" (text-or (list-ref row 3))
+        "snippet" (text-or (list-ref row 4))
+        "source" (text-or (list-ref row 5))
+        "bm25_score" (num-or (list-ref row 6))
+        "vec_score" (num-or (list-ref row 7))
+        "score" (num-or (list-ref row 8))
+        "segment_index" (num-or (list-ref row 9))
+        "feedback" (feedback-text (list-ref row 10))))
+
+(define (kb:list-call c tenant call)
+  (map rec-row->hash
+       (db:all c
+         "SELECT r.id, r.doc_id, r.chunk_index, r.title, r.snippet, r.source, r.bm25_score, r.vec_score, r.score, r.segment_index, f.action FROM kb_recommendations r LEFT JOIN kb_feedback f ON f.tenant_id = r.tenant_id AND f.rec_id = r.id WHERE r.tenant_id = $1 AND r.call_id = $2 ORDER BY r.score DESC, r.id"
+         (list tenant call))))
+
+(define (kb:call-exists? c tenant call)
+  (string? (db:value c "SELECT state FROM call_sessions WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
+
+(define (split-tags s)
+  (if (or (not (string? s)) (string=? s ""))
+      (list)
+      (let loop ((ps (string-split s ",")) (acc (list)))
+        (if (null? ps)
+            (reverse acc)
+            (if (string=? (car ps) "")
+                (loop (cdr ps) acc)
+                (loop (cdr ps) (cons (car ps) acc)))))))
+
+(define (join-tags tags)
+  (let loop ((xs tags) (acc ""))
+    (cond ((null? xs) acc)
+          ((string=? acc "") (loop (cdr xs) (car xs)))
+          (else (loop (cdr xs) (string-append acc "," (car xs)))))))
+
+(define (doc-row->hash row)
+  (hash "doc_id" (text-or (list-ref row 0))
+        "title" (text-or (list-ref row 1))
+        "category" (text-or (list-ref row 2))
+        "tags" (json-array (split-tags (text-or (list-ref row 3))))
+        "updated_at_ms" (num-or (list-ref row 4))
+        "chunks" (num-or (list-ref row 5))))
+
+(define (kb:list-docs c tenant)
+  (map doc-row->hash
+       (db:all c
+         "SELECT d.doc_id, d.title, d.category, d.tags, d.updated_at_ms, (SELECT count(*) FROM kb_chunks c WHERE c.tenant_id = d.tenant_id AND c.doc_id = d.doc_id) FROM kb_docs d WHERE d.tenant_id = $1 ORDER BY d.updated_at_ms DESC, d.doc_id"
+         (list tenant))))
+
+(define (fresh-doc-id c)
+  (string-append "doc-" (number->string (as-int (db:value c "SELECT nextval('kb_doc_seq')" (list))))))
+
+(define (write-chunks! c tenant doc-id title chunks)
+  (db:exec c "DELETE FROM kb_chunks WHERE tenant_id = $1 AND doc_id = $2" (list tenant doc-id))
+  (let loop ((xs chunks) (i 0))
+    (if (null? xs)
+        i
+        (begin
+          (db:exec c
+            "INSERT INTO kb_chunks (tenant_id, doc_id, chunk_index, body, embedding) VALUES ($1, $2, $3, $4, $5)"
+            (list tenant doc-id i (car xs) (embed:text (doc-text title (car xs)))))
+          (loop (cdr xs) (+ i 1))))))
+
+(define (kb:save! pool tenant doc-id title category content tags)
+  (let ((chunks (kb:chunks content)))
+    (if (null? chunks)
+        (cons 400 "没有可入库的正文")
+        (if (null? (kb:features content))
+            (cons 400 "没有可入库的正文")
+            (db:with pool
+              (lambda (c)
+                (kb:ensure-vector! c)
+                (db:transaction c
+                  (lambda ()
+                    (let ((id (if (and (string? doc-id) (> (string-length doc-id) 0)) doc-id (fresh-doc-id c))))
+                      (db:exec c
+                        "INSERT INTO kb_docs (tenant_id, doc_id, title, category, content, tags, updated_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (tenant_id, doc_id) DO UPDATE SET title = EXCLUDED.title, category = EXCLUDED.category, content = EXCLUDED.content, tags = EXCLUDED.tags, updated_at_ms = EXCLUDED.updated_at_ms"
+                        (list tenant id title category content (join-tags tags) (as-int (current-time-ms))))
+                      (let ((n (write-chunks! c tenant id title chunks)))
+                        (cons 200 (hash "doc_id" id
+                                        "title" title
+                                        "category" category
+                                        "tags" (json-array tags)
+                                        "chunks" n))))))))))))
+
+(define (kb:remove! pool tenant doc-id)
+  (db:with pool
+    (lambda (c)
+      (db:inserted?
+        (db:exec c "DELETE FROM kb_docs WHERE tenant_id = $1 AND doc_id = $2" (list tenant doc-id))))))
+
+(define (kb:feedback! pool tenant rec-id action)
+  (if (not (or (string=? action "adopt") (string=? action "dismiss")))
+      (cons 400 "action 只能是 adopt 或 dismiss")
+      (db:with pool
+        (lambda (c)
+          (let ((row (db:one c
+                       "SELECT id, call_id FROM kb_recommendations WHERE id = $1 AND tenant_id = $2"
+                       (list rec-id tenant))))
+            (if (not row)
+                (cons 404 "没有这条推荐")
+                (begin
+                  (db:exec c
+                    "INSERT INTO kb_feedback (tenant_id, rec_id, action, created_at_ms) VALUES ($1, $2, $3, $4) ON CONFLICT (tenant_id, rec_id) DO UPDATE SET action = EXCLUDED.action, created_at_ms = EXCLUDED.created_at_ms"
+                    (list tenant rec-id action (as-int (current-time-ms))))
+                  (cons 200 (hash "id" (num-or (list-ref row 0))
+                                  "call_id" (text-or (list-ref row 1))
+                                  "action" action)))))))))

@@ -1,0 +1,142 @@
+; 分块、BM25、RRF，以及 local-hash 对合成中文的区分。不连数据库。
+(require "std/string" all:)
+(require "lib/kb/text")
+(require "lib/kb/rank")
+(require "lib/kb/embed")
+
+(define (show name value)
+  (display name)
+  (display " ")
+  (display value)
+  (newline))
+
+(define (repeat s n)
+  (let loop ((i 0) (acc ""))
+    (if (>= i n) acc (loop (+ i 1) (string-append acc s)))))
+
+(define (join xs)
+  (let loop ((ys xs) (acc ""))
+    (if (null? ys) acc (loop (cdr ys) (string-append acc (car ys))))))
+
+(define (all-le? xs n)
+  (let loop ((ys xs))
+    (or (null? ys)
+        (and (<= (string-length (car ys)) n) (loop (cdr ys))))))
+
+(define (all-period? xs)
+  (let loop ((ys xs))
+    (or (null? ys)
+        (and (> (string-length (car ys)) 0)
+             (= (string-ref (car ys) (- (string-length (car ys)) 1)) 12290)
+             (loop (cdr ys))))))
+
+(define (has-name? name)
+  (let loop ((xs (embed:names)))
+    (and (pair? xs)
+         (or (string=? (car xs) name) (loop (cdr xs))))))
+
+(define (score-of rows key)
+  (let loop ((xs rows))
+    (cond ((null? xs) 0)
+          ((string=? (hash-ref (car xs) "key") key) (hash-ref (car xs) "bm25_score"))
+          (else (loop (cdr xs))))))
+
+(define (keys-of rows)
+  (let loop ((xs rows) (acc ""))
+    (if (null? xs)
+        acc
+        (loop (cdr xs)
+              (if (string=? acc "")
+                  (hash-ref (car xs) "key")
+                  (string-append acc " " (hash-ref (car xs) "key")))))))
+
+(define (nlist n)
+  (let loop ((i 0) (acc (list)))
+    (if (>= i n)
+        (reverse acc)
+        (loop (+ i 1) (cons (cond ((= i 0) 3.0) ((= i 1) 4.0) (else 0.0)) acc)))))
+
+(define paras (kb:chunks "退款一段。\n\n安装一段。"))
+(show "chunk-para" (number->string (length paras)))
+(show "chunk-para-hit"
+      (if (and (= (length paras) 2)
+               (string-contains? (car paras) "退款")
+               (not (string-contains? (car paras) "安装"))
+               (string-contains? (cadr paras) "安装"))
+          "1" "0"))
+
+(define packed (kb:chunks "短句。短句。短句。"))
+(show "chunk-pack" (if (and (= (length packed) 1) (string=? (car packed) "短句。短句。短句。")) "1" "0"))
+
+(define long (repeat "退" 400))
+(define hard (kb:chunks long))
+(show "chunk-hard" (number->string (length hard)))
+(show "chunk-hard-join" (if (and (all-le? hard kb:chunk-max) (string=? (join hard) long)) "1" "0"))
+
+(define sent (repeat "申请退款请核对订单号。" 20))
+(define parts (kb:chunks sent))
+(show "chunk-sent"
+      (if (and (> (length parts) 1) (all-le? parts kb:chunk-max) (all-period? parts) (string=? (join parts) sent))
+          "1" "0"))
+(show "chunk-empty" (number->string (length (kb:chunks "  \n\n  "))))
+
+(define corpus
+  (list (hash "key" "refund" "text" "客户申请退款后，订单款项会原路退回。")
+        (hash "key" "install" "text" "预约安装师傅上门安装空调。")
+        (hash "key" "warranty" "text" "保修期内非人为损坏可以免费保修。")))
+(define ranked (kb:bm25-rank "我想申请退款，钱什么时候退回" corpus 3))
+(show "bm25-top" (if (pair? ranked) (hash-ref (car ranked) "key") ""))
+(show "bm25-order"
+      (if (and (> (score-of ranked "refund") (score-of ranked "install"))
+               (> (score-of ranked "refund") (score-of ranked "warranty")))
+          "1" "0"))
+
+(define fused
+  (kb:rrf-fuse
+    (list (hash "key" "a" "bm25_score" 2 "title" "A")
+          (hash "key" "b" "bm25_score" 1 "title" "B"))
+    (list (hash "key" "b" "vec_score" 0.9 "title" "B")
+          (hash "key" "c" "vec_score" 0.4 "title" "C"))))
+(show "rrf-order" (keys-of fused))
+
+(define noisy
+  (kb:fuse
+    (list (hash "key" "a" "bm25_score" 2 "title" "A"))
+    (list (hash "key" "a" "vec_score" 0.8 "title" "A")
+          (hash "key" "y" "vec_score" 0.2 "title" "Y")
+          (hash "key" "z" "vec_score" 0.01 "title" "Z"))
+    5))
+(show "rrf-noise" (keys-of noisy))
+
+(define qv (embed:text "我想申请退款，钱什么时候退回"))
+(define refund-v (embed:text "客户申请退款后，订单款项会原路退回。"))
+(define install-v (embed:text "预约安装师傅上门安装空调。"))
+(define again (embed:text "我想申请退款，钱什么时候退回"))
+(show "embed-closer" (if (> (embed:dot qv refund-v) (embed:dot qv install-v)) "1" "0"))
+(show "embed-gap" (if (> (- (embed:dot qv refund-v) (embed:dot qv install-v)) 0.08) "1" "0"))
+(show "embed-norm" (if (< (abs (- (embed:norm qv) 1.0)) 0.001) "1" "0"))
+(show "embed-diff" (if (< (embed:dot refund-v install-v) (embed:dot qv refund-v)) "1" "0"))
+(show "embed-stable" (if (and (= (vector-length qv) (vector-length again)) (= (vector-ref qv 0) (vector-ref again 0)) (= (vector-ref qv 7) (vector-ref again 7))) "1" "0"))
+(show "embed-dim" (number->string (vector-length qv)))
+(show "embed-local" (if (has-name? "local-hash") "1" "0"))
+(show "embed-http" (if (has-name? "http") "1" "0"))
+(show "embed-onnx" (if (has-name? "onnx") "1" "0"))
+(define onnx-err (try (embed:run "onnx" "退款") (catch (e) e)))
+(show "embed-onnx-msg" (if (and (string? onnx-err) (string-contains? onnx-err "尚未接入")) "1" "0"))
+(define http-err (try (embed:run "http" "退款") (catch (e) e)))
+(show "embed-http-url"
+      (if (and (string? http-err) (string-contains? http-err "CS_EMBED_URL") (not (string-contains? http-err "Bearer")))
+          "1" "0"))
+(define parsed (embed:vector-from-body (json-encode (hash "data" (list (hash "embedding" (nlist embed:dim) "index" 0))))))
+(show "embed-http-parse"
+      (if (and (vector? parsed)
+               (= (vector-length parsed) embed:dim)
+               (< (abs (- (embed:norm parsed) 1.0)) 0.001)
+               (> (vector-ref parsed 1) (vector-ref parsed 0)))
+          "1" "0"))
+(define projected (embed:vector-from-body (json-encode (hash "data" (list (hash "embedding" (nlist 256)))))))
+(show "embed-project"
+      (if (and (vector? projected)
+               (= (vector-length projected) embed:dim)
+               (< (abs (- (embed:norm projected) 1.0)) 0.001))
+          "1" "0"))

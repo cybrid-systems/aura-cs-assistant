@@ -3,6 +3,7 @@
 (require "lib/alert/match")
 (require "lib/util")
 (require "lib/ticket/draft")
+(require "lib/kb/recommend")
 
 (define (seg->hash row)
   (hash "segment_index" (list-ref row 0)
@@ -141,6 +142,7 @@
                   #f)
               (let ((ticket (ticket:present c tenant call)))
                 (if (hash? ticket) (hash-set! view "ticket" ticket) #f))
+              (hash-set! view "recommendations" (kb:list-call c tenant call))
               view))))))
 
 (define (intake:rules pool tenant)

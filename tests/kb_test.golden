@@ -1,0 +1,24 @@
+chunk-para 2
+chunk-para-hit 1
+chunk-pack 1
+chunk-hard 3
+chunk-hard-join 1
+chunk-sent 1
+chunk-empty 0
+bm25-top refund
+bm25-order 1
+rrf-order b a c
+rrf-noise a
+embed-closer 1
+embed-gap 1
+embed-norm 1
+embed-diff 1
+embed-stable 1
+embed-dim 128
+embed-local 1
+embed-http 1
+embed-onnx 1
+embed-onnx-msg 1
+embed-http-url 1
+embed-http-parse 1
+embed-project 1

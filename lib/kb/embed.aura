@@ -1,0 +1,173 @@
+; 向量化注册表。默认 local-hash，不访问网络。
+; http 走 OpenAI /v1/embeddings，并用带 'response 的 http-request 读状态码。
+; onnx 只留注册钩子，aura-onnx 就绪后用 embed:register! 换上。
+; prod 只授予 mutate:rebind，vector-set! 会被拒绝，所以向量用 list->vector 一次造出。
+(require "std/net" all:)
+(require "std/string" all:)
+(require "lib/util")
+(require "lib/kb/text")
+
+(define embed:dim 128)
+(define *embedders* (list))
+
+(define (embed:drop name rows)
+  (let loop ((rs rows) (acc (list)))
+    (if (null? rs)
+        (reverse acc)
+        (if (string=? (car (car rs)) name)
+            (loop (cdr rs) acc)
+            (loop (cdr rs) (cons (car rs) acc))))))
+
+(define (embed:register! name proc)
+  (set! *embedders* (cons (cons name proc) (embed:drop name *embedders*)))
+  name)
+
+(define (embed:names)
+  (let loop ((rs *embedders*) (acc (list)))
+    (if (null? rs) (reverse acc) (loop (cdr rs) (cons (car (car rs)) acc)))))
+
+(define (embed:run name text)
+  (let loop ((rs *embedders*))
+    (cond ((null? rs) (error (string-append "未知向量化引擎 " (if (string? name) name ""))))
+          ((string=? (car (car rs)) name) ((cdr (car rs)) text))
+          (else (loop (cdr rs))))))
+
+(define (embed:text text)
+  (embed:run (env-str "CS_EMBED_ENGINE" "local-hash") text))
+
+(define (bins-list bins dim)
+  (let loop ((i 0) (acc (list)))
+    (if (>= i dim)
+        (reverse acc)
+        (loop (+ i 1) (cons (hash-ref bins i 0.0) acc)))))
+
+(define (l2-list xs)
+  (let loop ((ys xs) (ss 0.0))
+    (if (null? ys)
+        (let ((norm (sqrt ss)))
+          (if (< norm 1.0e-9)
+              xs
+              (map (lambda (x) (/ x norm)) xs)))
+        (loop (cdr ys) (+ ss (* (car ys) (car ys)))))))
+
+(define (normalize-bins bins)
+  (list->vector (l2-list (bins-list bins embed:dim))))
+
+(define (add-bin! bins index delta)
+  (hash-set! bins index (+ (hash-ref bins index 0.0) delta)))
+
+(define (spill! bins term weight)
+  (let ((h (kb:hash-term term)))
+    (add-bin! bins (remainder h embed:dim)
+              (* weight (if (= (remainder (quotient h 2) 2) 0) 1.0 -1.0)))
+    (let ((h2 (remainder (+ (* h 131) 17) 2147483647)))
+      (add-bin! bins (remainder h2 embed:dim)
+                (* weight 0.7 (if (= (remainder h2 2) 0) 1.0 -1.0))))))
+
+(define (embed:local text)
+  (let ((bins (hash)))
+    (let loop ((fs (kb:features (if (string? text) text ""))))
+      (if (null? fs)
+          (normalize-bins bins)
+          (begin
+            (spill! bins (hash-ref (car fs) "term") (hash-ref (car fs) "weight"))
+            (loop (cdr fs)))))))
+
+(define (as-num-list v)
+  (cond ((null? v) (list))
+        ((pair? v) v)
+        ((vector? v)
+         (let loop ((i 0) (acc (list)))
+           (if (>= i (vector-length v))
+               (reverse acc)
+               (loop (+ i 1) (cons (vector-ref v i) acc)))))
+        (else #f)))
+
+(define (project-nums nums)
+  (let ((bins (hash)))
+    (let loop ((xs nums) (i 0))
+      (if (null? xs)
+          bins
+          (let* ((h (remainder (+ (* (+ i 1) 131) 17) 2147483647))
+                 (sign (if (= (remainder h 2) 0) 1.0 -1.0)))
+            (add-bin! bins (remainder h embed:dim) (* sign (if (number? (car xs)) (car xs) 0.0)))
+            (loop (cdr xs) (+ i 1)))))))
+
+(define (copy-nums nums)
+  (let ((bins (hash)))
+    (let loop ((xs nums) (i 0))
+      (if (or (null? xs) (>= i embed:dim))
+          bins
+          (begin
+            (add-bin! bins i (if (number? (car xs)) (car xs) 0.0))
+            (loop (cdr xs) (+ i 1)))))))
+
+(define (embed:fit nums)
+  (let ((xs (as-num-list nums)))
+    (if (not (pair? xs))
+        (error "向量为空")
+        (normalize-bins (if (= (length xs) embed:dim) (copy-nums xs) (project-nums xs))))))
+
+(define (first-data data)
+  (cond ((pair? data) (car data))
+        ((and (vector? data) (> (vector-length data) 0)) (vector-ref data 0))
+        (else #f)))
+
+(define (embed:vector-from-body body)
+  (let ((v (if (string? body) (try (json-parse body) (catch (e) #f)) #f)))
+    (if (not (hash? v))
+        (error "http 向量化响应不是 JSON")
+        (let ((row (first-data (hash-ref v "data" #f))))
+          (if (not (hash? row))
+              (error "http 向量化响应缺少 data")
+              (embed:fit (hash-ref row "embedding" #f)))))))
+
+(define (embed:http text)
+  (let ((url (env-str "CS_EMBED_URL" ""))
+        (model (env-str "CS_EMBED_MODEL" "text-embedding-3-small"))
+        (key (env-str "CS_EMBED_KEY" "")))
+    (if (string=? url "")
+        (error "http 向量化缺少 CS_EMBED_URL")
+        (let ((headers (hash "Content-Type" "application/json" "Accept" "application/json")))
+          (if (string=? key "")
+              #f
+              (hash-set! headers "Authorization" (string-append "Bearer " key)))
+          (let ((resp (http-request "POST" url
+                                    (json-encode (hash "model" model "input" (if (string? text) text "")))
+                                    headers
+                                    30
+                                    'response)))
+            (if (not (hash? resp))
+                (error "http 向量化没有返回响应")
+                (if (not (= (hash-ref resp "status" 0) 200))
+                    (error (string-append "http 向量化失败 status="
+                                          (number->string (hash-ref resp "status" 0))))
+                    (embed:vector-from-body (hash-ref resp "body" "")))))))))
+
+(define (embed:onnx text)
+  (error "onnx 向量化尚未接入。aura-onnx 就绪后用 embed:register! 替换这个钩子"))
+
+(embed:register! "local-hash" embed:local)
+(embed:register! "http" embed:http)
+(embed:register! "onnx" embed:onnx)
+
+(define (embed:dot a b)
+  (let ((n (min (vector-length a) (vector-length b))))
+    (let loop ((i 0) (s 0.0))
+      (if (>= i n)
+          s
+          (loop (+ i 1) (+ s (* (vector-ref a i) (vector-ref b i))))))))
+
+(define (embed:norm vec)
+  (let ((n (vector-length vec)))
+    (let loop ((i 0) (s 0.0))
+      (if (>= i n)
+          (sqrt s)
+          (loop (+ i 1) (+ s (* (vector-ref vec i) (vector-ref vec i))))))))
+
+(define (embed:blank? vec)
+  (let ((n (vector-length vec)))
+    (let loop ((i 0) (s 0.0))
+      (if (>= i n)
+          (< s 1.0e-12)
+          (loop (+ i 1) (+ s (abs (vector-ref vec i))))))))

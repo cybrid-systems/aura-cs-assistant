@@ -1,5 +1,5 @@
 ; PostgreSQL 19 访问层。aura-pg 用 main 上的 git 引用（含 vector 解码）。
-; 建表语句放在本文件。知识表只用于 pgvector 冒烟，不是推荐器。
+; 建表语句放在本文件。知识分块的向量维度是 128，与 embed:dim 一致。
 (require "aura-pg/client" all:)
 (require "aura-pg/pool" all:)
 (require "std/string" all:)
@@ -128,10 +128,49 @@
     "CREATE INDEX IF NOT EXISTS idx_segments_call ON transcript_segments (tenant_id, call_id, segment_index)"
     "CREATE INDEX IF NOT EXISTS idx_rules_tenant ON alert_rules (tenant_id, enabled)"
     "CREATE INDEX IF NOT EXISTS idx_ticket_audit_tenant ON ticket_audit (tenant_id, id)"
-    "CREATE TABLE IF NOT EXISTS kb_entries (
-       id TEXT PRIMARY KEY,
+    "DO $$ BEGIN IF to_regclass('public.kb_entries') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'kb_entries' AND column_name = 'tenant_id') THEN DROP TABLE kb_entries; END IF; END $$"
+    "CREATE SEQUENCE IF NOT EXISTS kb_doc_seq"
+    "CREATE TABLE IF NOT EXISTS kb_docs (
+       tenant_id TEXT NOT NULL REFERENCES tenants (id),
+       doc_id TEXT NOT NULL,
        title TEXT NOT NULL,
-       embedding vector(3) NOT NULL)"))
+       category TEXT NOT NULL DEFAULT '',
+       content TEXT NOT NULL,
+       tags TEXT NOT NULL DEFAULT '',
+       updated_at_ms BIGINT NOT NULL,
+       PRIMARY KEY (tenant_id, doc_id))"
+    "CREATE TABLE IF NOT EXISTS kb_chunks (
+       tenant_id TEXT NOT NULL,
+       doc_id TEXT NOT NULL,
+       chunk_index INT NOT NULL,
+       body TEXT NOT NULL,
+       embedding vector(128) NOT NULL,
+       PRIMARY KEY (tenant_id, doc_id, chunk_index),
+       FOREIGN KEY (tenant_id, doc_id) REFERENCES kb_docs (tenant_id, doc_id) ON DELETE CASCADE)"
+    "CREATE TABLE IF NOT EXISTS kb_recommendations (
+       id BIGSERIAL PRIMARY KEY,
+       tenant_id TEXT NOT NULL,
+       call_id TEXT NOT NULL,
+       doc_id TEXT NOT NULL,
+       chunk_index INT NOT NULL,
+       title TEXT NOT NULL,
+       snippet TEXT NOT NULL,
+       source TEXT NOT NULL,
+       bm25_score DOUBLE PRECISION NOT NULL,
+       vec_score DOUBLE PRECISION NOT NULL,
+       score DOUBLE PRECISION NOT NULL,
+       segment_index INT NOT NULL,
+       created_at_ms BIGINT NOT NULL,
+       UNIQUE (tenant_id, call_id, doc_id, chunk_index),
+       FOREIGN KEY (tenant_id, call_id) REFERENCES call_sessions (tenant_id, call_id))"
+    "CREATE TABLE IF NOT EXISTS kb_feedback (
+       tenant_id TEXT NOT NULL,
+       rec_id BIGINT NOT NULL REFERENCES kb_recommendations (id) ON DELETE CASCADE,
+       action TEXT NOT NULL,
+       created_at_ms BIGINT NOT NULL,
+       PRIMARY KEY (tenant_id, rec_id))"
+    "CREATE INDEX IF NOT EXISTS idx_kb_chunks_tenant ON kb_chunks (tenant_id)"
+    "CREATE INDEX IF NOT EXISTS idx_kb_rec_call ON kb_recommendations (tenant_id, call_id, id)"))
 
 (define default-words
   (list
@@ -189,8 +228,9 @@
   (db:with pool
     (lambda (c)
       (db:exec c
-        "TRUNCATE kb_entries, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
-        (list)))))
+        "TRUNCATE kb_feedback, kb_recommendations, kb_chunks, kb_docs, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
+        (list))
+      (db:exec c "ALTER SEQUENCE IF EXISTS kb_doc_seq RESTART WITH 1" (list)))))
 
 (define (db:seed-tenant! c tenant)
   (db:exec c

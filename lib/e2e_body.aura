@@ -4,7 +4,6 @@
 (require "lib/app")
 (require "lib/http/client")
 (require "lib/http/wsclient")
-(require "lib/kb/recommend")
 (require "lib/sim")
 (require "lib/util")
 
@@ -78,6 +77,147 @@
         (string-contains? text "persist-reject")
         (string-contains? text "no-workspace"))))
 
+(define (rows-of body key)
+  (let ((v (if (hash? body) (hash-ref body key (list)) (list))))
+    (cond ((null? v) (list))
+          ((pair? v) v)
+          ((vector? v)
+           (let loop ((i 0) (acc (list)))
+             (if (>= i (vector-length v))
+                 (reverse acc)
+                 (loop (+ i 1) (cons (vector-ref v i) acc)))))
+          (else (list)))))
+
+(define (titled? rows title)
+  (let loop ((xs rows))
+    (and (pair? xs)
+         (or (string=? (hash-ref (car xs) "title" "") title)
+             (loop (cdr xs))))))
+
+(define (find-title rows title)
+  (let loop ((xs rows))
+    (cond ((null? xs) #f)
+          ((string=? (hash-ref (car xs) "title" "") title) (car xs))
+          (else (loop (cdr xs))))))
+
+(define (doc-titled? rows title)
+  (titled? rows title))
+
+(define (run-kb)
+  (let ((made (demo "POST" "/api/v1/kb/docs"
+                    (hash "title" "临时话术" "content" "这是一段临时的合成话术，用完即删。"))))
+    (expect "kb-gen" (if (hash? (cadr made)) (hash-ref (cadr made) "doc_id" "") "") "doc-1")
+    (demo "DELETE" "/api/v1/kb/docs/doc-1" #f))
+  (let ((refund (demo "POST" "/api/v1/kb/docs"
+                      (hash "doc_id" "refund-doc" "title" "退款说明" "category" "售后"
+                            "tags" (list "退款" "订单")
+                            "content" "客户申请退款时请核对订单。订单款项会原路退回，退款一般三个工作日到账。催促退款时告知正在处理。")))
+        (install (demo "POST" "/api/v1/kb/docs"
+                       (hash "doc_id" "install-doc" "title" "安装说明" "category" "安装"
+                             "content" "预约安装师傅上门安装。安装前确认地址和型号。空调安装完成后讲解使用方法。")))
+        (warranty (demo "POST" "/api/v1/kb/docs"
+                        (hash "doc_id" "warranty-doc" "title" "保修说明" "category" "保修"
+                              "content" "保修期内非人为损坏可以免费保修。请提供购买凭证和保修卡。超出保修期按维修收费。"))))
+    (expect "kb-save" (if (and (= (car refund) 200) (= (car install) 200) (= (car warranty) 200)) "200" "0") "200")
+    (expect "kb-chunks" (number->string (hash-ref (cadr refund) "chunks" 0)) "1")
+    (expect "kb-tags" (number->string (length (rows-of (cadr refund) "tags"))) "2"))
+  (let ((listed (demo "GET" "/api/v1/kb/docs" #f)))
+    (expect "kb-list" (number->string (length (rows-of (cadr listed) "docs"))) "3"))
+  (let ((found (demo "POST" "/api/v1/kb/search"
+                     (hash "query" "我想申请退款，钱什么时候退回？" "top_k" 3))))
+    (let ((hit (car (rows-of (cadr found) "hits"))))
+      (expect "kb-search" (hash-ref hit "title" "") "退款说明")
+      (expect "kb-both" (if (and (> (hash-ref hit "bm25_score" 0) 0) (> (hash-ref hit "vec_score" 0) 0) (string? (hash-ref hit "snippet" #f))) "1" "0") "1")
+      (expect "kb-source" (hash-ref hit "source" "") "售后")))
+  (let ((noise (demo "POST" "/api/v1/kb/search" (hash "query" "量子纠缠与黑洞蒸发完全无关" "top_k" 3))))
+    (expect "kb-noise" (number->string (length (rows-of (cadr noise) "hits"))) "0"))
+  (let ((one (demo "POST" "/api/v1/kb/search" (hash "query" "我想申请退款，钱什么时候退回？" "top_k" 1))))
+    (expect "kb-topk" (number->string (length (rows-of (cadr one) "hits"))) "1"))
+  (demo "POST" "/api/v1/sessions" (hash "call_id" "call-kb-001" "agent_id" "agent-7" "started_at_ms" 8000))
+  (demo "POST" "/api/v1/sessions/call-kb-001/segments"
+        (hash "segment_index" 0 "speaker" "customer" "text" "我想问一下安装" "start_ms" 8000 "end_ms" 8200 "is_final" #f))
+  (let ((partial (demo "GET" "/api/v1/sessions/call-kb-001/recommendations" #f)))
+    (expect "kb-partial" (number->string (length (rows-of (cadr partial) "recommendations"))) "0"))
+  (demo "POST" "/api/v1/sessions/call-kb-001/segments"
+        (hash "segment_index" 1 "speaker" "agent" "text" "我帮您登记一下" "start_ms" 8200 "end_ms" 8400 "is_final" #t))
+  (let ((agent (demo "GET" "/api/v1/sessions/call-kb-001/recommendations" #f)))
+    (expect "kb-agent" (number->string (length (rows-of (cadr agent) "recommendations"))) "0"))
+  (let ((ws (ws:client-open "127.0.0.1" port "/live?call_id=call-kb-001" "demo-token")))
+    (if (not ws) (error "kb websocket failed") #f)
+    (ws:client-recv ws 3000)
+    (demo "POST" "/api/v1/sessions/call-kb-001/segments"
+          (hash "segment_index" 2 "speaker" "customer" "text" "我想申请退款，钱什么时候退回？"
+                "start_ms" 9000 "end_ms" 9800 "is_final" #t))
+    (let ((pushed (ws:client-recv ws 3000)))
+      (expect "kb-ws" (if (and (string? pushed) (string-contains? pushed "退款说明") (string-contains? pushed "recommendations")) "1" "0") "1"))
+    (ws:client-close ws))
+  (let ((snap (demo "GET" "/api/v1/sessions/call-kb-001" #f)))
+    (expect "kb-snap" (if (titled? (rows-of (cadr snap) "recommendations") "退款说明") "1" "0") "1"))
+  (let ((sse (tcp-connect "127.0.0.1" port)))
+    (if (not (number? sse)) (error "kb sse connect failed") #f)
+    (tcp-send sse
+              (string-append "GET /api/v1/sessions/call-kb-001/events HTTP/1.1\r\n"
+                             "Host: 127.0.0.1\r\n"
+                             "Authorization: Bearer demo-token\r\n"
+                             "Accept: text/event-stream\r\n"
+                             "Connection: close\r\n\r\n"))
+    (let ((head (read-until sse (lambda (buf) (or (string-contains? buf "退款说明") (string-contains? buf "0\r\n\r\n"))) 3000)))
+      (expect "kb-sse" (if (string-contains? head "退款说明") "1" "0") "1"))
+    (try (tcp-close sse) (catch (e) #f)))
+  (demo "POST" "/api/v1/sessions/call-kb-001/segments"
+        (hash "segment_index" 3 "speaker" "customer" "text" "这笔退款大概什么时候退回到账？"
+              "start_ms" 10000 "end_ms" 11000 "is_final" #t))
+  (let ((again (demo "GET" "/api/v1/sessions/call-kb-001/recommendations" #f)))
+    (expect "kb-dedup" (number->string (length (rows-of (cadr again) "recommendations"))) "1"))
+  (demo "POST" "/api/v1/sessions/call-kb-001/segments"
+        (hash "segment_index" 4 "speaker" "customer" "text" "请预约安装师傅上门安装空调。"
+              "start_ms" 12000 "end_ms" 13000 "is_final" #t))
+  (let* ((listed (demo "GET" "/api/v1/sessions/call-kb-001/recommendations" #f))
+         (rows (rows-of (cadr listed) "recommendations"))
+         (refund-rec (find-title rows "退款说明"))
+         (install-rec (find-title rows "安装说明")))
+    (expect "kb-second" (if install-rec "安装说明" "") "安装说明")
+    (let ((adopted (demo "POST"
+                         (string-append "/api/v1/recommendations/" (number->string (as-int (hash-ref refund-rec "id"))) "/feedback")
+                         (hash "action" "adopt")))
+          (dismissed (demo "POST"
+                           (string-append "/api/v1/recommendations/" (number->string (as-int (hash-ref install-rec "id"))) "/feedback")
+                           (hash "action" "dismiss"))))
+      (expect "kb-adopt" (hash-ref (cadr adopted) "action" "") "adopt")
+      (expect "kb-dismiss" (hash-ref (cadr dismissed) "action" "") "dismiss")
+      (let ((bad (demo "POST"
+                       (string-append "/api/v1/recommendations/" (number->string (as-int (hash-ref refund-rec "id"))) "/feedback")
+                       (hash "action" "nope"))))
+        (expect "kb-bad" (number->string (car bad)) "400"))
+      (let ((hidden (invoke "other-token" "GET" "/api/v1/kb/docs" #f 3000)))
+        (expect "kb-iso-docs" (number->string (length (rows-of (cadr hidden) "docs"))) "0"))
+      (invoke "other-token" "POST" "/api/v1/kb/docs"
+              (hash "doc_id" "other-refund" "title" "内部口径" "category" "内部"
+                    "content" "这是另一租户的退款口径，不要给别的租户看见。")
+              3000)
+      (let ((keep (demo "GET" "/api/v1/kb/docs" #f)))
+        (expect "kb-iso-keep" (if (and (= (length (rows-of (cadr keep) "docs")) 3)
+                                       (not (doc-titled? (rows-of (cadr keep) "docs") "内部口径")))
+                                  "3" "0")
+                "3"))
+      (let ((other-search (invoke "other-token" "POST" "/api/v1/kb/search"
+                                  (hash "query" "退款口径" "top_k" 3) 3000)))
+        (expect "kb-iso-other" (hash-ref (car (rows-of (cadr other-search) "hits")) "title" "") "内部口径"))
+      (let ((demo-search (demo "POST" "/api/v1/kb/search" (hash "query" "我想申请退款，钱什么时候退回？" "top_k" 3))))
+        (expect "kb-iso-search" (if (titled? (rows-of (cadr demo-search) "hits") "内部口径") "0" "1") "1"))
+      (let ((other-rec (invoke "other-token" "GET" "/api/v1/sessions/call-kb-001/recommendations" #f 3000)))
+        (expect "kb-iso-rec" (number->string (car other-rec)) "404"))
+      (let ((other-fb (invoke "other-token" "POST"
+                              (string-append "/api/v1/recommendations/" (number->string (as-int (hash-ref refund-rec "id"))) "/feedback")
+                              (hash "action" "adopt") 3000)))
+        (expect "kb-iso-fb" (number->string (car other-fb)) "404"))))
+  (let ((gone (demo "DELETE" "/api/v1/kb/docs/refund-doc" #f)))
+    (expect "kb-delete" (number->string (car gone)) "200"))
+  (let ((left (demo "GET" "/api/v1/kb/docs" #f)))
+    (expect "kb-gone" (if (doc-titled? (rows-of (cadr left) "docs") "退款说明") "1" "0") "0"))
+  (let ((missing (demo "DELETE" "/api/v1/kb/docs/refund-doc" #f)))
+    (expect "kb-missing" (number->string (car missing)) "404")))
+
 (define (run-e2e)
   (let ((health (invoke "" "GET" "/api/v1/health" #f 3000)))
     (expect "health" (number->string (car health)) "200"))
@@ -147,9 +287,7 @@
   (if (not (rules:reload! (hash-ref app "pool")))
       (error "规则恢复失败")
       #f)
-  (let ((kb (kb:smoke! (hash-ref app "pool"))))
-    (expect "kb-title" (hash-ref kb "title") "退款说明")
-    (expect "kb-dim" (number->string (hash-ref kb "dim")) "3"))
+  (run-kb)
   (let ((ended (sim:end demo fixture 500000)))
     (expect "state" (hash-ref (cadr ended) "state") "closed"))
   (let ((denied (invoke "no-such-token" "POST" "/api/v1/sessions"

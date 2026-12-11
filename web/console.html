@@ -31,7 +31,7 @@
     .alert b { display: block; }
     .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
     .chip { padding: 2px 8px; border-radius: 999px; background: #fff4e8; color: #9a4d0f; font-size: 12px; }
-    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
     .tabs button { margin-top: 0; background: #e8eef6; color: var(--ink); }
     .tabs button.on { background: #16324f; color: #fff; }
     .field { margin: 0 0 12px; }
@@ -43,6 +43,15 @@
     .ticket-bar { display: flex; gap: 8px; }
     .ticket-bar button { margin-top: 0; }
     .ticket-note { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+    .kb-card { margin: 0 0 10px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+    .kb-card.adopted { border-color: var(--hint); }
+    .kb-card.dismissed { opacity: .55; }
+    .kb-card .title { font-weight: 650; }
+    .kb-card .snippet { margin: 4px 0; white-space: pre-wrap; }
+    .kb-card .meta { font-size: 12px; color: var(--muted); }
+    .kb-card .actions { display: flex; gap: 8px; }
+    .kb-card .actions button { margin-top: 8px; }
+    .kb-empty { color: var(--muted); font-size: 13px; }
     @media (max-width: 960px) { main { grid-template-columns: 1fr; } section { min-height: 0; } }
   </style>
 </head>
@@ -50,7 +59,7 @@
   <header>
     <div>
       <h1>坐席助手</h1>
-      <p>实时转写、敏感词提醒与工单预填</p>
+      <p>实时转写、敏感词提醒、知识推荐与工单预填</p>
     </div>
     <div id="call-state">未连接</div>
   </header>
@@ -77,9 +86,11 @@
     <section>
       <div class="tabs">
         <button id="tab-alerts" class="on" type="button">告警</button>
+        <button id="tab-kb" type="button">知识推荐</button>
         <button id="tab-ticket" type="button">工单</button>
       </div>
       <div id="alerts"></div>
+      <div id="kb" hidden></div>
       <div id="ticket" hidden></div>
     </section>
   </main>
@@ -102,6 +113,7 @@
     function appendSegments(rows) {
       const box = document.getElementById("transcript");
       rows.forEach((row) => {
+        if (row.segment_index <= afterSeg) return;
         const el = document.createElement("div");
         el.className = "line " + row.speaker;
         el.id = "seg-" + row.segment_index;
@@ -118,6 +130,7 @@
     function appendAlerts(rows) {
       const box = document.getElementById("alerts");
       rows.forEach((row) => {
+        if (row.id <= afterAlert) return;
         const el = document.createElement("div");
         el.className = "alert " + (row.level || "important");
         const title = document.createElement("b");
@@ -137,9 +150,112 @@
 
     function showTab(name) {
       document.getElementById("alerts").hidden = name !== "alerts";
+      document.getElementById("kb").hidden = name !== "kb";
       document.getElementById("ticket").hidden = name !== "ticket";
       document.getElementById("tab-alerts").classList.toggle("on", name === "alerts");
+      document.getElementById("tab-kb").classList.toggle("on", name === "kb");
       document.getElementById("tab-ticket").classList.toggle("on", name === "ticket");
+    }
+
+    let kbStamp = "";
+
+    function fmtScore(n) {
+      const x = Number(n);
+      if (!Number.isFinite(x)) return "0.000";
+      return x.toFixed(3);
+    }
+
+    function paintKbTab(n) {
+      document.getElementById("tab-kb").textContent = n > 0 ? "知识推荐 " + n : "知识推荐";
+    }
+
+    function paintFeedback(card, action) {
+      card.classList.toggle("adopted", action === "adopt");
+      card.classList.toggle("dismissed", action === "dismiss");
+      const state = card.querySelector(".kb-state");
+      if (state) state.textContent = action === "adopt" ? "已采纳" : "已忽略";
+      const adopt = card.querySelector(".kb-adopt");
+      const dismiss = card.querySelector(".kb-dismiss");
+      if (adopt) adopt.disabled = action === "adopt";
+      if (dismiss) dismiss.disabled = action === "dismiss";
+    }
+
+    async function sendFeedback(id, action, card) {
+      const previous = card.classList.contains("adopted") ? "adopt" : (card.classList.contains("dismissed") ? "dismiss" : "");
+      paintFeedback(card, action);
+      const res = await fetch("/api/v1/recommendations/" + encodeURIComponent(id) + "/feedback", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token(), "Content-Type": "application/json" },
+        body: JSON.stringify({ action })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        paintFeedback(card, previous);
+        setStatus(data.error || "反馈失败");
+        return;
+      }
+      paintFeedback(card, data.action || action);
+      setStatus(action === "adopt" ? "已采纳这条话术" : "已忽略这条话术");
+    }
+
+    function renderKb(rows, reset) {
+      const list = rows || [];
+      const stamp = JSON.stringify(list);
+      if (!reset && stamp === kbStamp) return;
+      kbStamp = stamp;
+      const box = document.getElementById("kb");
+      box.textContent = "";
+      paintKbTab(list.length);
+      if (!list.length) {
+        const empty = document.createElement("div");
+        empty.className = "kb-empty";
+        empty.textContent = "暂无推荐";
+        box.appendChild(empty);
+        return;
+      }
+      list.forEach((row) => {
+        const action = row.feedback || "";
+        const card = document.createElement("div");
+        card.className = "kb-card" + (action === "adopt" ? " adopted" : (action === "dismiss" ? " dismissed" : ""));
+        const title = document.createElement("div");
+        title.className = "title";
+        title.textContent = row.title || "";
+        const snippet = document.createElement("div");
+        snippet.className = "snippet";
+        snippet.textContent = row.snippet || "";
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        const bits = ["得分 " + fmtScore(row.score)];
+        if (row.source) bits.push(row.source);
+        bits.push("词法 " + fmtScore(row.bm25_score));
+        bits.push("向量 " + fmtScore(row.vec_score));
+        meta.textContent = bits.join(" · ");
+        const state = document.createElement("div");
+        state.className = "meta kb-state";
+        state.textContent = action === "adopt" ? "已采纳" : (action === "dismiss" ? "已忽略" : "");
+        const actions = document.createElement("div");
+        actions.className = "actions";
+        const adopt = document.createElement("button");
+        adopt.type = "button";
+        adopt.className = "kb-adopt";
+        adopt.textContent = "采纳";
+        adopt.disabled = action === "adopt";
+        adopt.addEventListener("click", () => sendFeedback(row.id, "adopt", card));
+        const dismiss = document.createElement("button");
+        dismiss.type = "button";
+        dismiss.className = "ghost kb-dismiss";
+        dismiss.textContent = "忽略";
+        dismiss.disabled = action === "dismiss";
+        dismiss.addEventListener("click", () => sendFeedback(row.id, "dismiss", card));
+        actions.appendChild(adopt);
+        actions.appendChild(dismiss);
+        card.appendChild(title);
+        card.appendChild(snippet);
+        card.appendChild(meta);
+        card.appendChild(state);
+        card.appendChild(actions);
+        box.appendChild(card);
+      });
     }
 
     function scrollToSegment(index) {
@@ -293,7 +409,9 @@
         afterAlert = 0;
         document.getElementById("transcript").textContent = "";
         document.getElementById("alerts").textContent = "";
+        kbStamp = "";
       }
+      renderKb(data.recommendations || [], reset);
       document.getElementById("call-state").textContent = stateNames[data.state] || data.state || "未连接";
       appendSegments(data.segments || []);
       appendAlerts(data.alerts || []);
@@ -302,7 +420,7 @@
         running = false;
         setStatus("通话已结束");
         if (socket) socket.close();
-      } else {
+      } else if (reset) {
         setStatus("监听中");
       }
     }
@@ -344,6 +462,9 @@
       document.getElementById("transcript").textContent = "";
       document.getElementById("alerts").textContent = "";
       document.getElementById("ticket").textContent = "";
+      document.getElementById("kb").textContent = "";
+      kbStamp = "";
+      paintKbTab(0);
       setStatus("正在连接");
       loadRules();
       if (socket) { try { socket.close(); } catch (err) { /* 旧连接 */ } }
@@ -356,6 +477,7 @@
       setStatus("已停止");
     });
     document.getElementById("tab-alerts").addEventListener("click", () => showTab("alerts"));
+    document.getElementById("tab-kb").addEventListener("click", () => showTab("kb"));
     document.getElementById("tab-ticket").addEventListener("click", () => showTab("ticket"));
     document.getElementById("add").addEventListener("click", async () => {
       const word = document.getElementById("word").value.trim();

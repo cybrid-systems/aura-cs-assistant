@@ -8,6 +8,7 @@
 (require "lib/intake")
 (require "lib/rules/engine")
 (require "lib/ticket/http")
+(require "lib/kb/http")
 (require "lib/live/hub")
 (require "lib/live/push")
 
@@ -109,7 +110,11 @@
                     (if row
                         (begin
                           (if (string=? (hash-ref row "status" "") "stored")
-                              (live:push! *pool* (hash-ref req "tenant") call)
+                              (begin
+                                (if (and final? (string=? speaker "customer"))
+                                    (kb:on-customer-final! *pool* (hash-ref req "tenant") call seg text)
+                                    #f)
+                                (live:push! *pool* (hash-ref req "tenant") call))
                               #f)
                           (json-out 200 row))
                         (json-out 404 (hash "error" "没有这通通话"))))))))))
@@ -253,6 +258,8 @@
       (webhook:route! server "/api/v1/rules/audit" (list "GET") (guard h-audit))
       (ticket:http-bind! pool)
       (ticket:install-routes! server guard)
+      (kb:http-bind! pool)
+      (kb:install-routes! server guard)
       (webhook:start! server)
       (set! *http* server)
       (hash "server" server "ws" ws "port" (webhook:port server)))))

@@ -2,7 +2,7 @@
 
 通话进行中，把客户 ASR 推来的转写文本收下来，用敏感词规则实时提醒坐席。后端是 [Aura](https://github.com/cybrid-systems/aura)，数据库是 PostgreSQL 19，经 [aura-pg](https://github.com/cybrid-systems/aura-pg) 0.1.0 访问。
 
-这一版在文本接入和敏感词告警之上，加了项目版的词槽规则工单：通话中按租户模板预填，通话结束生成草稿，坐席改完再确认。知识推荐（`lib/kb`）仍只留了模块位置。大模型和小模型引擎还没接，接口已经留好。
+这一版在文本接入、敏感词告警和词槽规则工单之上，加了知识推荐：文档按租户入库，客户说完一句就用 BM25 和 pgvector 两路召回，坐席页弹出话术卡片，采纳或忽略会记下来。大模型和小模型的工单引擎还没接，接口已经留好。向量化默认用本地哈希，也可以换成 HTTP 嵌入服务。
 
 ## 快速开始
 
@@ -57,7 +57,8 @@ ASR 文本  --HTTP-->  接入 lib/intake
                          |-- PostgreSQL 19（aura-pg main，含 vector）
                          |-- 敏感词 lib/alert（std/text 的 Aho-Corasick）
                          |-- 规则 lib/rules（mutate :rebind）
-                         +-- 工单 lib/ticket（可插拔引擎，当前是词槽规则）
+                         |-- 工单 lib/ticket（可插拔引擎，当前是词槽规则）
+                         +-- 知识 lib/kb（BM25 + pgvector，RRF 融合）
 坐席页 web/console.html <--WebSocket-- lib/http（std/websocket）
                          <--SSE--       GET /api/v1/sessions/:call_id/events
 ```
@@ -71,7 +72,7 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `lib/rules` | 告警规则存 PostgreSQL，变更写审计，并用 rebind 换上新词表 |
 | `lib/ticket` | 工单引擎、词槽抽取、模板热更新、草稿和初始化生成器 |
 | `lib/http` | 方法路由、路径参数、静态页、WebSocket、SSE |
-| `lib/kb` | pgvector 冒烟（写入合成向量并做最近邻）。推荐器还没做 |
+| `lib/kb` | 知识文档、分块、BM25 与 pgvector 双路召回、推荐卡片和采纳反馈 |
 
 只对 `is_final=true` 的片段做匹配。部分结果会入库，但不会告警。告警带 `anchor_index`，坐席页可以点回原句。
 
@@ -82,7 +83,7 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `POST` | `/api/v1/sessions` | `{call_id, agent_id, started_at_ms}` |
 | `POST` | `/api/v1/sessions/:call_id/segments` | `{segment_index, speaker, text, start_ms, end_ms, is_final}` |
 | `POST` | `/api/v1/sessions/:call_id/end` | `{ended_at_ms}` |
-| `GET` | `/api/v1/sessions/:call_id` | 当前转写、告警和工单快照 |
+| `GET` | `/api/v1/sessions/:call_id` | 当前转写、告警、工单和知识推荐快照 |
 | `GET` | `/api/v1/sessions/:call_id/events` | 同一份视图的 SSE。先一条 `snapshot`，之后每条 `update` |
 | `GET` | `/api/v1/live` | WebSocket。查询参数 `call_id`，令牌用 `Authorization` 或 `token` |
 | `GET` | `/api/v1/rules` | 本租户规则 |
@@ -97,6 +98,12 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `POST` | `/api/v1/ticket/init` | 按字段表和可选样例生成初始配置，不落库 |
 | `POST` | `/api/v1/ticket/init/apply` | 保存生成结果并热更新 |
 | `GET` | `/api/v1/ticket/audit` | 本租户工单配置变更记录 |
+| `GET` | `/api/v1/kb/docs` | 本租户知识文档 |
+| `POST` | `/api/v1/kb/docs` | `{doc_id?, title, category?, content, tags?}`，切块并写入向量。同一 `doc_id` 会整篇替换 |
+| `DELETE` | `/api/v1/kb/docs/:doc_id` | 删除文档及其分块 |
+| `POST` | `/api/v1/kb/search` | `{query, top_k?}`，手动试双路检索 |
+| `GET` | `/api/v1/sessions/:call_id/recommendations` | 本通话已经推过的推荐 |
+| `POST` | `/api/v1/recommendations/:rec_id/feedback` | `{action: "adopt" 或 "dismiss"}` |
 
 出站调用用 `http-request` 末尾的 `'response` 读取状态码和响应头，JSON 正文不再另带状态。WebSocket 和 HTTP 共用 `CS_HTTP_PORT`。坐席页连当前页面的主机和端口，路径是 `/live`；`/api/v1/live` 同样可以升级。`GET /api/v1/health` 只回答服务是否在听。
 
@@ -120,6 +127,22 @@ ASR 文本  --HTTP-->  接入 lib/intake
 
 `POST /api/v1/ticket/init` 根据字段名、类型、枚举和可选样例给出初始映射。对得上的标 `recommended`（电话、订单号、姓名、地址、日期、枚举词典；样例里出现的值会提高置信度）。敏感字段（证件、银行卡、密码）标成不填充。摘要类字段走模板拼接。对不上的标 `manual`，由实施人员补规则后再 `init/apply`。新租户第一次启动会装一份「服务工单」模板，供上面的样例通话使用。
 
+### 知识推荐
+
+文档按 `tenant_id` 隔离。正文先按空行分成段，段内再在标点处切开，最后保证每块不超过 160 字。每块用当前向量引擎嵌入，写入 `vector(128)`。旧的 `kb_entries` 只有三维冒烟向量、也没有租户列，启动时如果还是这张占位表就删掉。
+
+向量引擎按名字注册，和工单引擎一样：
+
+| 引擎 | 环境变量 | 行为 |
+| --- | --- | --- |
+| `local-hash` | 默认，`CS_EMBED_ENGINE` 不设或设成这个 | 中文二字组和词做特征哈希，再 L2 归一化。没有外部依赖，测试和 CI 用它 |
+| `http` | `CS_EMBED_URL`、`CS_EMBED_MODEL`、`CS_EMBED_KEY` | `POST` 到兼容 OpenAI `/v1/embeddings` 的地址。调用带 `'response`，好读取状态码。返回的向量如果不是 128 维，会投影到 128 维再入库 |
+| `onnx` | `CS_EMBED_ENGINE=onnx` | 钩子还在，调用会说明尚未接入。`aura-onnx` 就绪后 `(embed:register! "onnx" proc)` 换上即可 |
+
+客户一句 `is_final=true` 的转写到达后才检索。稀疏路是纯 Aura 的中文 BM25（二字组 + 词），不装 PostgreSQL 分词扩展。稠密路用 pgvector 的 `<=>` 取余弦距离最近的块。两路名次做 RRF 融合，丢掉低分噪声，返回标题、话术片段、来源、`bm25_score`、`vec_score` 和融合 `score`。同一通话里同一分块只推荐一次。结果经 WebSocket 推送，也会出现在会话快照和 SSE 里。
+
+坐席页右侧有「知识推荐」。卡片上是标题、话术和得分，「采纳」「忽略」会立刻把状态写回去。
+
 ## 已知缺口
 
-热更新、同一端口上的 WebSocket、带状态码的 `http-request`、按码位的正则、`webhook:sse`，以及标准库回调里的哈希写入，用的都是当前 main 上已经合入的能力。知识推荐仍然没做。`lib/kb` 只插入三条合成向量，并按 `<=>` 取最近的一条，用来确认 `vector` 列在 PostgreSQL 19 上能写能读。
+热更新、同一端口上的 WebSocket、带状态码的 `http-request`、按码位的正则、`webhook:sse`，以及标准库回调里的哈希写入，用的都是当前 main 上已经合入的能力。`onnx` 向量引擎还没接。prod 只授予 `mutate:rebind`，`vector-set!` 不可用，本地哈希把向量一次性做成，不逐维改。
