@@ -4,8 +4,16 @@ preset = "prod"
 out = "out"
 
 # 文档化运行模式：aura run --preset prod --grant mutate:rebind,network
+# ONNX 句向量还要 ffi。当前 nightly 的 prod 不接受 ffi，能跑起来的是
+# aura run --preset ci --grant network,ffi。说明见 README。
 # Aura 用包含 063fc9a 的 main（尚未打 tag）：rebind 工作区、ws:adopt!、http-request 的 'response。
-# aura-pg 固定到 main 的 git 提交，索引里的 0.1.0 还没有 vector。
+# aura-pg、aura-onnx 固定到 main 的 git 提交。锁文件里 aura-onnx 是 59d7670。
+# 索引里的 aura-pg 0.1.0 还没有 vector。
 [dependencies]
 aura = "nightly"
 aura-pg = { git = "https://github.com/cybrid-systems/aura-pg", version = "^0.1" }
+aura-onnx = { git = "https://github.com/cybrid-systems/aura-onnx", version = "^0.1" }
+
+# 原生扩展默认不加载。只有 CS_EMBED_ENGINE=onnx 才会 dlopen。
+[allow-native]
+aura-onnx = true

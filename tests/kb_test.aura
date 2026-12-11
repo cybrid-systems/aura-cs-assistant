@@ -122,7 +122,7 @@
 (show "embed-http" (if (has-name? "http") "1" "0"))
 (show "embed-onnx" (if (has-name? "onnx") "1" "0"))
 (define onnx-err (try (embed:run "onnx" "退款") (catch (e) e)))
-(show "embed-onnx-msg" (if (and (string? onnx-err) (string-contains? onnx-err "尚未接入")) "1" "0"))
+(show "embed-onnx-msg" (if (and (string? onnx-err) (string-contains? onnx-err "CS_EMBED_MODEL_PATH")) "1" "0"))
 (define http-err (try (embed:run "http" "退款") (catch (e) e)))
 (show "embed-http-url"
       (if (and (string? http-err) (string-contains? http-err "CS_EMBED_URL") (not (string-contains? http-err "Bearer")))
