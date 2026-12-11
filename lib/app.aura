@@ -15,7 +15,7 @@
         "tokens" (parse-tokens (env-str "CS_TOKENS" "demo:demo-token"))
         "http-host" (env-str "CS_HTTP_HOST" "127.0.0.1")
         "http-port" (env-num "CS_HTTP_PORT" 8080)
-        "reset" #f))
+        "reset" (string=? (env-str "CS_RESET" "0") "1")))
 
 (define (app:start cfg)
   (let ((pool (db:open cfg)))

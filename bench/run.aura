@@ -1,0 +1,428 @@
+; 一键合成压测：多并发会话读写、长连接 WS 推送、BM25+pgvector+RRF 检索、
+; 以及流量下的 lib/evo rebind/rollback。纯合成数据，不读任何客户数据。
+;
+; 运行：bench/run.sh [--smoke]
+; 本文件在进程内启动 app:start，客户端通过真实 socket 打同一进程的 HTTP/WS。
+; 输出 === BENCH JSON === 与 === BENCH MARKDOWN === 两段，由 bench/report.py 落盘。
+(require "std/io" all:)
+(require "std/list" all:)
+(require "std/string" all:)
+(require "aura-pg/client" all:)
+(require "lib/http/client")
+(require "lib/http/wsclient")
+(require "lib/util")
+
+(define smoke? (string=? (env-str "BENCH_MODE" "standard") "smoke"))
+(define http-port (env-num "CS_BENCH_HTTP_PORT" 18080))
+(define token (env-str "BENCH_TOKEN" "bench-token"))
+(define tenant "bench")
+(define server-pid (env-num "CS_SERVER_PID" 0))
+(define host "127.0.0.1")
+
+(define sess-ms (if smoke? 3000 20000))
+(define ws-ms (if smoke? 3000 15000))
+(define search-ms (if smoke? 2000 10000))
+(define rebind-ms (if smoke? 3000 15000))
+(define ws-conns (if smoke? 10 50))
+(define http-fibers (if smoke? 4 16))
+(define search-fibers (if smoke? 4 12))
+
+(define stop? #f)
+(define ws-stop? #f)
+(define stats (hash "session" (list) "mixed" (list) "search" (list) "rebind" (list)))
+(define okc (hash "session" 0 "mixed" 0 "search" 0 "rebind" 0))
+(define failc (hash "session" 0 "mixed" 0 "search" 0 "rebind" 0))
+(define ws-received 0)
+(define ws-expected 0)
+(define ws-open-fail 0)
+(define rebind-evo-ok 0)
+(define rebind-rules-ok 0)
+(define ws-timeouts 0)
+(define ws-connections 0)
+(define pg-active-peak 0)
+(define pg-conn-peak 0)
+(define rss-peak 0)
+
+(define (now) (monotonic-ms))
+(define (ok-status? r)
+  (let ((s (if (pair? r) (car r) 0)))
+    (and (number? s) (>= s 200) (< s 300))))
+
+(define (record! name ms ok)
+  (hash-set! stats name (cons ms (hash-ref stats name)))
+  (if ok
+      (hash-set! okc name (+ 1 (hash-ref okc name)))
+      (hash-set! failc name (+ 1 (hash-ref failc name)))))
+
+(define (req method path obj)
+  (http:call host http-port method path token obj 15000))
+
+(define (hit! name t0 r)
+  (record! name (- (now) t0) (ok-status? r)))
+
+(define (json-of r)
+  (if (and (pair? r) (cadr r))
+      (try (let ((v (json-parse (cadr r)))) (if (hash? v) v (hash))) (catch (e) (hash)))
+      (hash)))
+
+(define (statm-kb path)
+  (let ((t (try (read-file path) (catch (e) ""))))
+    (let ((xs (string-split t " ")))
+      (if (pair? (cdr xs))
+          (let ((n (string->number (car (cdr xs)))))
+            (if (number? n) (* 4 n) 0))
+          0))))
+
+(define (service-rss)
+  (if (> server-pid 0)
+      (statm-kb (string-append "/proc/" (number->string server-pid) "/statm"))
+      (statm-kb "/proc/self/statm")))
+
+(define (wait-health)
+  (let loop ((n 0))
+    (if (>= n 100)
+        #f
+        (let ((r (req "GET" "/api/v1/health" #f)))
+          (if (ok-status? r) #t (begin (fiber:sleep 100) (loop (+ n 1))))))))
+
+(define (pct xs p)
+  (if (null? xs)
+      0
+      (let* ((s (sort xs <))
+             (n (length s))
+             (i (min (- n 1) (max 0 (exact (floor (* p (- n 1))))))))
+        (list-ref s i))))
+
+(define (avg xs)
+  (if (null? xs) 0 (/ (foldl + 0 xs) (length xs))))
+
+(define (summary-of name duration-ms)
+  (let* ((xs (hash-ref stats name))
+         (n (+ (hash-ref okc name) (hash-ref failc name)))
+         (sec (max 1 (/ duration-ms 1000.0))))
+    (hash "requests" n
+          "ok" (hash-ref okc name)
+          "failed" (hash-ref failc name)
+          "success_rate" (if (= n 0) 0 (/ (* 100.0 (hash-ref okc name)) n))
+          "qps" (/ n sec)
+          "p50_ms" (pct xs 0.50)
+          "p95_ms" (pct xs 0.95)
+          "p99_ms" (pct xs 0.99)
+          "avg_ms" (avg xs))))
+
+(define (add-lats! target xs)
+  (for-each (lambda (x) (hash-set! target (cons x (hash-ref target)))) xs))
+
+(define (all-lats)
+  (append (hash-ref stats "session")
+          (hash-ref stats "mixed")
+          (hash-ref stats "search")
+          (hash-ref stats "rebind")))
+
+(define (all-count)
+  (+ (hash-ref okc "session") (hash-ref failc "session")
+     (hash-ref okc "mixed") (hash-ref failc "mixed")
+     (hash-ref okc "search") (hash-ref failc "search")
+     (hash-ref okc "rebind") (hash-ref failc "rebind")))
+
+(define (seed-docs!)
+  (let loop ((i 0))
+    (if (< i 40)
+        (begin
+          (req "POST" "/api/v1/kb/docs"
+               (hash "doc_id" (string-append "bench-doc-" (number->string i))
+                     "title" (string-append "合成知识 " (number->string i))
+                     "category" "压测"
+                     "tags" (list "压测" "退款" "安装")
+                     "content" (string-append
+                                 "客户咨询退款、安装和保修。合成条目 "
+                                 (number->string i)
+                                 "，退款三个工作日到账，安装前确认地址和型号。")))
+          (loop (+ i 1)))
+        #f)))
+
+(define (session-worker-stat stat-name w end)
+  (let loop ((i 0))
+    (if (or stop? (>= (now) end))
+        #f
+        (let* ((call (string-append "bench-" (number->string w) "-" (number->string i)))
+               (t0 (now))
+               (r (req "POST" "/api/v1/sessions"
+                       (hash "call_id" call
+                             "agent_id" (string-append "agent-" (number->string w))
+                             "started_at_ms" (now)))))
+          (hit! stat-name t0 r)
+          (if (ok-status? r)
+              (let seg ((k 0))
+                (if (< k 3)
+                    (let ((s0 (now))
+                          (body (hash "segment_index" k
+                                      "speaker" "agent"
+                                      "text" "合成压测转写，不含真实客户信息。"
+                                      "start_ms" (* k 1000)
+                                      "end_ms" (+ 1000 (* k 1000))
+                                      "is_final" #f)))
+                      (hit! stat-name s0 (req "POST"
+                                               (string-append "/api/v1/sessions/" call "/segments")
+                                               body))
+                      (seg (+ k 1)))
+                    #f))
+              #f)
+          (if (ok-status? r)
+              (let ((s1 (now)))
+                (hit! stat-name s1 (req "GET"
+                                        (string-append "/api/v1/sessions/" call)
+                                        #f)))
+              #f)
+          (loop (+ i 1))))))
+
+(define (session-worker w end) (session-worker-stat "session" w end))
+
+(define (search-worker w end)
+  (let ((queries (list "退款多久到账" "安装需要预约" "保修范围" "投诉怎么处理" "订单查询")))
+    (let loop ((i 0))
+      (if (or stop? (>= (now) end))
+          #f
+          (let ((q (list-ref queries (modulo (+ w i) (length queries))))
+                (t0 (now)))
+            (hit! "search" t0 (req "POST" "/api/v1/kb/search" (hash "query" q "limit" 5)))
+            (loop (+ i 1)))))))
+
+(define (start-workers n fn end)
+  (let loop ((i 0) (fids (list)))
+    (if (>= i n)
+        (reverse fids)
+        (let ((fid (try (fiber:spawn (lambda () (fn i end))) (catch (e) #f))))
+          (loop (+ i 1) (if fid (cons fid fids) fids))))))
+
+(define (join-all fids)
+  (for-each (lambda (fid) (try (fiber:join fid) (catch (e) #f))) fids))
+
+(define (ws-reader ws)
+  (let loop ()
+    (if ws-stop?
+        #f
+        (let ((m (try (ws:client-recv ws 500) (catch (e) #f))))
+          (if (string? m)
+              (begin (set! ws-received (+ ws-received 1)) (loop))
+              (begin (set! ws-timeouts (+ ws-timeouts 1)) (loop)))))))
+
+(define (ws-phase)
+  (let ((call "bench-ws-call"))
+    (req "POST" "/api/v1/sessions"
+         (hash "call_id" call "agent_id" "agent-ws" "started_at_ms" (now)))
+    (let loop ((i 0) (wss (list)))
+      (if (>= i ws-conns)
+          (begin
+            (set! ws-connections (length wss))
+            (set! ws-expected ws-connections)
+            (let* ((fids (map (lambda (ws)
+                                (try (fiber:spawn (lambda () (ws-reader ws))) (catch (e) #f)))
+                              wss))
+                   (end (+ (now) ws-ms)))
+              (let post ((k 0))
+                (if (or stop? (>= (now) end))
+                    #f
+                    (begin
+                      (let ((r (req "POST"
+                                    (string-append "/api/v1/sessions/" call "/segments")
+                                    (hash "segment_index" k
+                                          "speaker" "agent"
+                                          "text" "合成 WS 推送帧，不含真实客户信息。"
+                                          "start_ms" (* k 1000)
+                                          "end_ms" (+ 1000 (* k 1000))
+                                          "is_final" #f
+                                          "ws" #t))))
+                        (if (ok-status? r)
+                            (set! ws-expected (+ ws-expected ws-connections))
+                            #f))
+                      (fiber:sleep 100)
+                      (post (+ k 1)))))
+              (set! ws-stop? #t)
+              (fiber:sleep 600)
+              (for-each (lambda (ws) (try (ws:client-close ws) (catch (e) #f))) wss)
+              (for-each (lambda (fid) (if fid (try (fiber:join fid) (catch (e) #f)) #f)) fids)))
+          (let ((ws (try (ws:client-open host http-port
+                                         (string-append "/live?call_id=" call)
+                                         token)
+                         (catch (e) #f))))
+            (if (not ws) (set! ws-open-fail (+ ws-open-fail 1)) #f)
+            (loop (+ i 1) (if ws (cons ws wss) wss)))))))
+
+(define (rebind-word i)
+  (string-append "压测词" (number->string i) "号"))
+
+(define (rules-rebind word)
+  (let ((on (req "POST" "/api/v1/rules"
+                 (hash "word" word "level" "important" "group" "sensitive" "enabled" #t)))
+        (off (req "POST" "/api/v1/rules"
+                  (hash "word" word "level" "important" "group" "sensitive" "enabled" #f))))
+    (if (and (ok-status? on) (ok-status? off))
+        (begin (set! rebind-rules-ok (+ rebind-rules-ok 1)) #t)
+        #f)))
+
+(define (rules-rebind word)
+  (let ((on (req "POST" "/api/v1/rules"
+                 (hash "word" word "level" "important" "group" "sensitive" "enabled" #t)))
+        (off (req "POST" "/api/v1/rules"
+                  (hash "word" word "level" "important" "group" "sensitive" "enabled" #f))))
+    (if (and (ok-status? on) (ok-status? off))
+        (begin (set! rebind-rules-ok (+ rebind-rules-ok 1)) #t)
+        #f)))
+
+(define (rebind-once i)
+  (let* ((word (rebind-word i))
+         (t0 (now)))
+    (record! "rebind" (- (now) t0) (rules-rebind word))))
+
+(define (rebind-phase)
+  (let ((end (+ (now) rebind-ms)))
+    (let ((fids (start-workers http-fibers
+                               (lambda (w e) (session-worker-stat "mixed" (+ 100 w) e))
+                               end)))
+      (let loop ((i 0))
+        (if (or stop? (>= (now) end))
+            #f
+            (begin (rebind-once i) (loop (+ i 1)))))
+      (join-all fids))))
+
+(define (pg-sampler)
+  (let ((c (try (pg-connect (env-str "PGHOST" "127.0.0.1")
+                            (env-num "PGPORT" 5432)
+                            (env-str "PGUSER" "aura")
+                            (env-str "PGDATABASE" "cs")
+                            (env-str "PGPASSWORD" "aura")
+                            3000)
+                (catch (e) #f))))
+    (if (not c)
+        #f
+        (let loop ()
+          (if stop?
+              (try (pg-close c) (catch (e) #f))
+              (begin
+                (let ((rows (try (pg-rows (pg-execute c
+                          "SELECT count(*) FILTER (WHERE state = 'active'), count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                          (list)))
+                                 (catch (e) (list)))))
+                  (if (pair? rows)
+                      (let* ((row (car rows))
+                             (av (car row))
+                             (tv (cadr row))
+                             (a (cond ((number? av) av) ((string? av) (string->number av)) (else 0)))
+                             (t (cond ((number? tv) tv) ((string? tv) (string->number tv)) (else 0))))
+                        (if (and (number? a) (> a pg-active-peak)) (set! pg-active-peak a) #f)
+                        (if (and (number? t) (> t pg-conn-peak)) (set! pg-conn-peak t) #f))
+                      #f))
+                (fiber:sleep 200)
+                (loop)))))))
+
+(define (rss-sampler)
+  (let loop ()
+    (if stop?
+        #f
+        (begin
+          (let ((kb (statm-kb "/proc/self/statm")))
+            (if (> kb rss-peak) (set! rss-peak kb) #f))
+          (fiber:sleep 100)
+          (loop)))))
+
+(define (bench-md summary)
+  (let ((w (hash-ref summary "workloads")))
+    (string-append
+      "| 负载 | 请求 | 成功 | 失败 | QPS | P50 | P95 | P99 |\n"
+      "|---|---:|---:|---:|---:|---:|---:|---:|\n"
+      (foldl
+        (lambda (acc name)
+          (let ((x (hash-ref w name)))
+            (string-append acc "| " name " | "
+                           (number->string (hash-ref x "requests")) " | "
+                           (number->string (hash-ref x "ok")) " | "
+                           (number->string (hash-ref x "failed")) " | "
+                           (number->string (hash-ref x "qps")) " | "
+                           (number->string (hash-ref x "p50_ms")) " | "
+                           (number->string (hash-ref x "p95_ms")) " | "
+                           (number->string (hash-ref x "p99_ms")) " |\n")))
+        ""
+        (list "session" "mixed" "search" "rebind"))
+      "\n"
+      "| 指标 | 值 |\n|---|---|\n"
+      "| 总请求 | " (number->string (hash-ref summary "total_requests")) " |\n"
+      "| 成功率 | " (number->string (hash-ref summary "success_rate")) "% |\n"
+      "| RSS 起始/结束/峰值 | "
+      (number->string (hash-ref (hash-ref summary "rss_kb") "start")) " / "
+      (number->string (hash-ref (hash-ref summary "rss_kb") "end")) " / "
+      (number->string (hash-ref (hash-ref summary "rss_kb") "peak")) " KB |\n"
+      "| PG 活跃/连接峰值 | " (number->string (hash-ref summary "pg_active_peak")) " / "
+      (number->string (hash-ref summary "pg_connections_peak")) " |\n"
+      "| WS 连接/收到/期望/丢失/超时/打开失败 | "
+      (number->string (hash-ref (hash-ref summary "ws") "connections")) " / "
+      (number->string (hash-ref (hash-ref summary "ws") "received")) " / "
+      (number->string (hash-ref (hash-ref summary "ws") "expected")) " / "
+      (number->string (hash-ref (hash-ref summary "ws") "lost")) " / "
+      (number->string (hash-ref (hash-ref summary "ws") "timeouts")) " / "
+      (number->string (hash-ref (hash-ref summary "ws") "open_failures")) " |\n")))
+
+(define (main)
+  (let* ((rss-start (service-rss)))
+    (set! rss-peak rss-start)
+    (wait-health)
+    (let ((t-all (now)))
+      (fiber:spawn (lambda () (pg-sampler)))
+      (fiber:spawn (lambda () (rss-sampler)))
+      (seed-docs!)
+      ;; 1) 多并发会话读写
+      (let ((end (+ (now) sess-ms)))
+        (join-all (start-workers http-fibers session-worker end)))
+      ;; 2) 长连接 WS 推送
+      (ws-phase)
+      ;; 3) BM25 + pgvector + RRF
+      (let ((end (+ (now) search-ms)))
+        (join-all (start-workers search-fibers search-worker end)))
+      ;; 4) 流量下的 evo rebind / rollback
+      (rebind-phase)
+      (set! stop? #t)
+      (fiber:sleep 300)
+      (let* ((rss-end (service-rss))
+             (rss-top (max rss-peak rss-end))
+             (lats (all-lats))
+             (total (all-count))
+             (ok (+ (hash-ref okc "session") (hash-ref okc "mixed")
+                    (hash-ref okc "search") (hash-ref okc "rebind")))
+             (fail (+ (hash-ref failc "session") (hash-ref failc "mixed")
+                      (hash-ref failc "search") (hash-ref failc "rebind")))
+             (elapsed (- (now) t-all))
+             (summary (hash
+                        "mode" (if smoke? "smoke" "standard")
+                        "duration_ms" elapsed
+                        "total_requests" total
+                        "success" ok
+                        "failed" fail
+                        "success_rate" (if (= total 0) 0 (/ (* 100.0 ok) total))
+                        "qps" (/ total (max 1 (/ elapsed 1000.0)))
+                        "latency_ms" (hash "p50" (pct lats 0.50)
+                                           "p95" (pct lats 0.95)
+                                           "p99" (pct lats 0.99))
+                        "workloads" (hash "session" (summary-of "session" sess-ms)
+                                          "mixed" (summary-of "mixed" rebind-ms)
+                                          "search" (summary-of "search" search-ms)
+                                          "rebind" (summary-of "rebind" rebind-ms))
+                        "rss_kb" (hash "start" rss-start "end" rss-end "peak" rss-top)
+                        "pg_active_peak" pg-active-peak
+                        "pg_connections_peak" pg-conn-peak
+                        "rebind_evo_ok" rebind-evo-ok
+                        "rebind_rules_ok" rebind-rules-ok
+                        "ws" (hash "connections" ws-connections
+                                   "received" ws-received
+                                   "expected" ws-expected
+                                   "lost" (max 0 (- ws-expected ws-received))
+                                   "timeouts" ws-timeouts
+                                   "open_failures" ws-open-fail)
+                        "synthetic" #t)))
+        (set! rss-peak rss-top)
+        (display "=== BENCH JSON ===\n")
+        (display (json-encode summary))
+        (display "\n=== BENCH MARKDOWN ===\n")
+        (display (bench-md summary))
+        (newline)))))
+
+(main)
