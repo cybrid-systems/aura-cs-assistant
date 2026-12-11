@@ -57,6 +57,38 @@
 (define (req method path obj)
   (http:call host http-port method path token obj 15000))
 
+; Issue #15: a single rebind after 50 WS connections intermittently recorded
+; 0/1 at 0 ms and the body/status was discarded. Print the non-2xx result and
+; retry once on the two transport/capacity shapes (0 = no response, 503 =
+; in-flight refusal) so a transient connection race does not hide the result.
+(define (body-preview s)
+  (if (string? s)
+      (substring s 0 (min 200 (string-length s)))
+      ""))
+
+(define (log-non2xx label r)
+  (if (not (ok-status? r))
+      (begin
+        (display "bench: non-2xx ") (display label)
+        (display " status=") (display (if (pair? r) (car r) 0))
+        (display " body=") (display (body-preview (if (pair? r) (cadr r) "")))
+        (newline))
+      #f))
+
+(define (req-rebind method path obj label)
+  (let* ((r (req method path obj))
+         (st (if (pair? r) (car r) 0)))
+    (log-non2xx label r)
+    (if (or (= st 0) (= st 503))
+        (let* ((r2 (req method path obj))
+               (st2 (if (pair? r2) (car r2) 0)))
+          (display "bench: retry ") (display label)
+          (display " first=") (display st)
+          (display " second=") (display st2) (newline)
+          (log-non2xx (string-append label " retry") r2)
+          r2)
+        r)))
+
 (define (hit! name t0 r)
   (record! name (- (now) t0) (ok-status? r)))
 
@@ -253,27 +285,24 @@
   (string-append "压测词" (number->string i) "号"))
 
 (define (rules-rebind word)
-  (let ((on (req "POST" "/api/v1/rules"
-                 (hash "word" word "level" "important" "group" "sensitive" "enabled" #t)))
-        (off (req "POST" "/api/v1/rules"
-                  (hash "word" word "level" "important" "group" "sensitive" "enabled" #f))))
-    (if (and (ok-status? on) (ok-status? off))
-        (begin (set! rebind-rules-ok (+ rebind-rules-ok 1)) #t)
-        #f)))
-
-(define (rules-rebind word)
-  (let ((on (req "POST" "/api/v1/rules"
-                 (hash "word" word "level" "important" "group" "sensitive" "enabled" #t)))
-        (off (req "POST" "/api/v1/rules"
-                  (hash "word" word "level" "important" "group" "sensitive" "enabled" #f))))
+  (let ((on (req-rebind "POST" "/api/v1/rules"
+                        (hash "word" word "level" "important" "group" "sensitive" "enabled" #t)
+                        (string-append "rules-on " word)))
+        (off (req-rebind "POST" "/api/v1/rules"
+                         (hash "word" word "level" "important" "group" "sensitive" "enabled" #f)
+                         (string-append "rules-off " word))))
     (if (and (ok-status? on) (ok-status? off))
         (begin (set! rebind-rules-ok (+ rebind-rules-ok 1)) #t)
         #f)))
 
 (define (rebind-once i)
   (let* ((word (rebind-word i))
-         (t0 (now)))
-    (record! "rebind" (- (now) t0) (rules-rebind word))))
+         (t0 (now))
+         (ok (rules-rebind word)))
+    ; Issue #15: evaluate the operation before sampling the end time. The old
+    ; argument order sampled (now - t0) first, which is why every failing
+    ; rebind showed P50 0 ms even when the request took time.
+    (record! "rebind" (- (now) t0) ok)))
 
 (define (rebind-phase)
   (let ((end (+ (now) rebind-ms)))
