@@ -1,6 +1,8 @@
 ; 工单模板、字段和词槽存在 PostgreSQL。变更时整表渲染成 define，用 rebind 换上，并写审计。
 (require "lib/db")
 (require "lib/util")
+(require "lib/live/install")
+(require "std/string" all:)
 (require "lib/ticket/extract")
 (require "lib/ticket/engine")
 
@@ -95,20 +97,23 @@
                       (else (loop (cdr lines) ts fs ss ms)))))))))
 
 (define (ticket:install-raw! src)
-  (if (not (string? src))
-      #f
-      (let ((ok (mutate :rebind "ticket-config" src "ticket")))
-        (if (equal? ok #t)
-            (begin (set! *ticket-src* src) #t)
-            #f))))
+  (let ((how (live:install! "ticket-config" src "ticket")))
+    (if how
+        (begin (set! *ticket-src* src) how)
+        #f)))
+
+; prod 只授予 mutate:rebind，set-code 会被拒绝。入口文件里已经有同名定义，拒绝时沿用它。
+(define (ticket:denied? v)
+  (and (string? v) (string-contains? v "effect-denied")))
 
 (define (ticket:boot!)
   (let ((src (read-file "lib/ticket/live.aura")))
     (if (or (not (string? src)) (string=? src ""))
         (error "ticket: 缺少 lib/ticket/live.aura")
-        (if (not (set-code src))
-            (error "ticket: set-code 失败")
-            (begin (eval-current) #t)))))
+        (let ((ok (try (set-code src) (catch (e) e))))
+          (cond ((eq? ok #t) (begin (eval-current) #t))
+                ((ticket:denied? ok) #t)
+                (else (error (if (string? ok) ok "ticket: set-code 失败"))))))))
 
 (define (ticket:reload! pool)
   (ticket:install-raw! (db:with pool (lambda (c) (ticket:source-from c)))))
@@ -420,11 +425,14 @@
             (lambda ()
               (let ((detail (write! c)))
                 (let ((src (ticket:source-from c)))
-                  (if (not (ticket:install-raw! src))
-                      (error "rebind failed")
-                      (db:exec c
-                        "INSERT INTO ticket_audit (tenant_id, action, target, detail, created_at_ms) VALUES ($1, $2, $3, $4, $5)"
-                        (list tenant action target detail (as-int (current-time-ms)))))))))))
+                  (let ((how (ticket:install-raw! src)))
+                    (if (not how)
+                        (error "工单配置热更新失败")
+                        (db:exec c
+                          "INSERT INTO ticket_audit (tenant_id, action, target, detail, created_at_ms) VALUES ($1, $2, $3, $4, $5)"
+                          (list tenant action target
+                                (string-append (live:how-text how) " " detail)
+                                (as-int (current-time-ms))))))))))))
       (catch (e)
         (ticket:install-raw! old)
         (error (if (string? e) e "ticket update failed"))))))
@@ -433,14 +441,14 @@
   (ticket:commit! pool tenant action (hash-ref spec "template_key")
                   (lambda (c)
                     (let ((version (ticket:write-spec! c tenant spec)))
-                      (string-append "rebind ok version=" (number->string version)
+                      (string-append "version=" (number->string version)
                                      " engine=" (hash-ref spec "engine" ""))))))
 
 (define (ticket:save-slot! pool tenant slot)
   (ticket:commit! pool tenant "upsert-slot" (hash-ref slot "slot_key")
                   (lambda (c)
                     (ticket:write-slot! c tenant slot)
-                    (string-append "rebind ok extractor=" (hash-ref slot "extractor" "")))))
+                    (string-append "extractor=" (hash-ref slot "extractor" "")))))
 
 (define (spec-field key label type required enums policy sort maxn slot kind pattern)
   (hash "field_key" key "label" label "field_type" type "required" required

@@ -10,9 +10,26 @@
 ;                                    several statements)
 ;   (pg-execute conn sql params ['binary]) → one result (Parse/Bind/Describe/
 ;                                    Execute/Sync; parameters $1, $2, ... are sent as
-;                                    text; 'binary asks for binary columns, decoded by
-;                                    pg-decode-binary, which raises on a type it does
-;                                    not know)
+;                                    text, and a vector of numbers is pgvector text
+;                                    "[1,2,3]"; (pg-vector-binary vec) sends that one
+;                                    parameter in pgvector binary and puts its type OID
+;                                    on the Parse. 'binary asks for binary columns,
+;                                    decoded by pg-decode-binary, which raises on a
+;                                    type it does not know)
+;   (pg-load-vector! conn)         → vector OID | #f. Registers pg_type 'vector'
+;                                    so later text and binary results decode to a
+;                                    vector of floats. The registry is process-wide;
+;                                    binary parameters use the most recent OID.
+;   (pg-execute-cached conn sql params ['binary]) → like pg-execute, but the
+;                                    Parse result is cached per connection; an
+;                                    invalidated plan is reparsed and retried
+;   (pg-prepare conn name sql) (pg-execute-prepared conn name params ['binary])
+;   (pg-deallocate conn name) (pg-deallocate-all conn)
+;   (pg-ping conn [timeout-ms])    → #t (empty query; closes on timeout)
+;   (pg-copy-in conn sql chunks)   → tag (COPY ... FROM STDIN; chunks bytes/strings)
+;   (pg-copy-in-start conn sql)    → sender; pg-copy-send/end/fail
+;   (pg-copy-out conn sql)         → bytes (COPY ... TO STDOUT)
+;   (pg-copy-out-stream conn sql proc) → tag; proc gets each CopyData chunk
 ;   (pg-rows result) (pg-columns result) (pg-tag result) (pg-row-alists result)
 ;   (pg-transaction conn thunk)    → BEGIN; thunk; COMMIT (ROLLBACK and re-raise
 ;                                    on error)
@@ -39,12 +56,18 @@
 (require "aura-pg/scram" all:)
 (require "aura-pg/decode" all:)
 
-(export pg-connect pg-connect-transport pg-tcp-transport
+(export pg-connect pg-connect-transport pg-tcp-transport pg-negotiate-tls
         pg-query pg-execute pg-rows pg-columns pg-fields pg-tag pg-row-alists
+        pg-ping pg-prepare pg-deallocate pg-deallocate-all
+        pg-execute-prepared pg-execute-cached
+        pg-copy-in pg-copy-in-start pg-copy-send pg-copy-end pg-copy-fail
+        pg-copy-out pg-copy-out-stream
         pg-transaction pg-listen pg-unlisten pg-notify
         pg-wait-notification pg-take-notifications
         pg-parameter pg-backend-pid pg-status pg-last-error pg-close pg-closed?
-        pg-quote-ident pg-error-message)
+        pg-quote-ident pg-error-message pg-load-vector!
+        pg-vector-binary pg-set-vector-oid! pg-vector-oid
+        pg-vector->text pg-vector->binary)
 
 (define default-timeout-ms 30000)
 
@@ -73,6 +96,24 @@
                                     (else #f)))))
               (cons 'close (lambda () (tcp-close sock)))))))
 
+; PostgreSQL SSLRequest: int32 length 8, int32 code 80877103. The server
+; answers one byte 'S' (upgrade to TLS) or 'N' (plaintext only).
+(define (pg-ssl-request-message)
+  (pg-u8-list->bytes (append (pg-int32 8) (pg-int32 80877103))))
+
+(define (pg-negotiate-tls transport . opts)
+  (let ((send (cdr (assq 'send transport)))
+        (recv (cdr (assq 'recv transport)))
+        (ms (if (pair? opts) (car opts) default-timeout-ms)))
+    (send (pg-ssl-request-message))
+    (let ((b (recv ms)))
+      (cond ((eq? b 'timeout) (error "pg: timed out waiting for SSLRequest reply"))
+            ((not (bytes? b)) (error "pg: server closed during SSLRequest"))
+            ((not (= (bytes-length b) 1)) (error "pg: unexpected SSLRequest reply"))
+            ((= (bytes-ref b 0) 83) #t)
+            ((= (bytes-ref b 0) 78) #f)
+            (else (error "pg: server refused SSLRequest" (bytes-ref b 0)))))))
+
 ; ── connection state ────────────────────────────────────────────────
 ; The connection is a closure over its state; every operation goes
 ; through (conn 'op args...).
@@ -88,6 +129,8 @@
         (status "I")
         (notes (list))          ; newest first
         (last-error #f)
+        (stmt-cache (list))     ; sql text → named statement (aura-pg#11)
+        (stmt-n 0)
         (closed #f))
     (define (fill! ms)
       (let ((chunk (recv ms)))
@@ -157,6 +200,24 @@
                                (if (eq? (fill! #f) 'timeout)
                                    (error "pg: timed out waiting for the server")
                                    (loop acc))))))))))
+            ; aura-pg#11: prepared statement names are per connection; the
+            ; cache maps SQL text → name so a repeat executes without Parse.
+            ((eq? op 'cache-get)
+             (let ((hit (assoc (car args) stmt-cache))) (if hit (cdr hit) #f)))
+            ((eq? op 'cache-put)
+             (set! stmt-cache (cons (cons (car args) (cadr args)) stmt-cache))
+             (cadr args))
+            ((eq? op 'cache-remove)
+             (set! stmt-cache
+                   (let loop ((al stmt-cache) (acc (list)))
+                     (cond ((null? al) (reverse acc))
+                           ((equal? (caar al) (car args)) (loop (cdr al) acc))
+                           (else (loop (cdr al) (cons (car al) acc)))))))
+            ((eq? op 'cache-clear) (set! stmt-cache (list)))
+            ((eq? op 'cache-size) (length stmt-cache))
+            ((eq? op 'new-stmt-name)
+             (set! stmt-n (+ stmt-n 1))
+             (string-append "aura_pg_stmt_" (number->string stmt-n)))
             ((eq? op 'set-error) (set! last-error (car args)))
             ((eq? op 'last-error) last-error)
             ((eq? op 'closed?) closed)
@@ -317,15 +378,192 @@
   (conn 'send (pg-query-message sql))
   (collect conn))
 
+(define (binary-opt? opts)
+  (and (pair? opts) (eq? (car opts) 'binary)))
+
+; Parse OIDs for one extended query. A pg-vector-binary parameter contributes
+; its OID (explicit, or the most recently registered vector OID); every other
+; parameter stays 0 so the server infers it. No binary vector → empty OID
+; list, the same Parse as before.
+(define (parse-oids params)
+  (let loop ((ps params) (acc (list)) (explicit #f))
+    (if (null? ps)
+        (if explicit (reverse acc) (list))
+        (if (pg-vector-binary? (car ps))
+            (let ((oid (or (pg-vector-binary-oid (car ps)) (pg-vector-oid))))
+              (unless oid
+                (error "pg: vector oid is not registered; call pg-set-vector-oid! or pg-load-vector!"))
+              (loop (cdr ps) (cons oid acc) #t))
+            (loop (cdr ps) (cons 0 acc) explicit)))))
+
 (define (pg-execute conn sql params . opts)
-  (conn 'send (bytes-append (pg-parse-message "" sql (list))
-                            (pg-bind-message "" "" params
-                                             (if (and (pair? opts) (eq? (car opts) 'binary)) 1 0))
+  (conn 'send (bytes-append (pg-parse-message "" sql (parse-oids params))
+                            (pg-bind-message "" "" params (if (binary-opt? opts) 1 0))
                             (pg-describe-message 'portal "")
                             (pg-execute-message "" 0)
                             (pg-sync-message)))
   (let ((results (collect conn)))
     (if (null? results) (make-result (list) (list) "") (car results))))
+
+(define (pg-load-vector! conn)
+  (let* ((rs (pg-query conn "SELECT oid::int4 FROM pg_type WHERE typname = 'vector'"))
+         (rows (if (pair? rs) (pg-rows (car rs)) (list))))
+    (if (null? rows) #f (pg-set-vector-oid! (car (car rows))))))
+
+; ── health check and prepared statements (aura-pg#11) ───────────────
+
+; Empty simple query: one round trip, no rows. On an optional timeout
+; the connection is closed (the reply may be half-read) and this raises.
+(define (pg-ping conn . opts)
+  (conn 'send (pg-query-message ""))
+  (let ((deadline (if (pair? opts) (car opts) #f)))
+    (let loop ()
+      (let ((m (conn 'next deadline)))
+        (cond ((eq? m 'timeout)
+               (try (conn 'close) (catch (e) #f))
+               (error "pg: ping timed out"))
+              ((eq? (mtype m) 'ready) #t)
+              ((eq? (mtype m) 'error) (conn 'set-error m) (error (pg-error-message m)))
+              (else (loop)))))))
+
+(define (pg-prepare conn name sql)
+  (conn 'send (bytes-append (pg-parse-message name sql (list)) (pg-sync-message)))
+  (collect conn)
+  name)
+
+(define (pg-deallocate conn name)
+  (pg-query conn (string-append "DEALLOCATE " name))
+  #t)
+
+(define (pg-deallocate-all conn)
+  (conn 'cache-clear)
+  (pg-query conn "DEALLOCATE ALL")
+  #t)
+
+(define (pg-execute-prepared conn name params . opts)
+  (conn 'send (bytes-append (pg-bind-message "" name params (if (binary-opt? opts) 1 0))
+                            (pg-describe-message 'portal "")
+                            (pg-execute-message "" 0)
+                            (pg-sync-message)))
+  (let ((results (collect conn)))
+    (if (null? results) (make-result (list) (list) "") (car results))))
+
+; A cached plan is invalid when its result type changed (0A000) or the
+; server no longer has the statement, e.g. after DEALLOCATE ALL (26000).
+(define (prepared-retryable? conn)
+  (let ((e (pg-last-error conn)))
+    (and (not (conn 'closed?))
+         (string=? (pg-status conn) "I")
+         e
+         (let ((code (pg-field e 'code)))
+           (or (string=? code "0A000") (string=? code "26000"))))))
+
+; Execute sql through a named statement, parsing it only the first time.
+; On an invalidated plan, deallocate it and retry once with a fresh Parse.
+(define (pg-execute-cached conn sql params . opts)
+  (let loop ((retried #f))
+    (let ((name (or (conn 'cache-get sql)
+                    (let ((n (conn 'new-stmt-name)))
+                      (pg-prepare conn n sql)
+                      (conn 'cache-put sql n)
+                      n))))
+      (conn 'set-error #f)
+      (let ((failed #f) (value #f))
+        (set! value (try (pg-execute-prepared conn name params
+                                              (if (binary-opt? opts) 'binary 'text))
+                         (catch (e) (set! failed (keep-error e)) #f)))
+        (cond ((not failed) value)
+              ((and (not retried) (prepared-retryable? conn))
+               (conn 'cache-remove sql)
+               (try (pg-deallocate conn name) (catch (e) #f))
+               (loop #t))
+              (else (raise failed)))))))
+
+; ── COPY (aura-pg#13) ───────────────────────────────────────────────
+
+(define (copy-chunk b) (if (bytes? b) b (string->bytes b)))
+
+; read to ReadyForQuery after CopyDone/CopyFail; returns the tag or raises
+(define (copy-finish conn)
+  (let loop ((tag #f) (err #f))
+    (let* ((m (conn 'next)) (t (mtype m)))
+      (cond ((eq? t 'command-complete) (loop (pg-field m 'tag) err))
+            ((eq? t 'error) (loop tag m))
+            ((eq? t 'ready)
+             (cond (err (conn 'set-error err) (error (pg-error-message err)))
+                   (else tag)))
+            (else (loop tag err))))))
+
+(define (make-copy-sender conn)
+  (list (cons 'send (lambda (b)
+                      (conn 'send (pg-copy-data-message (copy-chunk b)))
+                      #t))
+        (cons 'end (lambda () (conn 'send (pg-copy-done-message)) (copy-finish conn)))
+        (cons 'fail (lambda (message)
+                      (conn 'send (pg-copy-fail-message message))
+                      (copy-finish conn)))))
+
+(define (pg-copy-in-start conn sql)
+  (conn 'send (pg-query-message sql))
+  (let loop ((err #f))
+    (let* ((m (conn 'next)) (t (mtype m)))
+      (cond ((eq? t 'copy-in)
+             (if err
+                 (begin (conn 'set-error err) (error (pg-error-message err)))
+                 (make-copy-sender conn)))
+            ((eq? t 'error) (loop m))
+            ((eq? t 'ready)
+             (cond (err (conn 'set-error err) (error (pg-error-message err)))
+                   (else (error "pg: not a COPY FROM STDIN statement"))))
+            (else (loop err))))))
+
+(define (pg-copy-send sender b) ((cdr (assq 'send sender)) b))
+(define (pg-copy-end sender) ((cdr (assq 'end sender))))
+(define (pg-copy-fail sender message) ((cdr (assq 'fail sender)) message))
+
+(define (pg-copy-in conn sql chunks)
+  (let ((sender (pg-copy-in-start conn sql)))
+    (for-each (lambda (b) (pg-copy-send sender b)) chunks)
+    (pg-copy-end sender)))
+
+(define (pg-copy-out conn sql)
+  (conn 'send (pg-query-message sql))
+  (let loop ((seen #f) (chunks (list)) (err #f))
+    (let* ((m (conn 'next)) (t (mtype m)))
+      (cond ((eq? t 'copy-out) (loop #t chunks err))
+            ((eq? t 'copy-data) (loop seen (cons (pg-field m 'data) chunks) err))
+            ((eq? t 'copy-done) (loop seen chunks err))
+            ((eq? t 'command-complete) (loop seen chunks err))
+            ((eq? t 'error) (loop seen chunks m))
+            ((eq? t 'ready)
+             (cond (err (conn 'set-error err) (error (pg-error-message err)))
+                   ((not seen) (error "pg: not a COPY TO STDOUT statement"))
+                   ((null? chunks) (make-bytes 0 0))
+                   (else (apply bytes-append (reverse chunks)))))
+            (else (loop seen chunks err))))))
+
+; stream each CopyData chunk to proc; returns the CommandComplete tag
+(define (pg-copy-out-stream conn sql proc)
+  (conn 'send (pg-query-message sql))
+  (let loop ((seen #f) (tag #f) (err #f) (failed #f))
+    (let* ((m (conn 'next)) (t (mtype m)))
+      (cond ((eq? t 'copy-out) (loop #t tag err failed))
+            ((eq? t 'copy-data)
+             (unless (or err failed)
+               (let ((caught #f))
+                 (try (proc (pg-field m 'data))
+                      (catch (e) (set! caught (keep-error e))))
+                 (when caught (set! failed caught))))
+             (loop seen tag err failed))
+            ((eq? t 'copy-done) (loop seen tag err failed))
+            ((eq? t 'command-complete) (loop seen (pg-field m 'tag) err failed))
+            ((eq? t 'error) (loop seen tag m failed))
+            ((eq? t 'ready)
+             (cond (failed (raise failed))
+                   (err (conn 'set-error err) (error (pg-error-message err)))
+                   ((not seen) (error "pg: not a COPY TO STDOUT statement"))
+                   (else tag)))
+            (else (loop seen tag err failed))))))
 
 ; ── transactions ────────────────────────────────────────────────────
 

@@ -1,5 +1,36 @@
 # Changelog
 
+## 未发布
+
+拟定 0.2.0（代码已在 main 上备好；不打 tag、不写入 aura-index，等维护者明确同意后再发）。`aura.toml` 的 version 仍是 `0.1.0`，避免在获准之前被当成已发布版本。0.2.0 会包含本节全部条目：PostgreSQL 19 CI、pgvector `vector`、以及下面尚未发布的 TLS、COPY、迁移、读写路由、队列、连接池与预编译缓存。
+
+PostgreSQL 19 与 pgvector（aura-pg#21、#22）：
+
+- CI 矩阵增加官方 `postgres:19` 服务容器；TLS job 同时覆盖 17 和 19。协议、SCRAM-SHA-256、COPY、迁移、路由、队列、池和二进制解码在 PostgreSQL 19.0 上无需协议层改动即可通过。
+- `postgres 19 pgvector` job 使用已发布的 `pgvector/pgvector:pg19`（不用自建镜像）。`AURA_PG_VECTOR=1` 时 `CREATE EXTENSION vector` 失败会让测试失败；官方 postgres 镜像没有扩展时跳过。
+- pgvector `vector` 的文本格式 `[1,2,3]` 与二进制格式（int16 维度、int16 0、大端 float32）都能作为参数写入、也能从结果读回成 float vector。OID 不固定，`(pg-load-vector! conn)` / `(pg-set-vector-oid! oid)` 登记后文本和二进制解码才认这个类型；未登记时文本仍是字符串，二进制报 `pg: binary decode unsupported for type oid N`。
+- 数值 vector 参数默认走文本。`(pg-vector-binary vec)` 只把该参数改成二进制，并在 Parse 里带上 OID。维度以列定义为准。
+- 原生解码把 `vector` 放进和 `float4[]` 相同的 FLOATS arena，由 `make_rows_typed` 一次造出，不逐元素 `make_float`。10k×8 基准的热路径不登记 vector OID。本机 best-of-5 仍是 3 ms；`monotonic-ms` 只有整毫秒，GitHub runner 上同一二进制曾量到 4 ms，所以 CI 只在超过 5 ms 时失败。
+
+TLS 与连接池加固（aura-pg#11、#12）：
+
+- 可选 `aura-pg/tls`：`pg-connect-tls` 发 SSLRequest 后经 aura-tls（OpenSSL 3）握手，启动与 SCRAM 全在 TLS 上；默认校验证书链与主机名，服务端 `N` 默认报错，`verify . #f` / `allow-plaintext` 可显式放宽。明文 `pg-connect` 默认路径不变。
+- CI 新增 `postgres-tls`：`ssl=on` 的 PostgreSQL 17 上跑明文 + TLS 集成测试（含错误 CA、主机名不匹配、TLS 池）。
+
+COPY、迁移、读写路由与队列（aura-pg#13）：
+
+- `pg-copy-in` / `pg-copy-in-start`（send/end/fail）/ `pg-copy-out` / `pg-copy-out-stream`：COPY FROM STDIN 与 COPY TO STDOUT，流式回调，错误后连接仍可用。
+- `aura-pg/migrate`：目录内 `*.sql` 按名顺序、单事务、SHA-256 校验和、`aura_pg_migrations` 账本、`pg_advisory_lock(5705, 13)` 串行化；`pg-migrate-status`。
+- `aura-pg/router`：主库 + 读副本池，读轮转并包 `BEGIN READ ONLY`，副本失效回退主库（只读），`25006` 不透传为写；写只走主库。
+- `aura-pg/queue`：表 + `LISTEN/NOTIFY` + `FOR UPDATE SKIP LOCKED`；push/pop/ack/fail（延迟重试、max-attempts）、count。
+- 测试：wire 夹具覆盖 COPY 消息；集成测试覆盖 COPY 错误恢复、迁移顺序/校验和/失败回滚、路由轮转/只读/死副本回退、队列唤醒/重试/多消费者不重领。
+
+连接池加固与预编译语句缓存（aura-pg#11）：
+
+- `pg-pool-open` 第三个参数可为选项 alist：`wait-ms`、`idle-ms`、`max-lifetime-ms`、`health-check`（默认开）、`health-check-ms`。空闲/过期连接在借出前关闭重建，容量不超过 size；`pg-pool-maintain` 立即清理空闲、过期或已断开的连接。
+- 归还时校验连接状态；借出复用连接前用空查询 `pg-ping` 探活，死连接关闭重建。
+- `pg-execute-cached` 按连接缓存 Parse 结果（同一 SQL 第二遍起不再 Parse），计划失效（`0A000` / `26000`）时清缓存重 Parse 并重试一次；另有 `pg-prepare`、`pg-execute-prepared`、`pg-deallocate`、`pg-deallocate-all`、`pg-ping`。
+
 ## 0.1.0（2026-12-06）
 
 范围：明文与 SCRAM-SHA-256 认证，不含 TLS。

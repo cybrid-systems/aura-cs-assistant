@@ -1,0 +1,114 @@
+; 测试用的最小 WebSocket 客户端。浏览器走页面，这里用 socket 校验握手和文本帧。
+(require "std/socket" all:)
+(require "std/bytes" all:)
+(require "std/bitwise" all:)
+(require "std/string" all:)
+(require "lib/util")
+
+(define ws-accept "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+(define (take-bytes buf n)
+  (list (bytes-slice buf 0 n) (bytes-slice buf n (bytes-length buf))))
+
+(define (read-more sock buf budget-ms)
+  (let ((chunk (tcp-recv-bytes-timeout sock 65536 budget-ms)))
+    (cond ((bytes? chunk) (bytes-append buf chunk))
+          ((eq? chunk 'timeout) buf)
+          (else buf))))
+
+(define (find-header buf)
+  (let ((n (bytes-length buf)))
+    (let loop ((i 0))
+      (if (> (+ i 3) (- n 1))
+          -1
+          (if (and (= (bytes-ref buf i) 13)
+                   (= (bytes-ref buf (+ i 1)) 10)
+                   (= (bytes-ref buf (+ i 2)) 13)
+                   (= (bytes-ref buf (+ i 3)) 10))
+              i
+              (loop (+ i 1)))))))
+
+(define (read-head sock budget-ms)
+  (let ((deadline (+ (monotonic-ms) budget-ms)))
+    (let loop ((buf (make-bytes 0)))
+      (let ((at (find-header buf)))
+        (if (>= at 0)
+            (list (bytes->string (bytes-slice buf 0 at))
+                  (bytes-slice buf (+ at 4) (bytes-length buf)))
+            (if (>= (monotonic-ms) deadline)
+                (list "" buf)
+                (loop (read-more sock buf (max 1 (- deadline (monotonic-ms)))))))))))
+
+(define (u16 buf i)
+  (+ (* 256 (bytes-ref buf i)) (bytes-ref buf (+ i 1))))
+
+(define (ensure sock st need budget-ms)
+  (let ((deadline (+ (monotonic-ms) budget-ms)))
+    (let loop ()
+      (if (>= (bytes-length (hash-ref st "buf")) need)
+          #t
+          (if (>= (monotonic-ms) deadline)
+              #f
+              (begin
+                (hash-set! st "buf" (read-more sock (hash-ref st "buf")
+                                               (max 1 (- deadline (monotonic-ms)))))
+                (loop)))))))
+
+(define (ws:client-open host port path token)
+  (let ((sock (tcp-connect host port)))
+    (if (not (number? sock))
+        #f
+        (begin
+          (tcp-send sock
+                    (string-append
+                      "GET " path " HTTP/1.1\r\n"
+                      "Host: " host ":" (number->string port) "\r\n"
+                      "Upgrade: websocket\r\n"
+                      "Connection: Upgrade\r\n"
+                      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                      "Sec-WebSocket-Version: 13\r\n"
+                      (if (and (string? token) (> (string-length token) 0))
+                          (string-append "Authorization: Bearer " token "\r\n")
+                          "")
+                      "\r\n"))
+          (let ((head (read-head sock 3000)))
+            (if (and (string-contains? (car head) "101")
+                     (string-contains? (car head) ws-accept))
+                (hash "sock" sock "buf" (cadr head))
+                (begin (try (tcp-close sock) (catch (e) #f)) #f)))))))
+
+(define (ws:client-recv st budget-ms)
+  (let ((sock (hash-ref st "sock"))
+        (deadline (+ (monotonic-ms) budget-ms)))
+    (let loop ()
+      (if (not (ensure sock st 2 (max 1 (- deadline (monotonic-ms)))))
+          #f
+          (let* ((buf (hash-ref st "buf"))
+                 (op (bitwise-and (bytes-ref buf 0) 15))
+                 (masked (> (bitwise-and (bytes-ref buf 1) 128) 0))
+                 (len7 (bitwise-and (bytes-ref buf 1) 127))
+                 (hlen (cond ((= len7 127) 10) ((= len7 126) 4) (else 2))))
+            (if (not (ensure sock st hlen (max 1 (- deadline (monotonic-ms)))))
+                #f
+                (let* ((buf (hash-ref st "buf"))
+                       (len (cond ((= len7 126) (u16 buf 2))
+                                  ((= len7 127) #f)
+                                  (else len7)))
+                       (extra (if masked 4 0)))
+                  (if (not (number? len))
+                      #f
+                      (if (not (ensure sock st (+ hlen extra len)
+                                       (max 1 (- deadline (monotonic-ms)))))
+                          #f
+                          (let* ((buf2 (hash-ref st "buf"))
+                                 (start (+ hlen extra))
+                                 (payload (bytes-slice buf2 start (+ start len)))
+                                 (rest (bytes-slice buf2 (+ start len) (bytes-length buf2))))
+                            (hash-set! st "buf" rest)
+                            (cond ((= op 1) (bytes->string payload))
+                                  ((= op 8) #f)
+                                  (else (if (>= (monotonic-ms) deadline) #f (loop))))))))))))))
+
+(define (ws:client-close st)
+  (try (tcp-close (hash-ref st "sock")) (catch (e) #f))
+  #t)

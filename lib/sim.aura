@@ -10,8 +10,8 @@
             (map (lambda (a) (hash-ref a "word")) als)))))
 
 (define (sim:feed call fixture)
-  (let ((cid (hash-ref fixture "call_id"))
-        (started (call "POST" "/api/v1/sessions/start"
+    (let ((cid (hash-ref fixture "call_id"))
+        (started (call "POST" "/api/v1/sessions"
                        (hash "call_id" (hash-ref fixture "call_id")
                              "agent_id" (hash-ref fixture "agent_id")
                              "started_at_ms" (hash-ref fixture "started_at_ms")))))
@@ -21,7 +21,7 @@
           (if (null? segs)
               words
               (let* ((seg (car segs))
-                     (resp (call "POST" "/api/v1/sessions/segments"
+                     (resp (call "POST" (string-append "/api/v1/sessions/" cid "/segments")
                                  (hash "call_id" cid
                                        "segment_index" (hash-ref seg "segment_index")
                                        "speaker" (hash-ref seg "speaker")
@@ -30,9 +30,14 @@
                                        "end_ms" (hash-ref seg "end_ms")
                                        "is_final" (hash-ref seg "is_final")))))
                 (if (not (= (car resp) 200))
-                    (error (string-append "segment failed " (number->string (car resp))))
+                    (error (string-append "segment failed " (number->string (car resp)) " "
+                                          (let ((body (cadr resp)))
+                                            (cond ((and (hash? body) (string? (hash-ref body "error" #f)))
+                                                   (hash-ref body "error"))
+                                                  ((string? body) body)
+                                                  (else "")))))
                     (loop (cdr segs) (append words (sim:alert-words (cadr resp)))))))))))
 
 (define (sim:end call fixture at-ms)
-  (call "POST" "/api/v1/sessions/end"
-        (hash "call_id" (hash-ref fixture "call_id") "ended_at_ms" at-ms)))
+  (call "POST" (string-append "/api/v1/sessions/" (hash-ref fixture "call_id") "/end")
+        (hash "ended_at_ms" at-ms)))
