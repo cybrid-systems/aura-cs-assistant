@@ -28,7 +28,7 @@
         "pg-user" (env-str "PGUSER" "aura")
         "pg-password" (env-str "PGPASSWORD" "aura")
         "pg-database" (env-str "PGDATABASE" "cs")
-        "tokens" (parse-tokens "demo:demo-token,other:other-token")
+        "tokens" (parse-tokens "demo:agent:admin:demo-token,other:agent:admin:other-token")
         "http-host" "127.0.0.1"
         "http-port" 0
         "reset" #t))

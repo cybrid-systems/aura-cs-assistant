@@ -1,0 +1,68 @@
+; 双实例 e2e 客户端：WS 连 A,通过 B 写入,验证 A 的监听/推送;
+; 同时验证另一个租户的 WS 不会收到。
+(require "std/string" all:)
+(require "lib/util")
+(require "lib/http/client")
+(require "lib/http/wsclient")
+
+(define host (env-str "MULTI_HOST" "127.0.0.1"))
+(define a (env-num "MULTI_A_PORT" 18082))
+(define b (env-num "MULTI_B_PORT" 18083))
+(define tok (env-str "MULTI_TOKEN" "admin-token"))
+(define other (env-str "MULTI_OTHER_TOKEN" "other-token"))
+
+(define (post port path token body)
+  (http:call host port "POST" path token body 5000))
+(define (get port path token)
+  (http:call host port "GET" path token #f 5000))
+(define (ok? r) (and (pair? r) (number? (car r)) (>= (car r) 200) (< (car r) 300)))
+(define (ensure-call port call token)
+  (let ((r (post port "/api/v1/sessions" token
+                 (hash "call_id" call "agent_id" "multi-ag" "started_at_ms" 1))))
+    (if (not (ok? r)) (error (string-append "start " call " failed")) #t)))
+(define (read-until ws needle budget-ms)
+  (let ((deadline (+ (monotonic-ms) budget-ms)))
+    (let loop ()
+      (if (>= (monotonic-ms) deadline)
+          #f
+          (let ((m (ws:client-recv ws 500)))
+            (if (and (string? m) (string-contains? m needle))
+                #t
+                (loop)))))))
+(define (read-snapshot ws)
+  (let ((m (ws:client-recv ws 3000)))
+    (if (string? m) m #f)))
+
+(ensure-call a "multi-a" tok)
+(let ((ws (ws:client-open host a "/live?call_id=multi-a" tok)))
+  (if (not ws) (error "WS A handshake failed") #f)
+  (read-snapshot ws)
+  (let ((w (post b "/api/v1/sessions/multi-a/segments" tok
+                 (hash "segment_index" 0 "speaker" "agent"
+                       "text" "multi-instance-push" "start_ms" 1 "end_ms" 2 "is_final" #f))))
+    (if (not (ok? w)) (error "write on B failed") #f))
+  (if (not (read-until ws "multi-instance-push" 5000))
+      (error "A did not receive B's notification")
+      #t)
+  (ws:client-close ws))
+
+(ensure-call a "multi-other" other)
+(let ((wsd (ws:client-open host a "/live?call_id=multi-a" tok))
+      (wso (ws:client-open host a "/live?call_id=multi-other" other)))
+  (if (or (not wsd) (not wso)) (error "tenant WS handshake failed") #f)
+  (read-snapshot wsd)
+  (read-snapshot wso)
+  (post b "/api/v1/sessions/multi-other/segments" other
+        (hash "segment_index" 0 "speaker" "agent"
+              "text" "other-tenant-frame" "start_ms" 1 "end_ms" 2 "is_final" #f))
+  (if (not (read-until wso "other-tenant-frame" 5000))
+      (error "other tenant WS did not receive its own frame")
+      #t)
+  (if (read-until wsd "other-tenant-frame" 600)
+      (error "tenant WS received another tenant's frame")
+      #t)
+  (ws:client-close wsd)
+  (ws:client-close wso))
+
+(display "multi-instance ok")
+(newline)

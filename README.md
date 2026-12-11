@@ -17,7 +17,7 @@ export PATH="$HOME/.local/bin:$PATH"
 # docker run --rm -p 5432:5432 -e POSTGRES_USER=aura -e POSTGRES_PASSWORD=aura -e POSTGRES_DB=cs pgvector/pgvector:pg19
 
 export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=aura PGDATABASE=cs
-export CS_TOKENS=demo:demo-token
+export CS_TOKENS=demo:agent:admin:demo-token
 export CS_HTTP_HOST=127.0.0.1 CS_HTTP_PORT=8080
 
 # 当前 Aura nightly 对 git 依赖要求 catalog/index 条目；官方 index 还没有
@@ -44,7 +44,7 @@ CS_FIXTURE=sim/sample-ticket.json CS_TOKEN=demo-token aura --preset prod --grant
 
 坐席页通话编号改成 `call-ticket-001`，右侧「工单」页会看到预填。默认模板会抽出姓名、手机号、订单号、型号、地址、问题类型，并把诉求摘要拼出来。低置信字段带红框。改完点「保存修改」，通话结束后点「确认工单」。确认之后不能再改。
 
-`CS_TOKENS` 的格式是 `租户:令牌`，多个租户用逗号隔开。请求带 `Authorization: Bearer <令牌>`。浏览器的 WebSocket 不能自带这个头，所以坐席页把令牌放在查询参数 `token` 里，别的客户端仍然可以带头。
+`CS_TOKENS` 的格式是 `租户:坐席:角色:令牌`(角色 `admin`/`agent`/`readonly`;旧的 `租户:令牌` 仍按 agent 解析),多个租户用逗号隔开。请求带 `Authorization: Bearer <令牌>`。浏览器的 WebSocket 不能自带这个头，所以坐席页把令牌放在查询参数 `token` 里，别的客户端仍然可以带头。
 
 热更新只走 `(mutate :rebind ...)`。进程用 prod 预设，并授予 `mutate:rebind`、`network`（`net` 同样）和 `ffi`（ONNX 需要）。入口文件里的 `sensitive-words` 和 `ticket-config` 会登记进工作区，规则、工单和演进审批都直接 rebind。`set-code`、`eval` 和 `mutate :set-body` 不参与热更新。rebind 失败就换回旧定义，并把库写回提交前的快照。
 
@@ -201,6 +201,30 @@ ASR 文本  --HTTP-->  接入 lib/intake
 客户一句 `is_final=true` 的转写到达后才检索。稀疏路是纯 Aura 的中文 BM25（二字组 + 词），不装 PostgreSQL 分词扩展。稠密路用 pgvector 的 `<=>` 取余弦距离最近的块。两路名次做 RRF 融合，丢掉低分噪声，返回标题、话术片段、来源、`bm25_score`、`vec_score` 和融合 `score`。同一通话里同一分块只推荐一次。结果经 WebSocket 推送，也会出现在会话快照和 SSE 里。
 
 坐席页右侧有「知识推荐」。卡片上是标题、话术和得分，「采纳」「忽略」会立刻把状态写回去。
+
+## 租户、角色与 RLS
+
+- 每个请求从 `CS_TOKENS` 解析 `tenant`/`agent`/`role`,HTTP 和 WS 握手共用同一份令牌表;缺失或伪造令牌返回 401,已认证但角色不足返回 403。`readonly` 只能读,`agent` 能读写业务数据(会话、转写、反馈),`admin` 才能改规则、工单配置、知识文档和演进提案。
+- 业务表启用 `FORCE ROW LEVEL SECURITY`(`call_sessions`、转写、告警、工单、知识切片/推荐、演进记录等),策略读 `current_setting('app.tenant_id', true)`;每个请求的事务用 `SET LOCAL app.tenant_id/app.admin`。启动/全局配置重载显式走 admin 上下文,普通请求拿不到 admin 位。
+- 生产必须用**非 superuser** 业务角色(superuser 会绕过 RLS)。本地示例:
+
+```sh
+# 超级用户建库/扩展;业务角色只拿 DDL 需要的 schema 权限
+psql -U postgres -c "CREATE ROLE cs_app LOGIN PASSWORD 'cs_app' NOSUPERUSER"
+psql -U postgres -c "CREATE DATABASE cs_rls OWNER cs_app"
+psql -U postgres -d cs_rls -c "CREATE EXTENSION vector"
+export PGUSER=cs_app PGPASSWORD=cs_app PGDATABASE=cs_rls
+bash scripts/check-rls.sh          # 跨租户读写/缺失 tenant 隔离
+bash scripts/check-auth.sh         # 401/403/WS 握手(需实例在 18081)
+```
+
+## 跨实例 WS 推送
+
+实例写入新转写/推荐后,`lib/live/push` 先本地 `hub:publish!`,再 `pg_notify('cs_live', ...)`;每个实例有一条独立 `LISTEN` 连接(断线指数退避重连),按 `tenant`/`call` 路由,`origin` 等于自己的事件忽略。`CS_INSTANCE_ID` 用于区分实例(默认端口+时间)。
+
+```sh
+bash scripts/check-multi-instance.sh   # 起 A/B 两个实例,WS 连 A,B 写入,A 收到;其他租户不收到
+```
 
 ## 已知缺口
 

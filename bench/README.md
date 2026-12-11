@@ -9,7 +9,7 @@
 
 ## 一键运行
 
-需要 Aura nightly（含 `a76213c`）、PostgreSQL 19 + pgvector、以及一个可写数据库（默认 `cs_bench`）：
+需要 Aura nightly（含 `a76213c`）、PostgreSQL 19 + pgvector、以及一个可写数据库（默认 `cs_bench`;`CS_TOKENS` 默认 `bench:agent:admin:bench-token`）：
 
 ```sh
 export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=aura
