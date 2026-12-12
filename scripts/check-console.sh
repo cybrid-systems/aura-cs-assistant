@@ -29,7 +29,7 @@ trap cleanup EXIT
 for _ in $(seq 1 120); do curl -fsS "http://127.0.0.1:$PORT/api/v1/readyz" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "http://127.0.0.1:$PORT/api/v1/healthz" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/" > /tmp/console-page.html
-for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer kb-manager kb-ingest kb-doc-list; do
+for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer kb-manager kb-ingest kb-doc-list feedback-summary kb-gaps feedback-refresh; do
   grep -q "id=\"$id\"" /tmp/console-page.html || { echo "FAIL: missing $id" >&2; exit 1; }
 done
 if grep -Eq '<script[^>]+src=|<link[^>]+href="https?://' /tmp/console-page.html; then echo "FAIL: external asset" >&2; exit 1; fi
@@ -88,6 +88,14 @@ EDIT=$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/llm/suggestions/$SID/
 [ "$(printf '%s' "$EDIT" | jq -r .final_text)" = '先核对订单，再承诺 1-3 个工作日到账。' ]
 [ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/llm/suggestions/$SID/feedback" -H 'Content-Type: application/json' -d '{"action":"edit"}' -o /dev/null -w '%{http_code}')" = 400 ]
 [ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/tickets/$CALL/summary" -H 'Content-Type: application/json' -d '{}' -o /dev/null -w '%{http_code}')" = 200 ]
+# feedback summary and gaps (admin)
+GAPCALL="call-gap-$(date +%s)"
+tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions" -H 'Content-Type: application/json' -d "{\"call_id\":\"$GAPCALL\",\"agent_id\":\"agent\",\"started_at_ms\":1000}" >/dev/null
+tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions/$GAPCALL/segments" -H 'Content-Type: application/json' -d '{"segment_index":0,"speaker":"customer","text":"量子纠缠和黑洞蒸发完全无关","start_ms":1001,"end_ms":1500,"is_final":true}' >/dev/null
+[ "$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/kb/gaps?limit=10" | jq -r '.gaps | length > 0')" = true ]
+[ "$(tok "$AGENT" "http://127.0.0.1:$PORT/api/v1/kb/gaps" -o /dev/null -w '%{http_code}')" = 403 ]
+[ "$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/feedback/summary" | jq -r '.sources | length')" = 3 ]
+[ "$(tok "$AGENT" "http://127.0.0.1:$PORT/api/v1/feedback/summary" -o /dev/null -w '%{http_code}')" = 403 ]
 # evo admin vs agent
 [ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/evo/proposals/generate" -H 'Content-Type: application/json' -d '{}' -o /dev/null -w '%{http_code}')" = 403 ]
 [ "$(tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/evo/proposals/generate" -H 'Content-Type: application/json' -d '{}' -o /dev/null -w '%{http_code}')" = 200 ]

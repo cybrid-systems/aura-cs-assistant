@@ -245,10 +245,21 @@
        tenant_id TEXT NOT NULL,
        rec_id BIGINT NOT NULL REFERENCES kb_recommendations (id) ON DELETE CASCADE,
        action TEXT NOT NULL,
+       final_text TEXT NOT NULL DEFAULT '',
        created_at_ms BIGINT NOT NULL,
        PRIMARY KEY (tenant_id, rec_id))"
+    "ALTER TABLE kb_feedback ADD COLUMN IF NOT EXISTS final_text TEXT NOT NULL DEFAULT ''"
     "CREATE INDEX IF NOT EXISTS idx_kb_chunks_tenant ON kb_chunks (tenant_id)"
-    "CREATE INDEX IF NOT EXISTS idx_kb_rec_call ON kb_recommendations (tenant_id, call_id, id)"))
+    "CREATE INDEX IF NOT EXISTS idx_kb_rec_call ON kb_recommendations (tenant_id, call_id, id)"
+    "CREATE TABLE IF NOT EXISTS kb_miss_log (
+       id BIGSERIAL PRIMARY KEY,
+       tenant_id TEXT NOT NULL,
+       call_id TEXT NOT NULL,
+       segment_index INT NOT NULL,
+       query_text TEXT NOT NULL,
+       top_score DOUBLE PRECISION NOT NULL DEFAULT 0,
+       created_at_ms BIGINT NOT NULL)"
+    "CREATE INDEX IF NOT EXISTS idx_kb_miss_tenant ON kb_miss_log (tenant_id, created_at_ms DESC)"))
 
 (define default-words
   (list
@@ -265,7 +276,7 @@
         "ticket_templates" "ticket_fields" "ticket_slots" "ticket_mappings"
         "ticket_drafts" "ticket_draft_fields" "ticket_audit"
         "evo_observations" "evo_proposals" "evo_audit"
-        "kb_docs" "kb_chunks" "kb_doc_versions" "kb_recommendations" "kb_feedback"))
+        "kb_docs" "kb_chunks" "kb_doc_versions" "kb_recommendations" "kb_feedback" "kb_miss_log"))
 
 (define (rls-policy table)
   (string-append
@@ -418,7 +429,7 @@
   (db:with-admin pool
     (lambda (c)
       (db:exec c
-        "TRUNCATE llm_suggestions, evo_audit, evo_proposals, evo_observations, kb_feedback, kb_recommendations, kb_chunks, kb_doc_versions, kb_docs, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
+        "TRUNCATE llm_suggestions, evo_audit, evo_proposals, evo_observations, kb_miss_log, kb_feedback, kb_recommendations, kb_chunks, kb_doc_versions, kb_docs, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
         (list))
       (db:exec c "ALTER SEQUENCE IF EXISTS kb_doc_seq RESTART WITH 1" (list)))))
 

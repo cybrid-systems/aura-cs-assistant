@@ -1,0 +1,169 @@
+; 反馈汇总与知识缺口聚类。全部按租户在 RLS 事务里查询。
+; 汇总按 llm / kb / fallback 三个来源统计 adopt / edit / dismiss / none。
+(require "std/string" all:)
+(require "std/hash" all:)
+(require "lib/util")
+(require "lib/db")
+(require "lib/kb/text")
+
+(define (feedback:rate n total)
+  (if (or (not (number? total)) (= total 0))
+      0
+      (as-int (+ 0.5 (* 100.0 (/ (exact->inexact n) total))))))
+
+(define (feedback:blank source)
+  (hash "source" source "total" 0 "adopt" 0 "edit" 0 "dismiss" 0 "none" 0
+        "adopt_rate" 0 "edit_rate" 0 "dismiss_rate" 0))
+
+(define (feedback:bump table source action)
+  (let* ((name (cond ((string=? source "fallback") "fallback")
+                     ((string=? source "kb") "kb")
+                     (else "llm")))
+         (row (hash-ref table name #f)))
+    (if (not row)
+        (begin
+          (hash-set! table name (feedback:blank name))
+          (feedback:bump table source action))
+        (begin
+          (hash-set! row "total" (+ (hash-ref row "total" 0) 1))
+          (cond ((string=? action "adopt") (hash-set! row "adopt" (+ (hash-ref row "adopt" 0) 1)))
+                ((string=? action "edit") (hash-set! row "edit" (+ (hash-ref row "edit" 0) 1)))
+                ((string=? action "dismiss") (hash-set! row "dismiss" (+ (hash-ref row "dismiss" 0) 1)))
+                (else (hash-set! row "none" (+ (hash-ref row "none" 0) 1))))
+          row))))
+
+(define (feedback:finish row)
+  (let ((n (hash-ref row "total" 0)))
+    (hash-set! row "adopt_rate" (feedback:rate (hash-ref row "adopt" 0) n))
+    (hash-set! row "edit_rate" (feedback:rate (hash-ref row "edit" 0) n))
+    (hash-set! row "dismiss_rate" (feedback:rate (hash-ref row "dismiss" 0) n))
+    row))
+
+(define (feedback:summary pool tenant from to)
+  (db:with pool
+    (lambda (c)
+      (let ((table (hash "llm" (feedback:blank "llm")
+                         "kb" (feedback:blank "kb")
+                         "fallback" (feedback:blank "fallback"))))
+        (for-each
+          (lambda (r)
+            (feedback:bump table (list-ref r 0) (list-ref r 1)))
+          (db:all c
+            "SELECT source, feedback FROM llm_suggestions WHERE tenant_id = $1 AND created_at_ms >= $2 AND created_at_ms <= $3"
+            (list tenant from to)))
+        (for-each
+          (lambda (r)
+            (feedback:bump table "kb" (list-ref r 0)))
+          (db:all c
+            "SELECT COALESCE(f.action, '') FROM kb_recommendations r LEFT JOIN kb_feedback f ON f.tenant_id = r.tenant_id AND f.rec_id = r.id WHERE r.tenant_id = $1 AND r.created_at_ms >= $2 AND r.created_at_ms <= $3"
+            (list tenant from to)))
+        (hash "from" from "to" to
+              "sources" (json-array (map feedback:finish
+                                          (list (hash-ref table "llm")
+                                                (hash-ref table "kb")
+                                                (hash-ref table "fallback")))))))))
+
+(define (feedback:unique-terms text)
+  (let ((seen (hash)))
+    (let loop ((fs (kb:features text)) (acc (list)))
+      (if (null? fs)
+          (reverse acc)
+          (let ((t (hash-ref (car fs) "term" "")))
+            (if (or (string=? t "") (hash-ref seen t #f))
+                (loop (cdr fs) acc)
+                (begin (hash-set! seen t #t)
+                       (loop (cdr fs) (cons t acc)))))))))
+
+(define (feedback:term-table terms)
+  (let ((h (hash)))
+    (for-each (lambda (t) (hash-set! h t #t)) terms)
+    h))
+
+(define (feedback:overlap table terms)
+  (let loop ((ts terms) (n 0))
+    (if (null? ts)
+        n
+        (loop (cdr ts) (if (hash-ref table (car ts) #f) (+ n 1) n)))))
+
+(define (feedback:jaccard a-terms a-table b-terms)
+  (let* ((inter (feedback:overlap a-table b-terms))
+         (union (- (+ (length a-terms) (length b-terms)) inter)))
+    (if (= union 0) 0.0 (/ (exact->inexact inter) union))))
+
+(define (feedback:gap-new text terms)
+  (hash "representative" text
+        "terms" terms
+        "table" (feedback:term-table terms)
+        "count" 1
+        "last_seen_ms" 0
+        "examples" (list text)))
+
+(define (feedback:add-example cluster text)
+  (let ((xs (hash-ref cluster "examples" (list))))
+    (if (or (member? text xs) (>= (length xs) 3))
+        #f
+        (hash-set! cluster "examples" (append xs (list text))))))
+
+(define (feedback:cluster rows threshold)
+  (let loop ((rs rows) (clusters (list)))
+    (if (null? rs)
+        clusters
+        (let* ((r (car rs))
+               (text (string-trim (list-ref r 0)))
+               (at (list-ref r 1))
+               (terms (feedback:unique-terms text)))
+          (if (or (string=? text "") (null? terms))
+              (loop (cdr rs) clusters)
+              (let find ((cs clusters) (acc (list)))
+                (cond
+                  ((null? cs)
+                   (let ((c (feedback:gap-new text terms)))
+                     (hash-set! c "last_seen_ms" at)
+                     (loop (cdr rs) (append clusters (list c)))))
+                  ((>= (feedback:jaccard (hash-ref (car cs) "terms") (hash-ref (car cs) "table") terms)
+                       threshold)
+                   (hash-set! (car cs) "count" (+ (hash-ref (car cs) "count" 0) 1))
+                   (if (> at (hash-ref (car cs) "last_seen_ms" 0))
+                       (hash-set! (car cs) "last_seen_ms" at)
+                       #f)
+                   (feedback:add-example (car cs) text)
+                   (loop (cdr rs) clusters))
+                  (else (find (cdr cs) acc)))))))))
+
+(define (feedback:gap-before? a b)
+  (let ((ca (hash-ref a "count" 0)) (cb (hash-ref b "count" 0)))
+    (or (> ca cb)
+        (and (= ca cb) (> (hash-ref a "last_seen_ms" 0) (hash-ref b "last_seen_ms" 0))))))
+
+(define (feedback:gap-insert gap rows)
+  (cond ((null? rows) (list gap))
+        ((feedback:gap-before? gap (car rows)) (cons gap rows))
+        (else (cons (car rows) (feedback:gap-insert gap (cdr rows))))))
+
+(define (feedback:gap-sort rows)
+  (let loop ((xs rows) (acc (list)))
+    (if (null? xs) acc (loop (cdr xs) (feedback:gap-insert (car xs) acc)))))
+
+(define (feedback:gaps pool tenant limit)
+  (let ((threshold (/ (env-num "CS_KB_GAP_SIM_MILLI" 280) 1000.0)))
+    (db:with pool
+      (lambda (c)
+        (let* ((rows (db:all c
+                       "SELECT query_text, created_at_ms FROM kb_miss_log WHERE tenant_id = $1 ORDER BY created_at_ms DESC, id DESC LIMIT 500"
+                       (list tenant)))
+               (clusters (feedback:gap-sort (feedback:cluster rows threshold)))
+               (n (if (and (number? limit) (> limit 0)) (as-int limit) 20)))
+          (json-array
+            (map (lambda (c)
+                   (hash "representative" (hash-ref c "representative")
+                         "count" (hash-ref c "count")
+                         "examples" (json-array (hash-ref c "examples"))
+                         "last_seen_ms" (hash-ref c "last_seen_ms")
+                         "terms" (json-array (take-n (hash-ref c "terms") 4))))
+                 (take-n clusters n))))))))
+
+(define (take-n xs n)
+  (let loop ((ys xs) (i 0) (acc (list)))
+    (if (or (null? ys) (>= i n))
+        (reverse acc)
+        (loop (cdr ys) (+ i 1) (cons (car ys) acc)))))

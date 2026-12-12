@@ -243,7 +243,9 @@
           (if (not (and (number? n) (> n 0)))
               (json-out 400 (hash "error" "缺少 rec_id"))
               (let ((result (kb:feedback! *kb-pool* (hash-ref req "tenant") (as-int n)
-                                          (if (string? action) action ""))))
+                                          (if (string? action) action "")
+                                          (let ((ft (hash-ref obj "final_text" "")))
+                                            (if (string? ft) ft "")))))
                 (if (= (car result) 200)
                     (begin
                       (live:push! *kb-pool* (hash-ref req "tenant") (hash-ref (cdr result) "call_id"))

@@ -2,6 +2,7 @@
 ; 稀疏路是中文 BM25，稠密路用 pgvector 的 <=> 。两路用 RRF 融合。
 ; embedding 列不固定维度。只和当前查询向量同维的行参与 <=> 。
 (require "aura-pg/client" all:)
+(require "std/hash" all:)
 (require "lib/db")
 (require "lib/util")
 (require "lib/kb/text")
@@ -100,9 +101,11 @@
         (if (null? docs)
             (list)
             (map public-hit
-                 (kb:fuse (kb:bm25-rank query docs k)
-                          (vector-hits c tenant (embed:text query) k)
-                          k))))))
+                 (apply-feedback-rank
+                   c tenant
+                   (kb:fuse (kb:bm25-rank query docs k)
+                            (vector-hits c tenant (embed:text query) k)
+                            k)))))))
 
 (define (kb:search pool tenant query top-k)
   (let* ((t0 (current-time-ms))
@@ -126,12 +129,72 @@
           seg
           (as-int (current-time-ms)))))
 
+(define (kb:miss-threshold)
+  (/ (env-num "CS_KB_MISS_SCORE_MILLI" 35) 1000.0))
+
+(define (kb:log-miss! c tenant call seg text hits)
+  (let ((top (if (pair? hits) (hash-ref (car hits) "score" 0) 0)))
+    (if (< top (kb:miss-threshold))
+        (db:exec c
+          "INSERT INTO kb_miss_log (tenant_id, call_id, segment_index, query_text, top_score, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6)"
+          (list tenant call seg text top (as-int (current-time-ms))))
+        #f)))
+
+(define (feedback-key doc idx)
+  (string-append doc "#" (number->string (as-int idx))))
+
+(define (feedback-stats c tenant)
+  (let loop ((rows (db:all c
+                    "SELECT r.doc_id, r.chunk_index, SUM(CASE WHEN f.action = 'adopt' THEN 1 WHEN f.action = 'dismiss' THEN -1 ELSE 0 END), count(*) FROM kb_recommendations r JOIN kb_feedback f ON f.tenant_id = r.tenant_id AND f.rec_id = r.id WHERE r.tenant_id = $1 GROUP BY r.doc_id, r.chunk_index"
+                    (list tenant)))
+             (table (hash)))
+    (if (null? rows)
+        table
+        (begin
+          (hash-set! table
+                     (feedback-key (list-ref (car rows) 0) (list-ref (car rows) 1))
+                     (list (num-or (list-ref (car rows) 2)) (max 1 (num-or (list-ref (car rows) 3)))))
+          (loop (cdr rows) table)))))
+
+(define (feedback-prior hit stats)
+  (let ((row (hash-ref stats (feedback-key (hash-ref hit "doc_id" "") (hash-ref hit "chunk_index" 0)) #f)))
+    (if (not row)
+        0.0
+        (* 0.10 (/ (exact->inexact (car row)) (cadr row))))))
+
+(define (prior-before? a b)
+  (let ((sa (hash-ref a "score" 0)) (sb (hash-ref b "score" 0)))
+    (or (> sa sb)
+        (and (= sa sb)
+             (string<? (feedback-key (hash-ref a "doc_id" "") (hash-ref a "chunk_index" 0))
+                       (feedback-key (hash-ref b "doc_id" "") (hash-ref b "chunk_index" 0)))))))
+
+(define (prior-insert hit rows)
+  (cond ((null? rows) (list hit))
+        ((prior-before? hit (car rows)) (cons hit rows))
+        (else (cons (car rows) (prior-insert hit (cdr rows))))))
+
+(define (apply-feedback-rank c tenant hits)
+  (if (or (not (pair? hits)) (string=? (env-str "CS_KB_FEEDBACK_RANK" "1") "0"))
+      hits
+      (let ((stats (feedback-stats c tenant)))
+        (if (= 0 (hash-length stats))
+            hits
+            (let loop ((hs hits) (acc (list)))
+              (if (null? hs)
+                  acc
+                  (let ((h (car hs)))
+                    (hash-set! h "score" (* (hash-ref h "score" 0)
+                                           (+ 1.0 (feedback-prior h stats))))
+                    (loop (cdr hs) (prior-insert h acc)))))))))
+
 (define (kb:on-customer-final! pool tenant call seg text)
   (db:with pool
     (lambda (c)
       (db:transaction c
         (lambda ()
           (let ((hits (kb:rank-conn c tenant text kb:live-k)))
+            (kb:log-miss! c tenant call seg text hits)
             (let loop ((hs hits))
               (if (null? hs)
                   #t
@@ -368,20 +431,28 @@
       (db:inserted?
         (db:exec c "DELETE FROM kb_docs WHERE tenant_id = $1 AND doc_id = $2" (list tenant doc-id))))))
 
-(define (kb:feedback! pool tenant rec-id action)
-  (if (not (or (string=? action "adopt") (string=? action "dismiss")))
-      (cons 400 "action 只能是 adopt 或 dismiss")
-      (db:with pool
-        (lambda (c)
-          (let ((row (db:one c
-                       "SELECT id, call_id FROM kb_recommendations WHERE id = $1 AND tenant_id = $2"
-                       (list rec-id tenant))))
-            (if (not row)
-                (cons 404 "没有这条推荐")
-                (begin
-                  (db:exec c
-                    "INSERT INTO kb_feedback (tenant_id, rec_id, action, created_at_ms) VALUES ($1, $2, $3, $4) ON CONFLICT (tenant_id, rec_id) DO UPDATE SET action = EXCLUDED.action, created_at_ms = EXCLUDED.created_at_ms"
-                    (list tenant rec-id action (as-int (current-time-ms))))
-                  (cons 200 (hash "id" (num-or (list-ref row 0))
-                                  "call_id" (text-or (list-ref row 1))
-                                  "action" action)))))))))
+(define (kb:feedback! pool tenant rec-id action final-text)
+  (if (not (or (string=? action "adopt") (string=? action "edit") (string=? action "dismiss")))
+      (cons 400 "action 只能是 adopt、edit 或 dismiss")
+      (if (and (string=? action "edit")
+               (or (not (string? final-text))
+                   (string=? (string-trim final-text) "")
+                   (> (string-length final-text) 4000)))
+          (cons 400 "edit 需要 final_text")
+          (db:with pool
+            (lambda (c)
+              (let ((row (db:one c
+                           "SELECT id, call_id FROM kb_recommendations WHERE id = $1 AND tenant_id = $2"
+                           (list rec-id tenant))))
+                (if (not row)
+                    (cons 404 "没有这条推荐")
+                    (begin
+                      (db:exec c
+                        "INSERT INTO kb_feedback (tenant_id, rec_id, action, final_text, created_at_ms) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id, rec_id) DO UPDATE SET action = EXCLUDED.action, final_text = EXCLUDED.final_text, created_at_ms = EXCLUDED.created_at_ms"
+                        (list tenant rec-id action
+                              (if (string=? action "edit") (string-trim final-text) "")
+                              (as-int (current-time-ms))))
+                      (cons 200 (hash "id" (num-or (list-ref row 0))
+                                      "call_id" (text-or (list-ref row 1))
+                                      "action" action
+                                      "final_text" (if (string=? action "edit") (string-trim final-text) "")))))))))))

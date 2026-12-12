@@ -166,6 +166,14 @@ AURA_ARENA_MOVING_COMPACT=0 aura test --preset prod --grant mutate:rebind,networ
 
 每次保存写入 `kb_doc_versions` 快照（`chunks_json` 保留当次分块）。回滚不删除历史：它按目标版本的正文和分块重新嵌入，生成新的当前版本，因此审计链完整。`kb_docs.version` 是当前版本，`updated_by` 记录最后一次编辑令牌的 agent。版本表与文档、分块一样启用 `ENABLE + FORCE ROW LEVEL SECURITY`。
 
+### 反馈闭环与知识缺口
+
+话术反馈支持 `adopt` / `edit` / `dismiss`；`edit` 保存 `final_text` 与 `feedback_at_ms`，旧 `adopt`/`dismiss` 行为不变。知识推荐反馈同样支持 `edit`（写 `kb_feedback.final_text`），用于后续归纳修订候选。`GET /api/v1/feedback/summary?from=&to=` 汇总 llm、fallback、kb 三个来源的采纳/改写/忽略/未反馈数与百分比；数字直接来自 `llm_suggestions` 与 `kb_recommendations/kb_feedback`，跨租户由 RLS 隔离。
+
+客户 final 片段检索为空或最高融合分低于 `CS_KB_MISS_SCORE_MILLI`（默认 35，即 0.035）时写入 `kb_miss_log`。`GET /api/v1/kb/gaps` 取最近 500 条，用 `lib/kb/text` 的中文二字组特征做 Jaccard 贪心聚类（阈值 `CS_KB_GAP_SIM_MILLI`，默认 280）；返回代表问句、出现次数、示例和最近时间。管理抽屉「反馈与缺口」页可一键「补知识」，把缺口问题带入 FAQ 导入编辑器。
+
+排序在 RRF 融合分上叠加有上限的反馈先验：分块历史 `adopt-dismiss` 差值 / 反馈数 × 10%，`CS_KB_FEEDBACK_RANK=0` 可关闭，默认开启。60 篇合成文档、40 条口语查询的 `scripts/eval-kb-onnx.sh` 实测（开启 vs 关闭）：local-hash Recall@1/3/5 = 0.750/0.875/0.975、MRR@5 = 0.831；ONNX 512 维 = 0.925/0.975/0.975、MRR@5 = 0.950。两次运行完全一致，空召回均为 0。
+
 ### 可选 Kafka 事件总线
 
 Kafka 默认完全关闭:未设置 `CS_KAFKA_BROKERS` 时不加载原生客户端,现有 HTTP + PG19 路径和全部离线测试不受影响。配置后:
@@ -267,7 +275,9 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `POST` | `/api/v1/kb/search` | `{query, top_k?}`，手动试双路检索 |
 | `GET` | `/api/v1/sessions/:call_id/recommendations` | 本通话已经推过的推荐 |
 | `POST` | `/api/v1/recommendations/:rec_id/feedback` | `{action: "adopt" 或 "dismiss"}` |
-| `POST` | `/api/v1/llm/suggestions/:id/feedback` | LLM 话术采纳/忽略反馈 |
+| `POST` | `/api/v1/llm/suggestions/:id/feedback` | `{action:"adopt"\|"edit"\|"dismiss", final_text?}`；`edit` 必须带改写后的 `final_text` |
+| `GET` | `/api/v1/feedback/summary` | `?from&to`（毫秒）；按 llm/fallback/kb 统计采纳、改写、忽略、未反馈与比率；admin |
+| `GET` | `/api/v1/kb/gaps` | `?limit`；按中文二字组聚类 `kb_miss_log` 的高频缺口；admin |
 | `GET` | `/api/v1/evo/metrics` | 本租户采纳率。查询参数 `template_id` 按模板键过滤 |
 | `GET` | `/api/v1/evo/proposals` | 本租户演进提案 |
 | `POST` | `/api/v1/evo/proposals/generate` | 从坐席修改样本生成提案并离线回放。可选 `sensitive_word` |

@@ -178,6 +178,7 @@
   <div class="drawer-nav" id="drawer-nav">
     <button class="on" data-view="connection" type="button">连接与词库</button>
     <button data-view="knowledge" type="button">知识库</button>
+    <button data-view="feedback" type="button">反馈与缺口</button>
     <button data-view="search" type="button">检索测试</button>
     <button data-view="evo" type="button">演进</button>
   </div>
@@ -249,6 +250,28 @@
         <div id="kb-version-list"></div>
       </div>
       <div class="muted" id="kb-msg"></div>
+    </div>
+
+    <div class="drawer-view" data-view="feedback" hidden>
+      <div class="group">
+        <h3>话术与知识反馈</h3>
+        <div class="row">
+          <select id="feedback-days" style="flex:1">
+            <option value="7">近 7 天</option>
+            <option value="30" selected>近 30 天</option>
+            <option value="90">近 90 天</option>
+          </select>
+          <button class="btn small" id="feedback-refresh" type="button">刷新</button>
+        </div>
+        <div id="feedback-cards" style="margin-top:8px"></div>
+        <div id="feedback-summary"></div>
+        <div class="muted" id="feedback-msg"></div>
+      </div>
+      <div class="group">
+        <h3>知识缺口</h3>
+        <div class="muted">空召回或最高融合分低于阈值时记录客户原句，按中文二字组聚类。</div>
+        <div id="kb-gaps" style="margin-top:8px"></div>
+      </div>
     </div>
 
     <div class="drawer-view" data-view="search" hidden>
@@ -422,6 +445,8 @@
       const n = $(id);
       if (n) n.disabled = !admin;
     });
+    const fb = $("feedback-refresh");
+    if (fb) fb.disabled = !admin;
   }
 
   async function loadMe() {
@@ -925,6 +950,77 @@
     document.querySelectorAll(".drawer-view").forEach((v) => { v.hidden = v.dataset.view !== name; });
     if (name === "evo") loadEvo();
     if (name === "knowledge") loadKnowledgeDocs();
+    if (name === "feedback") loadFeedback();
+  }
+
+  // ---------- 反馈与缺口 ----------
+  function feedbackSourceName(src) {
+    if (src === "llm") return "LLM 话术";
+    if (src === "fallback") return "本地兜底";
+    if (src === "kb") return "知识推荐";
+    return src || "未知";
+  }
+  function renderFeedback(sum, gaps) {
+    const cards = $("feedback-cards");
+    cards.textContent = "";
+    const sources = sum.sources || [];
+    sources.forEach((row) => {
+      const card = el("div", "group");
+      card.style.marginBottom = "8px";
+      card.appendChild(el("b", "", feedbackSourceName(row.source) + " · " + row.total + " 条"));
+      const line = el("div", "muted");
+      line.textContent = "采纳 " + row.adopt_rate + "% · 改写 " + row.edit_rate + "% · 忽略 " + row.dismiss_rate + "% · 未反馈 " + row.none;
+      card.appendChild(line);
+      cards.appendChild(card);
+    });
+    const tableBox = $("feedback-summary");
+    tableBox.textContent = "";
+    const table = el("table", "evo");
+    const head = document.createElement("tr");
+    ["来源", "总数", "采纳", "改写", "忽略", "未反馈", "采纳率", "改写率"].forEach((x) => head.appendChild(el("th", "", x)));
+    table.appendChild(head);
+    sources.forEach((row) => {
+      const tr = document.createElement("tr");
+      [feedbackSourceName(row.source), row.total, row.adopt, row.edit, row.dismiss, row.none,
+       row.adopt_rate + "%", row.edit_rate + "%"].forEach((v) => tr.appendChild(el("td", "", v)));
+      table.appendChild(tr);
+    });
+    tableBox.appendChild(table);
+    const gapBox = $("kb-gaps");
+    gapBox.textContent = "";
+    if (!gaps.length) {
+      gapBox.appendChild(el("div", "empty", "当前没有知识缺口"));
+      return;
+    }
+    gaps.forEach((gap) => {
+      const item = el("div", "doc-item");
+      item.appendChild(el("b", "", gap.representative));
+      const meta = el("div", "muted");
+      meta.textContent = "出现 " + gap.count + " 次 · 最近 " + fmtTime(gap.last_seen_ms) + " · 字段 " + (gap.terms || []).join("/");
+      item.appendChild(meta);
+      const ex = el("div", "muted", (gap.examples || []).join("；"));
+      item.appendChild(ex);
+      const b = el("button", "btn small", "补知识");
+      b.type = "button";
+      b.addEventListener("click", () => prefillKnowledge(gap.representative, ""));
+      item.appendChild(b);
+      gapBox.appendChild(item);
+    });
+  }
+  async function loadFeedback() {
+    const days = Number($("feedback-days").value || 30);
+    const to = Date.now();
+    const from = to - days * 86400000;
+    const [sum, gaps] = await Promise.all([
+      api("GET", "/api/v1/feedback/summary?from=" + from + "&to=" + to),
+      api("GET", "/api/v1/kb/gaps?limit=20")
+    ]);
+    if (!sum.ok) {
+      setText("feedback-msg", (sum.data && sum.data.error) || "反馈汇总读取失败（需要 admin）");
+      return;
+    }
+    setText("feedback-msg", "统计范围 " + Math.round((to - from) / 86400000) + " 天");
+    renderFeedback(sum.data, gaps.ok ? (gaps.data.gaps || []) : []);
   }
 
   // ---------- 知识库运营 ----------
@@ -1255,6 +1351,8 @@
   $("kb-save").addEventListener("click", saveKnowledgeDoc);
   $("kb-versions").addEventListener("click", () => { if (ui.kbDoc) loadKbVersions(ui.kbDoc.doc_id); });
   $("kb-doc-filter").addEventListener("input", renderKnowledgeDocs);
+  $("feedback-refresh").addEventListener("click", loadFeedback);
+  $("feedback-days").addEventListener("change", loadFeedback);
   $("kb-format").addEventListener("change", () => { ui.kbPreviewStamp = ""; $("kb-ingest").disabled = true; });
   $("kb-drop").addEventListener("click", () => $("kb-file").click());
   $("kb-file").addEventListener("change", () => handleKnowledgeFile($("kb-file").files[0]));
