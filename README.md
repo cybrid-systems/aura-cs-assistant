@@ -200,6 +200,25 @@ AURA_ARENA_MOVING_COMPACT=0 aura test --preset prod --grant mutate:rebind,networ
 
 `LLM_PRICE_PER_CALL_CNY` 可选；设置后看板按 `llm 调用数 × 单价` 显示估算成本，未设置只显示调用次数并提示。管理抽屉「运营看板」用原生 SVG/CSS 画告警/风险/LLM 分布，不引图表库、零外部 CDN。
 
+### 浏览器回归
+
+`scripts/browser-e2e/run.sh` 用 Playwright/Chromium 跑真实坐席生命周期。工具链只是开发/测试依赖（`scripts/browser-e2e/package.json`），不进入运行时，也不影响页面零外部 CDN。
+
+```sh
+AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=... \
+  CS_E2E_PORT=18096 scripts/browser-e2e/run.sh
+```
+
+一条命令会：需要时用 `scripts/dev-up.sh` 在临时端口拉起服务并灌合成数据 → 打开页面 → 会话列表 → 实时转写/告警 → 展开知识溯源 → `Enter` 采纳 → `E` 改写采纳 → `X` 忽略 → 主管风险/提示/升级/质检 → 补必填/结束/确认工单 → 质检报告 → 知识导入/编辑/回滚 → 运营看板。每步打印耗时；同时检查浏览器 console 与后端接口状态。失败时在 `.browser-e2e/<时间>/` 保存 `failure-*.png` 与 `trace-admin.zip`，不提交。
+
+### 演示剧本
+
+```sh
+AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=... sim/demo.sh
+```
+
+`sim/demo.sh` 启动（或复用）服务，按时序回放一通 `call-demo-live` 合成通话，依次打印接入、转写/告警、知识召回/建议采纳、工单补全与确认、质检复盘、主管风险与租户指标。默认 18088 端口；`CS_BASE`/`CS_TOKEN` 可指向已有服务，`CS_DEMO_PORT`/`CS_DEMO_DB` 可改端口和库。演示结束服务保留，`scripts/dev-up.sh --stop` 停止。
+
 ### 可选 Kafka 事件总线
 
 Kafka 默认完全关闭:未设置 `CS_KAFKA_BROKERS` 时不加载原生客户端,现有 HTTP + PG19 路径和全部离线测试不受影响。配置后:

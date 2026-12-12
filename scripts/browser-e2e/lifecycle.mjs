@@ -1,0 +1,214 @@
+import { chromium } from 'playwright';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const BASE = process.env.CS_BASE || 'http://127.0.0.1:18096';
+const TOKEN = process.env.CS_TOKEN || 'dev-token';
+const SUP = process.env.CS_SUP_TOKEN || 'sup-token';
+const ART = process.env.BROWSER_E2E_ARTIFACTS || '.browser-e2e';
+fs.mkdirSync(ART, { recursive: true });
+const CALL = 'call-dev-001';
+
+async function api(method, p, body, token = TOKEN) {
+  const res = await fetch(BASE + p, {
+    method,
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+
+const browser = await chromium.launch();
+const adminContext = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+await adminContext.tracing.start({ screenshots: true, snapshots: true });
+await adminContext.addInitScript((t) => sessionStorage.setItem('cs-token', t), TOKEN);
+const page = await adminContext.newPage();
+const errors = [];
+page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+page.on('pageerror', (e) => errors.push(String(e)));
+let stepNo = 0;
+let failed = false;
+
+async function step(name, fn) {
+  stepNo += 1;
+  const t0 = Date.now();
+  try {
+    await fn();
+    console.log(`✓ ${name} (${Date.now() - t0} ms)`);
+  } catch (err) {
+    failed = true;
+    try { await page.screenshot({ path: path.join(ART, `failure-${stepNo}.png`), fullPage: true }); } catch (e) {}
+    await adminContext.tracing.stop({ path: path.join(ART, 'trace-admin.zip') }).catch(() => {});
+    console.error(`✗ ${name} (${Date.now() - t0} ms)`);
+    throw err;
+  }
+}
+
+const supContext = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+await supContext.addInitScript((t) => sessionStorage.setItem('cs-token', t), SUP);
+const supPage = await supContext.newPage();
+supPage.on('console', (m) => { if (m.type() === 'error') errors.push('sup: ' + m.text()); });
+supPage.on('pageerror', (e) => errors.push('sup: ' + String(e)));
+
+try {
+  await step('打开工作台并看到会话列表', async () => {
+    await page.goto(BASE + '/', { waitUntil: 'networkidle' });
+    await page.waitForSelector(`.session[data-call="${CALL}"]`);
+    assert.equal(await page.$$eval('.session .cid', (ns, call) => ns.map((n) => n.textContent).includes(call), CALL), true);
+  });
+
+  await step('进入通话：转写、告警、当前建议', async () => {
+    await page.click(`.session[data-call="${CALL}"]`);
+    await page.waitForSelector('.line.alert-seg');
+    await page.waitForSelector('#llm-suggestions .suggest.primary');
+    assert.equal(await page.$$eval('.line', (ns) => ns.length > 1), true);
+  });
+
+  await step('展开建议知识溯源卡片', async () => {
+    const primary = page.locator('#llm-suggestions .suggest.primary');
+    const evidence = primary.locator('button', { hasText: '依据' });
+    await evidence.click();
+    await primary.locator('.ref').first().waitFor();
+    const text = await primary.locator('.ref').first().textContent();
+    assert.ok(text.includes('退款') || text.length > 5);
+  });
+
+  await step('键盘 Enter 采纳', async () => {
+    await page.click('#llm-suggestions .suggest.primary .body');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(600);
+    const snap = await api('GET', `/api/v1/sessions/${CALL}`);
+    assert.ok((snap.data.suggestions || []).some((s) => s.feedback === 'adopt'));
+  });
+
+  await step('键盘 E 改写后采纳', async () => {
+    await page.keyboard.press('e');
+    await page.waitForSelector('.edit-box textarea');
+    await page.fill('.edit-box textarea', '先核对订单；退款审核通过后 1-3 个工作日原路退回。');
+    await page.click('.edit-box .btn');
+    await page.waitForTimeout(700);
+    const snap = await api('GET', `/api/v1/sessions/${CALL}`);
+    assert.ok((snap.data.suggestions || []).some((s) => s.feedback === 'edit' && s.final_text.includes('1-3')));
+  });
+
+  await step('新客户句实时到达并键盘 X 忽略', async () => {
+    const now = Date.now();
+    await api('POST', `/api/v1/sessions/${CALL}/segments`, {
+      segment_index: 20, speaker: 'customer', text: '我还是不满意，要投诉到媒体。',
+      start_ms: now, end_ms: now + 1000, is_final: true
+    });
+    await page.waitForTimeout(900);
+    await page.keyboard.press('x');
+    await page.waitForTimeout(700);
+    const snap = await api('GET', `/api/v1/sessions/${CALL}`);
+    assert.ok((snap.data.suggestions || []).some((s) => s.feedback === 'dismiss'));
+  });
+
+  await step('主管台：风险事件、提示、升级与质检', async () => {
+    await api('POST', '/api/v1/risk/rules', {
+      rule_key: 'agent_timeout', kind: 'agent_timeout', threshold: 0, level: 'important', enabled: true
+    });
+    await api('POST', '/api/v1/sessions', { call_id: 'call-browser-active', agent_id: 'agent', started_at_ms: Date.now() });
+    const now = Date.now();
+    await api('POST', '/api/v1/sessions/call-browser-active/segments', {
+      segment_index: 0, speaker: 'customer', text: '我要投诉，请马上处理',
+      start_ms: now, end_ms: now + 1000, is_final: true
+    });
+    await supPage.goto(BASE + '/', { waitUntil: 'networkidle' });
+    await supPage.click('#open-drawer');
+    await supPage.click('#drawer-nav button[data-view="supervisor"]');
+    await supPage.waitForSelector('#supervisor-sessions .risk-card');
+    await supPage.waitForSelector('#risk-events .risk-card');
+    await supPage.waitForSelector('#qa-reports .risk-card');
+    const prompts = ['请先安抚客户，再升级处理。', 'sup', '浏览器回归：客户要求主管介入'];
+    supPage.on('dialog', async (d) => { await d.accept(prompts.shift() || ''); });
+    const card = supPage.locator('#supervisor-sessions .risk-card').filter({ hasText: CALL }).first();
+    await card.getByRole('button', { name: '发送提示' }).click();
+    await supPage.waitForTimeout(400);
+    const esc = await api('POST', `/api/v1/tickets/${CALL}/escalate`, { to_agent: 'sup', reason: '浏览器回归升级' }, SUP);
+    assert.equal(esc.status, 200);
+    const reports = await api('GET', '/api/v1/qa/reports', undefined, SUP);
+    assert.ok((reports.data.reports || []).length >= 1);
+    await supPage.screenshot({ path: path.join(ART, 'supervisor.png'), fullPage: true });
+  });
+
+  await step('主管提示横幅到达坐席页', async () => {
+    await page.waitForSelector('#coach-banner:not([hidden])', { timeout: 5000 });
+    const text = await page.$eval('#coach-text', (n) => n.textContent);
+    assert.ok(text.includes('安抚'));
+  });
+
+  await step('补必填 → 结束通话 → 确认工单', async () => {
+    const t = await api('GET', `/api/v1/tickets/${CALL}`);
+    for (const key of t.data.missing_required || []) {
+      const field = (t.data.fields || []).find((f) => f.field_key === key);
+      const value = field && (field.enum_values || []).length ? field.enum_values[0] : '浏览器回归';
+      const r = await api('POST', `/api/v1/tickets/${CALL}/fields`, { field_key: key, value });
+      assert.equal(r.status, 200, `ticket field ${key}`);
+    }
+    const ended = await api('POST', `/api/v1/sessions/${CALL}/end`, { ended_at_ms: Date.now() });
+    assert.equal(ended.status, 200);
+    await page.waitForFunction(() => document.querySelector('#call-state').textContent.includes('已结束'), { timeout: 5000 });
+    for (let i = 0; i < 20; i += 1) {
+      const t2 = await api('GET', `/api/v1/tickets/${CALL}`);
+      if (t2.data.state === 'ready') break;
+      await page.waitForTimeout(150);
+    }
+    await page.getByRole('button', { name: '确认工单' }).click();
+    await page.waitForTimeout(800);
+    const done = await api('GET', `/api/v1/tickets/${CALL}`);
+    assert.equal(done.data.state, 'confirmed');
+  });
+
+  await step('通话结束后生成质检报告', async () => {
+    const report = await api('GET', `/api/v1/qa/reports/${CALL}`, undefined, SUP);
+    assert.equal(report.status, 200);
+    assert.equal((report.data.items || []).length, 4);
+    assert.ok(report.data.score >= 0 && report.data.score <= 100);
+  });
+
+  await step('知识库导入 → 编辑 → 回滚', async () => {
+    await page.click('#open-drawer');
+    await page.click('#drawer-nav button[data-view="knowledge"]');
+    await page.fill('#kb-import-text', '# 浏览器回归知识\n\n## 说明\n\n这条知识由浏览器回归写入，用于验证导入、编辑与回滚。');
+    await page.fill('#kb-import-title', '浏览器回归知识');
+    await page.click('#kb-preview');
+    await page.waitForSelector('#kb-import-preview .preview-item');
+    await page.click('#kb-ingest');
+    await page.waitForFunction(() => [...document.querySelectorAll('#kb-doc-list .doc-item')].some((n) => n.textContent.includes('浏览器回归知识')));
+    await page.click('#kb-doc-list .doc-item:has-text("浏览器回归知识")');
+    await page.waitForSelector('#kb-editor:not([hidden])');
+    await page.fill('#kb-edit-content', '浏览器回归编辑后的正文。');
+    await page.click('#kb-save');
+    await page.waitForSelector('#kb-version-list .version-row:has-text("v2")');
+    await page.click('#kb-version-list .version-row:has-text("v1") button');
+    await page.waitForSelector('#kb-version-list .version-row:has-text("v3")');
+    assert.ok((await page.$eval('#kb-edit-content', (n) => n.value)).includes('浏览器回归写入'));
+  });
+
+  await step('运营看板渲染', async () => {
+    await page.click('#drawer-nav button[data-view="ops"]');
+    await page.waitForSelector('#ops-cards .chip');
+    await page.waitForSelector('#ops-chart rect');
+    await page.screenshot({ path: path.join(ART, 'ops.png'), fullPage: true });
+    assert.ok((await page.$$eval('#ops-chart rect', (ns) => ns.length)) >= 5);
+  });
+
+  await step('无浏览器 console 错误', async () => {
+    assert.deepEqual(errors, []);
+  });
+
+  await adminContext.tracing.stop();
+  console.log(`browser-e2e: ok · artifacts ${ART}`);
+} catch (err) {
+  if (!failed) {
+    try { await adminContext.tracing.stop({ path: path.join(ART, 'trace-admin.zip') }); } catch (e) {}
+  }
+  console.error('browser-e2e: FAILED');
+  console.error(err && err.stack ? err.stack : err);
+  process.exitCode = 1;
+} finally {
+  await browser.close();
+}
