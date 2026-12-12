@@ -343,7 +343,7 @@
     rls-tables))
 
 (define (db:open cfg)
-  (pg-pool-open 8
+  (pg-pool-open 16
     (lambda ()
       (pg-connect (hash-ref cfg "pg-host")
                   (hash-ref cfg "pg-port")
@@ -404,6 +404,19 @@
           (db:exec c
             "SELECT set_config('app.tenant_id', $1, true), set_config('app.admin', '0', true)"
             (list (string-append tenant "")))
+          (proc c))))))
+
+; Admin work that must not depend on the process-global *ctx-admin* flag:
+; every statement sets app.admin explicitly inside its own transaction.
+(define (db:with-admin-fixed pool proc)
+  (pg-with-connection pool
+    (lambda (c)
+      (db:ensure-clean! c)
+      (db:transaction c
+        (lambda ()
+          (db:exec c
+            "SELECT set_config('app.tenant_id', '', true), set_config('app.admin', '1', true)"
+            (list))
           (proc c))))))
 
 (define (db:apply-context! c)

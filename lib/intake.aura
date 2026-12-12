@@ -71,7 +71,7 @@
                             acc))))))))
 
 (define (intake:start pool tenant call agent t0)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (let ((row (db:transaction c
                    (lambda ()
@@ -93,7 +93,7 @@
         row))))
 
 (define (intake:end pool tenant call ended)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (db:transaction c
         (lambda ()
@@ -109,7 +109,7 @@
                 #f)))))))
 
 (define (intake:segment pool tenant call seg speaker text start-ms end-ms final?)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (db:transaction c
         (lambda ()
@@ -134,7 +134,7 @@
                         (hash "status" "stored" "alerts" (json-array alerts))))))))))))
 
 (define (intake:live pool tenant call after-seg after-alert)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (let ((sess (db:one c
                     "SELECT state, started_at_ms, ended_at_ms FROM call_sessions WHERE tenant_id = $1 AND call_id = $2"
@@ -173,7 +173,7 @@
 ; 会话列表按租户由 RLS + 显式 tenant_id 双重限制；mine=1 再按 token 的 agent 过滤。
 (define (intake:sessions pool tenant state mine agent limit)
   (let ((by-state (or (string=? state "active") (string=? state "closed"))))
-    (db:with pool
+    (db:with-tenant-fixed pool tenant
       (lambda (c)
         (db:all c
           (string-append
@@ -191,11 +191,11 @@
                 (else (list tenant))))))))
 
 (define (intake:rules pool tenant)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (hash "rules" (json-array (map rule->hash (db:rules-for c tenant)))))))
 
 (define (intake:audit pool tenant)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (hash "audit" (json-array (map audit->hash (db:audit-for c tenant)))))))

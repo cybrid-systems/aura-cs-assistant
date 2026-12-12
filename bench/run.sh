@@ -83,3 +83,8 @@ env -u AURA_SANDBOX CS_SERVER_PID="$SERVER_PID" CS_BENCH_HTTP_PORT="$CS_HTTP_POR
 curl -fsS --max-time 10 "http://127.0.0.1:$CS_HTTP_PORT/api/v1/metrics" > bench/out/metrics-after.txt || true
 curl -fsS --max-time 5 "http://127.0.0.1:$CS_HTTP_PORT/api/v1/readyz" > bench/out/readyz-after.json || true
 python3 bench/report.py bench/out/last.txt --mode "$MODE"
+# 性能回归门槛：标准模式必须过 HTTP/WS/RSS/检索/会话/线程门槛。
+# BENCH_GATE=0 只用于定位问题，不能作为合入依据。
+if [ "$MODE" = "standard" ] && [ "${BENCH_GATE:-1}" != "0" ]; then
+  python3 bench/gate.py bench/out/summary.json --label "$MODE"
+fi

@@ -26,12 +26,12 @@
        (member? (hash-ref h "urgency" "") (list "low" "normal" "high" "urgent"))))
 
 (define (llm:ticket-summary pool tenant call)
-  (let* ((text (db:with pool
+  (let* ((text (db:with-tenant-fixed pool tenant
                  (lambda (c)
                    (let loop ((rs (db:all c "SELECT speaker, body FROM transcript_segments WHERE tenant_id=$1 AND call_id=$2 ORDER BY segment_index" (list tenant call))) (acc ""))
                      (if (null? rs) acc
                          (loop (cdr rs) (string-append acc (list-ref (car rs) 0) ": " (list-ref (car rs) 1) "\n")))))))
-         (ticket (try (db:with pool (lambda (c) (ticket:present c tenant call))) (catch (e) #f)))
+         (ticket (try (db:with-tenant-fixed pool tenant (lambda (c) (ticket:present c tenant call))) (catch (e) #f)))
          (system "你是中文客服工单摘要器。只输出一个JSON对象,字段: category, issue, actions_done, follow_up, urgency; urgency只能是 low/normal/high/urgent。不要输出markdown。")
          (user (string-append "通话记录:\n" (if (string? text) text "") "\n已有工单:\n"
                               (if (hash? ticket) (json-encode ticket) "") "\n输出JSON:"))

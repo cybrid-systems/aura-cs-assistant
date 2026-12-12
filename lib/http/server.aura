@@ -412,10 +412,26 @@
     (if (supervisor-ws-path? path)
         (if (member? (role-of req) (list "supervisor" "admin"))
             (begin
-              (let ((sub (hub:subscribe! tenant "*supervisor*" (lambda (text) (ws:send! conn text)))))
-                (hash-set! conn "sub" sub))
-              (let ((snap (risk:supervisor-snapshot *pool* tenant)))
-                (ws:send! conn (json-encode snap)))
+              ; Subscribe first, but hold hub frames until the snapshot is on
+              ; the wire. Building the snapshot runs risk:scan!, which itself
+              ; publishes risk events; without the hold a risk frame can beat
+              ; the snapshot and clients that read one frame see the wrong
+              ; first message.
+              (let ((pending (list)) (ready #f))
+                (let ((sub (hub:subscribe!
+                             tenant "*supervisor*"
+                             (lambda (text)
+                               (if ready
+                                   (ws:send! conn text)
+                                   (begin (set! pending (cons text pending)) #t))))))
+                  (hash-set! conn "sub" sub))
+                (let ((snap (risk:supervisor-snapshot *pool* tenant)))
+                  (ws:send! conn (json-encode snap)))
+                (set! ready #t)
+                (let loop ((ps (reverse pending)))
+                  (if (null? ps)
+                      #t
+                      (begin (ws:send! conn (car ps)) (loop (cdr ps))))))
               (metrics:inc! "ws_snapshot_ok_total"))
             (begin
               (ws:send! conn (json-encode (hash "type" "error" "error" "forbidden")))

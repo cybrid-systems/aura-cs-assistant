@@ -8,3 +8,6 @@ bench/out/
 .dev/
 .browser-e2e/
 scripts/browser-e2e/node_modules/
+
+__pycache__/
+*.pyc

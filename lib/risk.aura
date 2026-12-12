@@ -19,7 +19,7 @@
         "updated_at_ms" (risk:num (list-ref r 5))))
 
 (define (risk:rules pool tenant)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (map risk:rule-row
            (db:all c "SELECT rule_key, kind, threshold, level, enabled, updated_at_ms FROM risk_rules WHERE tenant_id = $1 ORDER BY rule_key" (list tenant))))))
@@ -44,7 +44,7 @@
     (if r (hash-ref r "threshold" default) default)))
 
 (define (risk:save-rule! pool tenant key kind threshold level enabled)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (db:exec c
         "INSERT INTO risk_rules (tenant_id, rule_key, kind, threshold, level, enabled, updated_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (tenant_id, rule_key) DO UPDATE SET kind = EXCLUDED.kind, threshold = EXCLUDED.threshold, level = EXCLUDED.level, enabled = EXCLUDED.enabled, updated_at_ms = EXCLUDED.updated_at_ms"
@@ -148,12 +148,12 @@
                                   (list long urgent timeout)))))))))
 
 (define (risk:scan! pool tenant)
-  (let ((events (db:with pool (lambda (c) (db:transaction c (lambda () (risk:scan-conn! c tenant)))))))
+  (let ((events (db:with-tenant-fixed pool tenant (lambda (c) (db:transaction c (lambda () (risk:scan-conn! c tenant)))))))
     (risk:publish-events! tenant events)))
 
 ; 切片写入后立即检查 urgent；超时/长通话等主管请求时扫描。
 (define (risk:check-urgent! pool tenant call)
-  (let ((events (db:with pool
+  (let ((events (db:with-tenant-fixed pool tenant
                   (lambda (c)
                     (db:transaction c
                       (lambda ()
@@ -162,7 +162,7 @@
     (risk:publish-events! tenant events)))
 
 (define (risk:events pool tenant status limit)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (map risk:event-row
            (db:all c
@@ -174,7 +174,7 @@
                  (list tenant)))))))
 
 (define (risk:handle! pool tenant id by)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (let ((r (db:exec c
                  "UPDATE risk_events SET status = 'handled', handled_by = $3, handled_at_ms = $4 WHERE tenant_id = $1 AND id = $2 AND status = 'open'"
@@ -188,7 +188,7 @@
               (if row (cons 200 (risk:event-row row)) (cons 404 "没有这个风险事件"))))))))
 
 (define (risk:active-sessions pool tenant)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (map (lambda (r)
              (hash "call_id" (risk:text (list-ref r 0))
@@ -241,7 +241,7 @@
   (string? (db:value c "SELECT state FROM call_sessions WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
 
 (define (risk:coach! pool tenant call from body)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (if (not (risk:call-exists? c tenant call))
           (cons 404 "没有这通通话")
@@ -267,7 +267,7 @@
 (define risk-escalation-columns "id, call_id, from_agent, to_agent, reason, status, created_at_ms, updated_at_ms")
 
 (define (risk:escalate! pool tenant call from to reason)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (db:transaction c
         (lambda ()
@@ -287,7 +287,7 @@
                     (cons 200 event))))))))))
 
 (define (risk:escalations pool tenant call)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (map risk:escalation-row
            (db:all c
@@ -299,7 +299,7 @@
 (define (risk:transition! pool tenant id status by)
   (if (not (or (string=? status "acknowledged") (string=? status "closed")))
       (cons 400 "status 只能是 acknowledged 或 closed")
-      (db:with pool
+      (db:with-tenant-fixed pool tenant
         (lambda (c)
           (let ((r (db:exec c
                      "UPDATE ticket_escalations SET status = $3, updated_at_ms = $4 WHERE tenant_id = $1 AND id = $2 AND status <> 'closed'"

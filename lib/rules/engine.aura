@@ -42,9 +42,8 @@
   (rules:render (db:load-rules c)))
 
 (define (rules:reload! pool)
-  (db:with-admin* (lambda ()
-    (let ((rows (db:with pool (lambda (c) (db:load-rules c)))))
-      (rules:install! rows)))))
+  (db:with-admin-fixed pool
+    (lambda (c) (rules:install! (db:load-rules c)))))
 
 ; rebind 不放在数据库事务里。事务还开着时再跑 mutate，调度会停在那里。
 (define (rules:prior c tenant word)
@@ -54,7 +53,7 @@
 
 (define (rules:revert-word! pool tenant word prior)
   (try
-    (db:with pool
+    (db:with-tenant-fixed pool tenant
       (lambda (c)
         (if prior
             (db:exec c
@@ -66,11 +65,11 @@
     (catch (e) #f)))
 
 (define (rules:upsert! pool tenant word level group enabled)
-  (db:with-admin* (lambda ()
   (let ((old *rule-src*)
-        (prior (db:with pool (lambda (c) (rules:prior c tenant word)))))
+        (prior (db:with-tenant-fixed pool tenant
+                 (lambda (c) (rules:prior c tenant word)))))
     (try
-      (let ((rows (db:with pool
+      (let ((rows (db:with-tenant-fixed pool tenant
                     (lambda (c)
                       (db:transaction c
                         (lambda ()
@@ -81,7 +80,7 @@
         (let ((how (rules:install! rows)))
           (if (not how)
               (error "规则热更新失败")
-              (db:with pool
+              (db:with-tenant-fixed pool tenant
                 (lambda (c)
                   (db:exec c
                     "INSERT INTO rule_audit (tenant_id, action, word, detail, created_at_ms) VALUES ($1, 'upsert', $2, $3, $4)"
@@ -90,4 +89,4 @@
                           (as-int (current-time-ms)))))))))
       (catch (e)
         (rules:revert-word! pool tenant word prior)
-        (error (if (string? e) e "rule update failed"))))))))
+        (error (if (string? e) e "rule update failed"))))))

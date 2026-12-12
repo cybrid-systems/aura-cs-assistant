@@ -92,7 +92,16 @@
         "vec_score" (hash-ref hit "vec_score" 0)
         "score" (hash-ref hit "score" 0)))
 
-(define (kb:rank-conn c tenant query top-k)
+; Query embedding is CPU/native work. It must happen before a pooled
+; connection is checked out: holding a connection through ONNX inference
+; starved the 8-slot pool under concurrent searches and made unrelated
+; requests (sessions, rules, live pushes) time out behind them.
+(define (kb:query-vector query)
+  (if (or (not (string? query)) (null? (kb:features query)))
+      #f
+      (embed:text query)))
+
+(define (kb:rank-conn c tenant query top-k vec)
   (kb:ensure-vector! c)
   (if (or (not (string? query)) (null? (kb:features query)))
       (list)
@@ -104,12 +113,13 @@
                  (apply-feedback-rank
                    c tenant
                    (kb:fuse (kb:bm25-rank query docs k)
-                            (vector-hits c tenant (embed:text query) k)
+                            (vector-hits c tenant vec k)
                             k)))))))
 
 (define (kb:search pool tenant query top-k)
   (let* ((t0 (current-time-ms))
-         (hits (db:with pool (lambda (c) (kb:rank-conn c tenant query top-k)))))
+         (vec (kb:query-vector query))
+         (hits (db:with-tenant-fixed pool tenant (lambda (c) (kb:rank-conn c tenant query top-k vec)))))
     (metrics:observe! "kb_search_duration_ms" (- (current-time-ms) t0))
     (if (null? hits) (metrics:inc! "kb_empty_total") #f)
     hits))
@@ -189,18 +199,19 @@
                     (loop (cdr hs) (prior-insert h acc)))))))))
 
 (define (kb:on-customer-final! pool tenant call seg text)
-  (db:with pool
-    (lambda (c)
-      (db:transaction c
-        (lambda ()
-          (let ((hits (kb:rank-conn c tenant text kb:live-k)))
-            (kb:log-miss! c tenant call seg text hits)
-            (let loop ((hs hits))
-              (if (null? hs)
-                  #t
-                  (begin
-                    (insert-hit! c tenant call seg (car hs))
-                    (loop (cdr hs)))))))))))
+  (let ((vec (kb:query-vector text)))
+    (db:with-tenant-fixed pool tenant
+      (lambda (c)
+        (db:transaction c
+          (lambda ()
+            (let ((hits (kb:rank-conn c tenant text kb:live-k vec)))
+              (kb:log-miss! c tenant call seg text hits)
+              (let loop ((hs hits))
+                (if (null? hs)
+                    #t
+                    (begin
+                      (insert-hit! c tenant call seg (car hs))
+                      (loop (cdr hs))))))))))))
 
 (define (text-or v)
   (if (string? v) v ""))
@@ -312,7 +323,7 @@
         (cons 400 "没有可入库的正文")
         (if (null? (kb:features content))
             (cons 400 "没有可入库的正文")
-            (db:with pool
+            (db:with-tenant-fixed pool tenant
               (lambda (c)
                 (kb:ensure-vector! c)
                 (db:transaction c
@@ -354,7 +365,7 @@
         (else (list))))
 
 (define (kb:versions pool tenant doc-id)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (map (lambda (r)
              (hash "version" (num-or (list-ref r 0))
@@ -368,7 +379,7 @@
              (list tenant doc-id))))))
 
 (define (kb:rollback! pool tenant doc-id target-version created-by)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (db:transaction c
         (lambda ()
@@ -423,10 +434,10 @@
                        (list tenant doc-id))))))))
 
 (define (kb:doc-detail pool tenant doc-id)
-  (db:with pool (lambda (c) (kb:doc-detail! c tenant doc-id))))
+  (db:with-tenant-fixed pool tenant (lambda (c) (kb:doc-detail! c tenant doc-id))))
 
 (define (kb:remove! pool tenant doc-id)
-  (db:with pool
+  (db:with-tenant-fixed pool tenant
     (lambda (c)
       (db:inserted?
         (db:exec c "DELETE FROM kb_docs WHERE tenant_id = $1 AND doc_id = $2" (list tenant doc-id))))))
@@ -439,7 +450,7 @@
                    (string=? (string-trim final-text) "")
                    (> (string-length final-text) 4000)))
           (cons 400 "edit 需要 final_text")
-          (db:with pool
+          (db:with-tenant-fixed pool tenant
             (lambda (c)
               (let ((row (db:one c
                            "SELECT id, call_id FROM kb_recommendations WHERE id = $1 AND tenant_id = $2"

@@ -164,10 +164,10 @@ AURA_BIN=/path/to/aura AURA_PATH="$PWD/vendor" scripts/check-llm.sh
 AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=... scripts/check-console.sh
 ```
 
-当前 aura main 的 `aura test` 默认启用 Moving compaction;含 webhook + rebind 的 e2e 在受限预设下需要 `AURA_ARENA_MOVING_COMPACT=0`(`aura run` 已在上游 #5907 默认关闭)。本地全量测试命令:
+当前 aura main 的 `aura test` 默认启用 Moving compaction;`aura run` 已在上游 #5907 默认关闭。2026-12-12 在包含 #5915(`0bce2bf`、`56273bf`)的 nightly 上,连续 3 轮不带 `AURA_ARENA_MOVING_COMPACT` 的全量测试均 8/8 通过,不再需要为 e2e 关闭 Moving compaction。之前 e2e 偶发失败的真实原因之一是主管 WS 快照与 `risk:scan!` 自己发布的 risk 帧竞争,快照可能不是第一帧;`lib/http/server.aura` 已改为先订阅、暂存 hub 帧、发完快照再按序补发。本地全量测试命令:
 
 ```sh
-AURA_ARENA_MOVING_COMPACT=0 aura test --preset prod --grant mutate:rebind,network,ffi
+aura test --preset prod --grant mutate:rebind,network,ffi
 ```
 
 `check-console.sh` 校验静态页/无外部资源/Token 不进 URL、JS 语法、healthz/readyz、`/me` 角色、会话列表与 `mine=1`、建议 `refs`、KB 原文、KB 检索与 admin 录入、工单摘要、LLM 建议的 adopt/edit/dismiss 反馈、evo admin 权限,以及带 `Sec-WebSocket-Protocol: bearer.<token>` 的 101 握手与子协议回显。

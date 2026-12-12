@@ -1,0 +1,17 @@
+{
+  "reference": {
+    "commit": "d45c1a2",
+    "aura": "nightly 238a665 (pre-#5915 records, bench/README.md)",
+    "rss_peak_kb": 5288884,
+    "search_p50_ms": 1889,
+    "session_p50_ms": 766
+  },
+  "gate": {
+    "min_success_rate": 100.0,
+    "max_ws_lost": 0,
+    "max_rss_peak_kb": 2097152,
+    "max_search_p50_ms": 7000,
+    "max_session_p50_ms": 3000,
+    "max_threads_peak": 200
+  }
+}
