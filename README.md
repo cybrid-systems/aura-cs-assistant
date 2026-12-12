@@ -98,6 +98,32 @@ export CS_EMBED_THREADS=4
 
 `kb_chunks.embedding` 是不限维度的 `vector`。`local-hash` 写 128 维，上面的 bge 写 512 维，aura-onnx 自带的 `tests/fixtures/mini.onnx` 写 4 维。检索只用 `vector_dims` 和查询相同的行做 `<=>`，所以换引擎不会把别的维度卷进同一次近邻。换过引擎之后把文档重新保存一遍，旧维度的分块不会再被召回。进程在 `app:stop` 里调用 `onnx:close-embedder`；重复关闭是安全的。没有走 `app:stop` 的退出，由 aura-onnx 的终结器把还活着的会话关掉。
 
+### LLM 实时辅助、工单摘要与演进提案
+
+默认走 DeepSeek V4.1 Flash 的 OpenAI 兼容接口:
+
+```sh
+export LLM_PROVIDER=deepseek
+export LLM_BASE_URL=https://api.deepseek.com/v1
+export LLM_MODEL=deepseek-v4.1-flash
+export LLM_API_KEY=...            # 也可以只设 DEEPSEEK_API_KEY
+export LLM_TIMEOUT_MS=12000
+```
+
+`lib/llm` 只用 Aura 原生 `http-request`(带 `'response`);无 Key、401/429/5xx、超时都返回本地模板兜底并标记 `source=fallback`,不阻断主会话。密钥只在请求头里使用,不打印、不写日志。
+
+- 实时话术:客户 final 片段后,`lib/llm/suggest` 结合最近转写和 `lib/kb` Top-K 异步生成建议,写入 `llm_suggestions`,随 `/api/v1/sessions/:call_id` 的 `suggestions` 字段和 WS 推送到达坐席页;模型调用失败时用知识切片/通用模板兜底。
+- 工单摘要:`POST /api/v1/tickets/:call_id/summary` 返回 `category/issue/actions_done/follow_up/urgency` JSON;字段校验失败或无 Key 时用本地摘要。
+- 演进提案:`llm:evo-register!` 接现有 `evo:register-llm-proposer!`;模型给敏感词候选,仍走 `evo:valid-proposal?`、离线回放 `regressed==0`、审批、热更/回滚。
+
+离线 mock 覆盖成功、401、429、500、超时、无 Key 和密钥零泄露:
+
+```sh
+AURA_BIN=/path/to/aura AURA_PATH="$PWD/vendor" scripts/check-llm.sh
+```
+
+没有可用真实 Key 时,`scripts/check-llm.sh` 全过即可;设置 `LLM_API_KEY` 后可用同一服务做真实联调。
+
 ## 架构
 
 ```

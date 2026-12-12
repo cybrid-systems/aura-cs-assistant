@@ -14,6 +14,7 @@
 (require "lib/evo/http")
 (require "lib/live/hub")
 (require "lib/live/push")
+(require "lib/llm/suggest")
 
 (define *pool* #f)
 (define *page* "")
@@ -144,6 +145,18 @@
                           (json-out 200 row))
                         (json-out 404 (hash "error" "没有这通通话"))))))))))
 
+(define (llm-suggest-async pool tenant call seg text)
+  (let ((chunks (try (kb:search pool tenant text 3) (catch (e) (list))))
+        (recent (try (llm:recent pool tenant call) (catch (e) (list)))))
+    (fiber:spawn
+      (lambda ()
+        (try
+          (begin
+            (llm:suggest-data! pool tenant call seg text chunks recent)
+            (live:push! pool tenant call))
+          (catch (e) #f))))
+    #t))
+
 (define (h-segment req)
   (let ((call (call-param req))
         (obj (read-json req)))
@@ -169,7 +182,9 @@
                           (if (string=? (hash-ref row "status" "") "stored")
                               (begin
                                 (if (and final? (string=? speaker "customer"))
-                                    (kb:on-customer-final! *pool* (hash-ref req "tenant") call seg text)
+                                    (begin
+                                      (kb:on-customer-final! *pool* (hash-ref req "tenant") call seg text)
+                                      (llm-suggest-async *pool* (hash-ref req "tenant") call seg text))
                                     #f)
                                 (live:push! *pool* (hash-ref req "tenant") call))
                               #f)

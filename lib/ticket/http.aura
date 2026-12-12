@@ -7,6 +7,7 @@
 (require "lib/ticket/draft")
 (require "lib/ticket/initgen")
 (require "lib/live/push")
+(require "lib/llm/summary")
 
 (define *ticket-pool* #f)
 
@@ -175,10 +176,17 @@
                                "fields" fields
                                "samples" clean)))))))))))
 
+(define (h-ticket-summary req)
+  (let ((call (call-of req)))
+    (if (not call)
+        (json-out 400 (hash "error" "缺少 call_id"))
+        (json-out 200 (llm:ticket-summary *ticket-pool* (hash-ref req "tenant") call)))))
+
 (define (ticket:install-routes! server api-guard)
   (webhook:route! server "/api/v1/tickets/:call_id" (list "GET") (api-guard h-ticket-get))
   (webhook:route! server "/api/v1/tickets/:call_id/fields" (list "POST") (api-guard h-ticket-field))
   (webhook:route! server "/api/v1/tickets/:call_id/confirm" (list "POST") (api-guard h-ticket-confirm))
+  (webhook:route! server "/api/v1/tickets/:call_id/summary" (list "POST") (api-guard h-ticket-summary))
   (webhook:route! server "/api/v1/ticket/config" (list "GET") (api-guard h-ticket-config))
   (webhook:route! server "/api/v1/ticket/audit" (list "GET") (api-guard h-ticket-audit))
   (webhook:route! server "/api/v1/ticket/slots" (list "POST") (api-guard h-slot-upsert))
