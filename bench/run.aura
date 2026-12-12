@@ -7,12 +7,16 @@
 (require "std/io" all:)
 (require "std/list" all:)
 (require "std/string" all:)
+(require "std/bytes" all:)
 (require "aura-pg/client" all:)
 (require "lib/http/client")
 (require "lib/http/wsclient")
 (require "lib/util")
 
-(define smoke? (string=? (env-str "BENCH_MODE" "standard") "smoke"))
+(define mode (env-str "BENCH_MODE" "standard"))
+(define smoke? (string=? mode "smoke"))
+(define ws-only? (string=? mode "ws"))
+(define skip-ws? (string=? (env-str "BENCH_SKIP_WS" "") "1"))
 (define http-port (env-num "CS_BENCH_HTTP_PORT" 18080))
 (define token (env-str "BENCH_TOKEN" "bench-token"))
 (define tenant "bench")
@@ -20,10 +24,10 @@
 (define host "127.0.0.1")
 
 (define sess-ms (if smoke? 3000 20000))
-(define ws-ms (if smoke? 3000 15000))
+(define ws-ms (env-num "BENCH_WS_MS" (if smoke? 3000 (if ws-only? 6000 15000))))
 (define search-ms (if smoke? 2000 10000))
 (define rebind-ms (if smoke? 3000 15000))
-(define ws-conns (if smoke? 10 50))
+(define ws-conns (env-num "BENCH_WS_CONNS" (if smoke? 10 50)))
 (define http-fibers (if smoke? 4 16))
 (define search-fibers (if smoke? 4 12))
 (define llm-ms (if smoke? 2000 8000))
@@ -34,16 +38,23 @@
 (define stats (hash "session" (list) "mixed" (list) "search" (list) "rebind" (list) "llm" (list)))
 (define okc (hash "session" 0 "mixed" 0 "search" 0 "rebind" 0 "llm" 0))
 (define failc (hash "session" 0 "mixed" 0 "search" 0 "rebind" 0 "llm" 0))
-(define ws-received 0)
+(define ws-received (atomic:counter 0))
 (define ws-expected 0)
 (define ws-open-fail 0)
 (define rebind-evo-ok 0)
 (define rebind-rules-ok 0)
-(define ws-timeouts 0)
+(define ws-timeouts (atomic:counter 0))
 (define ws-connections 0)
+(define ws-drained (atomic:counter 0))
+; Per-connection frame accounting for the loss diagnosis (#36). Each reader
+; owns its own record; the aggregate atomics stay the source of truth.
+(define ws-records (list))
+(define ws-t0 0)
 (define pg-active-peak 0)
 (define pg-conn-peak 0)
 (define rss-peak 0)
+(define thread-peak 0)
+(define (service-threads) (proc-threads server-pid))
 
 (define (now) (monotonic-ms))
 (define (ok-status? r)
@@ -101,6 +112,47 @@
       (try (let ((v (json-parse (cadr r)))) (if (hash? v) v (hash))) (catch (e) (hash)))
       (hash)))
 
+(define (metric-value name)
+  (let ((r (req "GET" "/api/v1/metrics" #f 5000)))
+    (if (not (ok-status? r))
+        -1
+        (let ((prefix (string-append name " ")))
+          (let loop ((lines (string-split (cadr r) "\n")))
+            (if (null? lines)
+                -1
+                (let ((line (car lines)))
+                  (if (string-prefix? line prefix)
+                      (let ((xs (string-split line " ")))
+                        (if (pair? (cdr xs)) (as-int (string->number (cadr xs))) -1))
+                      (loop (cdr lines))))))))))
+
+(define (metric-push-count) (metric-value "push_frames_total"))
+
+; ws_snapshot_ok_total and push_frames_total from one scrape, so the expected
+; frame count cannot straddle a send between two HTTP reads.
+(define (metric-ws-retry n)
+  (if (<= n 0)
+      (list -1 -1)
+      (let ((m (metric-ws-both)))
+        (if (>= (car m) 0) m (metric-ws-retry (- n 1))))))
+
+(define (metric-ws-both)
+  (let ((r (req "GET" "/api/v1/metrics" #f 5000)))
+    (if (not (ok-status? r))
+        (list -1 -1)
+        (let loop ((lines (string-split (cadr r) "\n")) (snap -1) (push -1))
+          (if (null? lines)
+              (list snap push)
+              (let* ((line (car lines))
+                     (xs (string-split line " ")))
+                (cond ((string-prefix? line "ws_snapshot_ok_total ")
+                       (loop (cdr lines)
+                             (as-int (string->number (cadr xs))) push))
+                      ((string-prefix? line "push_frames_total ")
+                       (loop (cdr lines) snap
+                             (as-int (string->number (cadr xs)))))
+                      (else (loop (cdr lines) snap push)))))))))
+
 (define (statm-kb path)
   (let ((t (try (read-file path) (catch (e) ""))))
     (let ((xs (string-split t " ")))
@@ -108,6 +160,19 @@
           (let ((n (string->number (car (cdr xs)))))
             (if (number? n) (* 4 n) 0))
           0))))
+
+(define (proc-threads pid)
+  (if (<= pid 0)
+      0
+      (let ((t (try (read-file (string-append "/proc/" (number->string pid) "/status"))
+                    (catch (e) ""))))
+        (let loop ((lines (string-split t "\n")))
+          (cond ((null? lines) 0)
+                ((string-prefix? (car lines) "Threads:")
+                 (let ((n (string->number
+                           (string-trim (substring (car lines) 8 (string-length (car lines)))))))
+                   (if (number? n) (as-int n) 0)))
+                (else (loop (cdr lines))))))))
 
 (define (service-rss)
   (if (> server-pid 0)
@@ -236,28 +301,123 @@
 (define (join-all fids)
   (for-each (lambda (fid) (try (fiber:join fid) (catch (e) #f))) fids))
 
-(define (ws-reader ws)
+(define (ws-classify! rec m)
+  (cond ((string-contains? m "\"type\":\"snapshot\"")
+         (atomic:add! (hash-ref rec "snap") 1))
+        ((string-contains? m "\"type\":\"update\"")
+         (atomic:add! (hash-ref rec "push") 1))
+        (else
+         (atomic:add! (hash-ref rec "other") 1)
+         (hash-set! rec "last" (brief m)))))
+
+; One fiber per connection does not scale: with 50 of them the client process
+; parks most of them and misses frames that were delivered. Five pollers,
+; each round-robining ten sockets with a short budget, read every socket
+; without depending on per-fiber wakeups.
+(define (ws-poller recs group)
   (let loop ()
     (if ws-stop?
         #f
-        (let ((m (try (ws:client-recv ws 500) (catch (e) #f))))
+        (begin
+          (for-each
+            (lambda (rec)
+              (if (= (modulo (hash-ref rec "idx") 5) group)
+                  (let* ((ws (hash-ref rec "ws" #f))
+                         (m (if ws (try (ws:client-recv ws 5) (catch (e) #f)) #f)))
+                    (if (string? m)
+                        (begin (atomic:add! ws-received 1)
+                               (ws-classify! rec m))
+                        (begin (atomic:add! ws-timeouts 1)
+                               (atomic:add! (hash-ref rec "err") 1))))
+                  #f))
+            recs)
+          (fiber:sleep 1)
+          (loop)))))
+
+; Readers sometimes park without draining their socket (the client process also
+; runs HTTP/PG fibers). After the readers stop, one short recv loop per socket
+; collects frames the kernel already holds; they are delivered frames, not loss.
+(define (ws-drain! ws rec)
+  (let loop ((k 0) (idle 0))
+    (if (or (>= k 50) (>= idle 3))
+        #f
+        (let ((m (try (ws:client-recv ws 100) (catch (e) #f))))
           (if (string? m)
-              (begin (set! ws-received (+ ws-received 1)) (loop))
-              (begin (set! ws-timeouts (+ ws-timeouts 1)) (loop)))))))
+              (begin (atomic:add! ws-received 1)
+                     (atomic:add! ws-drained 1)
+                     (ws-classify! rec m)
+                     (loop (+ k 1) 0))
+              (loop (+ k 1) (+ idle 1)))))))
+
+(define (ws-diag! exp-push)
+  (let ((recs (reverse ws-records)))
+    (display "bench: ws diag conns=") (display (length recs))
+    (display " push_each_expected=") (display exp-push)
+    (display " lost=") (display (max 0 (- ws-expected (atomic:counter-value ws-received))))
+    (display " drained=") (display (atomic:counter-value ws-drained)) (newline)
+    (if (and (> (max 0 (- ws-expected (atomic:counter-value ws-received))) 0)
+             (string=? (env-str "BENCH_WS_DIAG" "") "1"))
+        (for-each
+      (lambda (rec)
+        (display "  ws#") (display (hash-ref rec "idx"))
+        (display " init=") (display (hash-ref rec "init"))
+        (display " snap=") (display (atomic:counter-value (hash-ref rec "snap")))
+        (display " push=") (display (atomic:counter-value (hash-ref rec "push")))
+        (display " other=") (display (atomic:counter-value (hash-ref rec "other")))
+        (display " err=") (display (atomic:counter-value (hash-ref rec "err")))
+        (display " last=") (display (hash-ref rec "last"))
+        (newline))
+      recs)
+        #f)
+    (display "bench: ws server snapshot_ok=") (display (metric-value "ws_snapshot_ok_total"))
+    (display " snapshot_fail=") (display (metric-value "ws_snapshot_fail_total"))
+    (display " hub_send_ok=") (display (metric-value "hub_send_ok_total"))
+    (display " hub_send_fail=") (display (metric-value "hub_send_fail_total"))
+    (display " push_total=") (display (metric-value "push_frames_total"))
+    (display " ws_active=") (display (metric-value "ws_active"))
+    (newline)))
+
+(define (ws-spawn-pollers recs groups)
+  (let spawn ((g 0) (acc (list)))
+    (if (>= g groups)
+        (reverse acc)
+        (let ((fid (try (fiber:spawn (lambda () (ws-poller recs g))) (catch (e) #f))))
+          (spawn (+ g 1) (if fid (cons fid acc) acc))))))
 
 (define (ws-phase)
+  (set! ws-t0 (now))
+  (set! ws-phase-active? #t)
+  (display "bench: ws-phase conns=") (display ws-conns)
+  (display " ms=") (display ws-ms) (newline)
   (let ((call "bench-ws-call"))
     (req "POST" "/api/v1/sessions"
          (hash "call_id" call "agent_id" "agent-ws" "started_at_ms" (now)))
+    ; Baseline before any connection exists: every frame in the phase is a delta.
+    (let* ((pre (metric-ws-retry 5))
+           (snap-before (car pre))
+           (push-before (cadr pre)))
     (let loop ((i 0) (wss (list)))
       (if (>= i ws-conns)
           (begin
             (set! ws-connections (length wss))
-            (set! ws-expected ws-connections)
-            (let* ((fids (map (lambda (ws)
-                                (try (fiber:spawn (lambda () (ws-reader ws))) (catch (e) #f)))
-                              wss))
-                   (end (+ (now) ws-ms)))
+            (display "bench: ws-phase opened=") (display (length wss)) (newline)
+            (set! ws-records (reverse ws-records))
+            (let* ((pollers (ws-spawn-pollers ws-records 5)))
+              ; Start pushing only after every socket's on-open snapshot is
+              ; counted server-side; otherwise a slow DB leaves connections
+              ; unready and their first pushes look lost.
+              (let ((deadline (+ (now) 30000)))
+                (let wait ()
+                  (let ((m (metric-ws-retry 1)))
+                    (if (or (>= (- (car m) snap-before) ws-connections)
+                            (>= (now) deadline))
+                        (if (< (- (car m) snap-before) ws-connections)
+                            (begin (display "bench: ws snapshot wait timeout pending=")
+                                   (display (max 0 (- ws-connections (- (car m) snap-before))))
+                                   (newline))
+                            #f)
+                        (begin (fiber:sleep 100) (wait))))))
+              (let* ((end (+ (now) ws-ms)))
               (let post ((k 0))
                 (if (or stop? (>= (now) end))
                     #f
@@ -271,25 +431,60 @@
                                           "end_ms" (+ 1000 (* k 1000))
                                           "is_final" #f
                                           "ws" #t))))
-                        (if (ok-status? r)
-                            (set! ws-expected (+ ws-expected ws-connections))
-                            #f))
+                        r)
                       (fiber:sleep 100)
                       (post (+ k 1)))))
-              (let wait ((n 0))
-                (if (or (>= ws-received ws-expected) (>= n 150))
-                    #f
-                    (begin (fiber:sleep 100) (wait (+ n 1)))))
+              ; Liveness wait: in-flight pushes keep arriving. Snapshots from a
+              ; slow on-open may still be pending here; the final expected
+              ; count comes from the server metrics after the drain, so a late
+              ; snapshot is not counted as delivered.
+              (let ((deadline (+ (now) 5000)))
+                (let wait ()
+                  (if (or (>= (atomic:counter-value ws-received)
+                              (+ ws-connections (- (metric-push-count) push-before)))
+                          (>= (now) deadline))
+                      #f
+                      (begin (fiber:sleep 100) (wait)))))
+              (fiber:sleep 500)
               (set! ws-stop? #t)
               (fiber:sleep 200)
+              (for-each (lambda (fid) (try (fiber:join fid) (catch (e) #f))) pollers)
+              ; Sample before the drain: frames already in a socket must be
+              ; counted as expected, and the drain then reads them.
+              (let* ((post (metric-ws-retry 3))
+                     (snap-after (car post))
+                     (push-after (cadr post))
+                     (snap-delta (if (and (>= snap-before 0) (>= snap-after 0))
+                                     (max 0 (- snap-after snap-before)) 0))
+                     (push-delta (if (and (>= push-before 0) (>= push-after 0))
+                                     (max 0 (- push-after push-before)) 0)))
+                (set! ws-expected (+ snap-delta push-delta))
+                (ws-diag! (if (> ws-connections 0)
+                              (quotient push-delta ws-connections) 0)))
+              (for-each (lambda (rec)
+                          (let ((ws (hash-ref rec "ws" #f)))
+                            (if ws (ws-drain! ws rec) #f)))
+                        (reverse ws-records))
               (for-each (lambda (ws) (try (ws:client-close ws) (catch (e) #f))) wss)
-              (for-each (lambda (fid) (if fid (try (fiber:join fid) (catch (e) #f)) #f)) fids)))
-          (let ((ws (try (ws:client-open host http-port
+              (set! ws-phase-active? #f))))
+          (let* ((ws (try (ws:client-open host http-port
                                          (string-append "/live?call_id=" call)
                                          token 'proto)
-                         (catch (e) #f))))
+                         (catch (e) (begin (display "bench: ws-open exc ") (display (brief (format "~a" e))) (newline) #f))))
+                 (rec (if ws
+                          (hash "idx" i
+                                "init" (let ((b (hash-ref ws "buf")))
+                                         (if (bytes? b) (bytes-length b) -1))
+                                "snap" (atomic:counter 0)
+                                "push" (atomic:counter 0)
+                                "other" (atomic:counter 0)
+                                "err" (atomic:counter 0)
+                                "last" ""
+                                "ws" ws)
+                          #f)))
             (if (not ws) (set! ws-open-fail (+ ws-open-fail 1)) #f)
-            (loop (+ i 1) (if ws (cons ws wss) wss)))))))
+            (if rec (set! ws-records (cons rec ws-records)) #f)
+            (loop (+ i 1) (if ws (cons ws wss) wss))))))))
 
 (define (rebind-word i)
   (string-append "压测词" (number->string i) "号"))
@@ -348,6 +543,8 @@
             (begin (rebind-once i) (loop (+ i 1)))))
       (join-all fids))))
 
+(define ws-phase-active? #f)
+
 (define (pg-sampler)
   (let ((c (try (pg-connect (env-str "PGHOST" "127.0.0.1")
                             (env-num "PGPORT" 5432)
@@ -375,7 +572,7 @@
                         (if (and (number? a) (> a pg-active-peak)) (set! pg-active-peak a) #f)
                         (if (and (number? t) (> t pg-conn-peak)) (set! pg-conn-peak t) #f))
                       #f))
-                (fiber:sleep 200)
+                (fiber:sleep (if ws-phase-active? 1000 200))
                 (loop)))))))
 
 (define (rss-sampler)
@@ -385,8 +582,20 @@
         (begin
           (let ((kb (service-rss)))
             (if (> kb rss-peak) (set! rss-peak kb) #f))
+          (let ((th (service-threads)))
+            (if (> th thread-peak) (set! thread-peak th) #f))
           (fiber:sleep 100)
           (loop)))))
+
+(define (bench-rss) (statm-kb "/proc/self/statm"))
+
+(define (rss-note! phase)
+  (display "bench: rss phase=") (display phase)
+  (display " server_kb=") (display (service-rss))
+  (display " bench_kb=") (display (bench-rss))
+  (display " threads=") (display (service-threads))
+  (display " peak_threads=") (display thread-peak)
+  (newline))
 
 (define (bench-md summary)
   (let ((w (hash-ref summary "workloads")))
@@ -431,19 +640,30 @@
     (let ((t-all (now)))
       (fiber:spawn (lambda () (pg-sampler)))
       (fiber:spawn (lambda () (rss-sampler)))
-      (seed-docs!)
+      (if (not ws-only?) (seed-docs!) #f)
+      (rss-note! "start")
       ;; 1) 多并发会话读写
-      (let ((end (+ (now) sess-ms)))
-        (join-all (start-workers http-fibers session-worker end)))
+      (if (not ws-only?)
+          (let ((end (+ (now) sess-ms)))
+            (join-all (start-workers http-fibers session-worker end)))
+          #f)
+      (rss-note! "sessions")
       ;; 2) 长连接 WS 推送
-      (ws-phase)
-      ;; 3) BM25 + pgvector + RRF
-      (let ((end (+ (now) search-ms)))
-        (join-all (start-workers search-fibers search-worker end)))
-      ;; 4) mock LLM 摘要并发
-      (llm-phase)
-      ;; 5) 流量下的 evo rebind / rollback
-      (rebind-phase)
+      (if (not skip-ws?) (ws-phase) #f)
+      (rss-note! "ws")
+      (if (not ws-only?)
+          (begin
+            ;; 3) BM25 + pgvector + RRF
+            (let ((end (+ (now) search-ms)))
+              (join-all (start-workers search-fibers search-worker end)))
+            (rss-note! "search")
+            ;; 4) mock LLM 摘要并发
+            (llm-phase)
+            (rss-note! "llm")
+            ;; 5) 流量下的 evo rebind / rollback
+            (rebind-phase)
+            (rss-note! "rebind"))
+          #f)
       (set! stop? #t)
       (fiber:sleep 300)
       (let* ((rss-end (service-rss))
@@ -456,7 +676,7 @@
                       (hash-ref failc "search") (hash-ref failc "rebind") (hash-ref failc "llm")))
              (elapsed (- (now) t-all))
              (summary (hash
-                        "mode" (if smoke? "smoke" "standard")
+                        "mode" mode
                         "duration_ms" elapsed
                         "total_requests" total
                         "success" ok
@@ -472,15 +692,16 @@
                                           "rebind" (summary-of "rebind" rebind-ms)
                                           "llm" (summary-of "llm" llm-ms))
                         "rss_kb" (hash "start" rss-start "end" rss-end "peak" rss-top)
+                        "threads" (hash "peak" thread-peak "end" (service-threads))
                         "pg_active_peak" pg-active-peak
                         "pg_connections_peak" pg-conn-peak
                         "rebind_evo_ok" rebind-evo-ok
                         "rebind_rules_ok" rebind-rules-ok
                         "ws" (hash "connections" ws-connections
-                                   "received" ws-received
+                                   "received" (atomic:counter-value ws-received)
                                    "expected" ws-expected
-                                   "lost" (max 0 (- ws-expected ws-received))
-                                   "timeouts" ws-timeouts
+                                   "lost" (max 0 (- ws-expected (atomic:counter-value ws-received)))
+                                   "timeouts" (atomic:counter-value ws-timeouts)
                                    "open_failures" ws-open-fail)
                         "synthetic" #t)))
         (set! rss-peak rss-top)

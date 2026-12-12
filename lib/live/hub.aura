@@ -1,19 +1,37 @@
-; 进程内订阅。WebSocket 和 SSE 各登记一个发送过程，转写写入后按通话推送。
+; 进程内订阅。WebSocket 和 SSE 各登记一个发送过程,转写写入后按通话推送。
+; Local sends are direct and per-subscriber serialized: the old shared queue
+; could lose a frame between concurrent append/set!, while a global queue lock
+; starved the dispatcher under many publishers. A per-socket lock has neither
+; failure mode and keeps the hot path small.
 (require "lib/metrics")
 
 (define *subs* (list))
 (define *sub-seq* 0)
+(define *subs-lock* (atomic:counter 0))
+
+(define (hub-lock! c)
+  (let loop ()
+    (if (= 0 (atomic:counter-value c))
+        (begin (atomic:add! c 1)
+               (if (= 1 (atomic:counter-value c)) #t
+                   (begin (atomic:add! c -1) (fiber:sleep 1) (loop))))
+        (begin (fiber:sleep 1) (loop)))))
+(define (hub-unlock! c) (atomic:add! c -1))
 
 (define (hub:subscribe! tenant call send!)
+  (hub-lock! *subs-lock*)
   (set! *sub-seq* (+ *sub-seq* 1))
   (set! *subs* (cons (hash "id" *sub-seq*
                            "tenant" (string-append tenant "")
                            "call" (string-append call "")
+                           "lock" (atomic:counter 0)
                            "send" send!)
                      *subs*))
+  (hub-unlock! *subs-lock*)
   *sub-seq*)
 
 (define (hub:unsubscribe! id)
+  (hub-lock! *subs-lock*)
   (set! *subs*
         (let loop ((xs *subs*) (acc (list)))
           (if (null? xs)
@@ -21,39 +39,35 @@
               (if (and (number? id) (= (hash-ref (car xs) "id") id))
                   (loop (cdr xs) acc)
                   (loop (cdr xs) (cons (car xs) acc))))))
+  (hub-unlock! *subs-lock*)
   #t)
 
-(define *hub-pending* (list))
-(define *hub-dispatcher* #f)
-(define (hub:publish-now! tenant call text)
+(define (hub:send-one! s payload)
+  (hub-lock! (hash-ref s "lock"))
+  (let ((r (try ((hash-ref s "send") payload) (catch (e) #f))))
+    (if (eq? r #t)
+        (metrics:inc! "hub_send_ok_total")
+        (metrics:inc! "hub_send_fail_total"))
+    (hub-unlock! (hash-ref s "lock"))
+    (metrics:inc! "push_frames_total")
+    r))
+
+(define (hub:publish! tenant call text)
   (if (not (string? text))
       #f
       (let ((payload (string-append text "")))
-        (let loop ((xs *subs*))
-          (if (null? xs)
-              #t
-              (let ((s (car xs)))
-                (if (and (string=? (hash-ref s "tenant") tenant)
-                         (string=? (hash-ref s "call") call))
-                    (begin (metrics:inc! "push_frames_total")
-                         (try ((hash-ref s "send") payload) (catch (e) #f)))
-                    #f)
-                (loop (cdr xs))))))))
+        (hub-lock! *subs-lock*)
+        (let ((subs *subs*))
+          (hub-unlock! *subs-lock*)
+          (let loop ((xs subs))
+            (if (null? xs)
+                #t
+                (begin
+                  (let ((s (car xs)))
+                    (if (and (string=? (hash-ref s "tenant") tenant)
+                             (string=? (hash-ref s "call") call))
+                        (hub:send-one! s payload)
+                        #f))
+                  (loop (cdr xs)))))))))
 
-(define (hub:dispatch-loop)
-  (let loop ()
-    (if (null? *hub-pending*)
-        (fiber:sleep 1)
-        (let ((x (car *hub-pending*)))
-          (set! *hub-pending* (cdr *hub-pending*))
-          (hub:publish-now! (hash-ref x "tenant") (hash-ref x "call") (hash-ref x "text"))))
-    (loop)))
-
-(define (hub:start!)
-  (if *hub-dispatcher*
-      #t
-      (begin (set! *hub-dispatcher* (fiber:spawn hub:dispatch-loop)) #t)))
-
-(define (hub:publish! tenant call text)
-  (set! *hub-pending* (append *hub-pending* (list (hash "tenant" tenant "call" call "text" text))))
-  #t)
+(define (hub:start!) #t)
