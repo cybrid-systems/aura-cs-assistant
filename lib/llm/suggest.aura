@@ -1,0 +1,68 @@
+; Real-time agent suggestions: session context + Top-K KB chunks -> LLM.
+; Written asynchronously so the ASR/WS path never waits on the model.
+(require "std/string" all:)
+(require "std/list" all:)
+(require "lib/util")
+(require "lib/db")
+(require "lib/kb/recommend")
+(require "lib/llm")
+
+(define (llm:recent pool tenant call)
+  (db:with pool
+    (lambda (c)
+      (map (lambda (r) (hash "speaker" (list-ref r 0) "text" (list-ref r 1)))
+           (db:all c
+             "SELECT speaker, body FROM transcript_segments WHERE tenant_id = $1 AND call_id = $2 AND is_final ORDER BY segment_index DESC LIMIT 8"
+             (list tenant call))))))
+
+(define (llm:fallback-suggestion chunks)
+  (let ((snippet (if (pair? chunks) (hash-ref (car chunks) "snippet" "") "")))
+    (if (and (string? snippet) (> (string-length snippet) 0))
+        (string-append "先确认客户诉求,再参考:「" (substring snippet 0 (min 80 (string-length snippet))) "」给出可执行下一步。")
+        "先确认订单/账号状态和客户诉求,再给出退款、发货或报修的可执行下一步。")))
+
+(define (llm:suggest-data! pool tenant call seg text chunks recent)
+  (let* ((context (let loop ((rs (reverse recent)) (acc ""))
+                    (if (null? rs) acc
+                        (loop (cdr rs)
+                              (string-append acc (hash-ref (car rs) "speaker" "") ": "
+                                             (hash-ref (car rs) "text" "") "\n")))))
+         (knowledge (let loop ((cs chunks) (acc ""))
+                      (if (null? cs) acc
+                          (loop (cdr cs)
+                                (string-append acc "- " (hash-ref (car cs) "title" "")
+                                               ": " (hash-ref (car cs) "snippet" "") "\n")))))
+         (system "你是中文客服实时话术助手。只输出一条给坐席的、礼貌、具体、可立即照做的建议,不超过80字。不要输出JSON。")
+         (user (string-append "通话上下文:\n" context "\n知识库:\n" knowledge
+                              "\n客户刚说:\n" (if (string? text) text "") "\n给坐席的下一步建议:"))
+         (r (llm:complete system user 220))
+         (degraded (not (hash-ref r "ok" #f)))
+         (suggestion (if degraded (llm:fallback-suggestion chunks)
+                         (let ((t (hash-ref r "text" "")))
+                           (if (and (string? t) (> (string-length t) 0)) t
+                               (llm:fallback-suggestion chunks)))))
+         (source (if degraded "fallback" "llm"))
+         (model (hash-ref r "model" ""))
+         (id (db:with-tenant-fixed pool tenant
+               (lambda (c)
+                 (db:value c
+                   "INSERT INTO llm_suggestions (tenant_id, call_id, segment_index, source, model, body, created_at_ms) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id"
+                   (list tenant call seg source model suggestion (as-int (current-time-ms))))))))
+    (hash "id" id "segment_index" seg "text" suggestion "source" source
+          "model" model "degraded" degraded "status" (hash-ref r "status" 0))))
+
+(define (llm:suggest! pool tenant call seg text)
+  (let ((chunks (try (kb:search pool tenant text 3) (catch (e) (list))))
+        (recent (try (llm:recent pool tenant call) (catch (e) (list)))))
+    (llm:suggest-data! pool tenant call seg text chunks recent)))
+
+(define (llm:list-call c tenant call)
+  (map (lambda (r)
+         (hash "id" (list-ref r 0)
+               "source" (list-ref r 1)
+               "model" (list-ref r 2)
+               "text" (list-ref r 3)
+               "created_at_ms" (list-ref r 4)))
+       (db:all c
+         "SELECT id, source, model, body, created_at_ms FROM llm_suggestions WHERE tenant_id = $1 AND call_id = $2 ORDER BY id DESC LIMIT 5"
+         (list tenant call))))

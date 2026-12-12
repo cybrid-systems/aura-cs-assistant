@@ -169,6 +169,17 @@
        detail TEXT NOT NULL,
        created_at_ms BIGINT NOT NULL)"
     "CREATE INDEX IF NOT EXISTS idx_evo_obs ON evo_observations (tenant_id, template_key, field_key)"
+    "CREATE TABLE IF NOT EXISTS llm_suggestions (
+       id BIGSERIAL PRIMARY KEY,
+       tenant_id TEXT NOT NULL,
+       call_id TEXT NOT NULL,
+       segment_index INT NOT NULL,
+       source TEXT NOT NULL,
+       model TEXT NOT NULL,
+       body TEXT NOT NULL,
+       created_at_ms BIGINT NOT NULL,
+       FOREIGN KEY (tenant_id, call_id) REFERENCES call_sessions (tenant_id, call_id))"
+    "CREATE INDEX IF NOT EXISTS idx_llm_suggestions_call ON llm_suggestions (tenant_id, call_id, id)"
     "CREATE INDEX IF NOT EXISTS idx_evo_proposals ON evo_proposals (tenant_id, id)"
     "DO $$ BEGIN IF to_regclass('public.kb_entries') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'kb_entries' AND column_name = 'tenant_id') THEN DROP TABLE kb_entries; END IF; END $$"
     "CREATE SEQUENCE IF NOT EXISTS kb_doc_seq"
@@ -275,6 +286,16 @@
     (set! *ctx-tenant* (string-append tenant ""))
     (try (let ((v (thunk))) (set! *ctx-tenant* prev-t) (set! *ctx-admin* prev-a) v)
          (catch (e) (set! *ctx-tenant* prev-t) (set! *ctx-admin* prev-a) (raise e)))))
+
+(define (db:with-tenant-fixed pool tenant proc)
+  (pg-with-connection pool
+    (lambda (c)
+      (db:transaction c
+        (lambda ()
+          (db:exec c
+            "SELECT set_config('app.tenant_id', $1, true), set_config('app.admin', '0', true)"
+            (list (string-append tenant "")))
+          (proc c))))))
 
 (define (db:apply-context! c)
   (db:exec c

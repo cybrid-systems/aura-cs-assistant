@@ -1,0 +1,97 @@
+; DeepSeek/OpenAI-compatible chat client. Pure Aura http-request.
+; No key is ever printed. Missing key, 401/429/5xx and timeout all return a
+; fallback result instead of aborting the caller.
+(require "std/net" all:)
+(require "std/string" all:)
+(require "std/list" all:)
+(require "lib/util")
+
+(define llm-default-base "https://api.deepseek.com/v1")
+(define llm-default-model "deepseek-v4.1-flash")
+
+(define (llm:key)
+  (let ((k (env-str "LLM_API_KEY" "")))
+    (if (> (string-length k) 0) k (env-str "DEEPSEEK_API_KEY" ""))))
+
+(define (llm:config)
+  (hash "provider" (env-str "LLM_PROVIDER" "deepseek")
+        "base" (env-str "LLM_BASE_URL" llm-default-base)
+        "model" (env-str "LLM_MODEL" llm-default-model)
+        "timeout_ms" (env-num "LLM_TIMEOUT_MS" 12000)
+        "temperature" 0.2))
+
+(define (llm:available?)
+  (> (string-length (llm:key)) 0))
+
+(define (llm:trim s)
+  (string-trim (string-append s "")))
+
+(define (llm:url base)
+  (let* ((b (llm:trim base)) (n (string-length b)))
+    (string-append (if (and (> n 0) (= (string-ref b (- n 1)) 47))
+                       (substring b 0 (- n 1)) b)
+                   "/chat/completions")))
+
+(define (llm:timeout-sec ms)
+  (max 1 (+ 1 (as-int (/ (if (number? ms) ms 12000) 1000)))))
+
+(define (llm:preview s)
+  (if (string? s) (substring s 0 (min 200 (string-length s))) ""))
+
+(define (arr-of v)
+  (cond ((pair? v) v)
+        ((vector? v) (vector->list v))
+        (else (list))))
+
+(define (llm:parse-choice raw)
+  (let ((v (try (json-parse (hash-ref raw "body" "")) (catch (e) #f))))
+    (if (not (hash? v))
+        #f
+        (let ((choices (arr-of (hash-ref v "choices" (list)))))
+          (if (null? choices)
+              #f
+              (let ((choice (car choices)))
+                (let ((msg (hash-ref choice "message" (hash))))
+                  (if (hash? msg)
+                      (hash-ref msg "content" #f)
+                      #f))))))))
+
+(define (llm:chat messages opts)
+  (let* ((cfg (llm:config))
+         (key (llm:key))
+         (model (hash-ref opts "model" (hash-ref cfg "model")))
+         (timeout (hash-ref opts "timeout_ms" (hash-ref cfg "timeout_ms")))
+         (start (current-time-ms)))
+    (if (= (string-length key) 0)
+        (hash "ok" #f "fallback" #t "status" 0 "error" "no-key"
+              "model" model "text" "" "ms" 0)
+        (let* ((body (json-encode
+                       (hash "model" model
+                             "messages" (json-array messages)
+                             "temperature" (hash-ref cfg "temperature")
+                             "max_tokens" (hash-ref opts "max_tokens" 512))))
+               (headers (hash "Authorization" (string-append "Bearer " key)
+                              "Content-Type" "application/json"
+                              "Accept" "application/json"))
+               (raw (try (http-request "POST" (llm:url (hash-ref cfg "base"))
+                                       body headers (llm:timeout-sec timeout) 'response)
+                         (catch (e) (string-append "http-request: " (if (string? e) e ""))))))
+          (if (string? raw)
+              (hash "ok" #f "fallback" #t "status" 0 "error" (llm:preview raw)
+                    "model" model "text" "" "ms" (- (current-time-ms) start))
+              (let ((status (if (number? (hash-ref raw "status" 0)) (hash-ref raw "status" 0) 0))
+                    (text (llm:parse-choice raw)))
+                (if (or (< status 200) (>= status 300) (not (string? text)))
+                    (hash "ok" #f "fallback" #t "status" status
+                          "error" (if (string? text) "bad-response"
+                                      (llm:preview (hash-ref raw "body" "")))
+                          "model" model "text" "" "ms" (- (current-time-ms) start))
+                    (hash "ok" #t "fallback" #f "status" status "error" ""
+                          "model" model "text" text "ms" (- (current-time-ms) start)))))))))
+
+(define (llm:complete system user . opts)
+  (let* ((cfg (llm:config))
+         (max-tokens (if (pair? opts) (car opts) 512))
+         (messages (list (hash "role" "system" "content" system)
+                         (hash "role" "user" "content" user))))
+    (llm:chat messages (hash "max_tokens" max-tokens "model" (hash-ref cfg "model")))))

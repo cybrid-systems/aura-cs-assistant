@@ -1,0 +1,39 @@
+; Register a DeepSeek/OpenAI-compatible proposer with the existing evo hook.
+; The produced items still go through evo:valid-proposal? and replay/approval.
+(require "std/string" all:)
+(require "std/list" all:)
+(require "lib/util")
+(require "lib/llm")
+(require "lib/evo/propose")
+
+(define (llm:evo-json s)
+  (let* ((t (string-trim (string-append s ""))) (a (string-index t "[" 0)) (b (string-index t "]" 0)))
+    (if (and (number? a) (number? b) (>= a 0) (>= b a))
+        (substring t a (+ b 1)) t)))
+
+(define (llm:evo-items samples)
+  (let* ((system "你是客服规则演进器。根据样例提出最多2条新的中文敏感词。只输出JSON数组,元素形如 {\"word\":\"...\",\"level\":\"important|hint|urgent\",\"group\":\"sensitive\"};不要输出markdown。")
+         (user (string-append "样例:\n" (json-encode (json-array samples)) "\n输出JSON:"))
+         (r (llm:complete system user 300)))
+    (if (not (hash-ref r "ok" #f))
+        (list)
+        (let ((v (try (json-parse (llm:evo-json (hash-ref r "text" ""))) (catch (e) #f))))
+          (let loop ((xs (let ((a (if (pair? v) v (if (vector? v) (vector->list v) (list))))) a))
+                     (acc (list)))
+            (if (null? xs)
+                (reverse acc)
+                (let ((x (car xs)))
+                  (loop (cdr xs)
+                        (if (and (hash? x) (string? (hash-ref x "word" #f)))
+                            (cons (hash "kind" "sensitive"
+                                        "word" (hash-ref x "word")
+                                        "level" (if (member? (hash-ref x "level" "") (list "important" "hint" "urgent"))
+                                                    (hash-ref x "level") "important")
+                                        "group" "sensitive"
+                                        "enabled" #t)
+                                  acc)
+                            acc)))))))))
+
+(define (llm:evo-register!)
+  (evo:register-llm-proposer! (lambda (samples) (llm:evo-items samples)))
+  #t)
