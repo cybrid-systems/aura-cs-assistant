@@ -6,6 +6,7 @@
 (require "lib/ticket/slots")
 (require "lib/http/server")
 (require "lib/live/push")
+(require "lib/live/hub")
 (require "lib/llm/evo")
 (require "lib/metrics_server")
 (require "lib/kafka/boot")
@@ -37,6 +38,7 @@
     (let ((http (http:serve pool cfg)))
       (live:start-listener! pool cfg)
       (metrics:start! (env-num "CS_METRICS_PORT" 0))
+      (hub:start!)
       (if (kafka-boot:enabled?)
           (begin
             (require "lib/kafka")

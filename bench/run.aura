@@ -277,7 +277,7 @@
                       (fiber:sleep 100)
                       (post (+ k 1)))))
               (let wait ((n 0))
-                (if (or (>= ws-received ws-expected) (>= n 50))
+                (if (or (>= ws-received ws-expected) (>= n 150))
                     #f
                     (begin (fiber:sleep 100) (wait (+ n 1)))))
               (set! ws-stop? #t)

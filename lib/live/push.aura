@@ -114,6 +114,20 @@
       #t))
 
 (define (live:push! pool tenant call)
-  (let ((ok (live:publish-local! pool tenant call)))
-    (try (live:notify! pool tenant call) (catch (e) #f))
+  (let ((ok (try (live:publish-local! pool tenant call) (catch (e) #f))))
+    ; The local frame is synchronous so the HTTP acknowledgement and tests
+    ; observe the push; cross-instance NOTIFY is fire-and-forget and must not
+    ; hold the request (or a slow LISTEN peer) open.
+    (try (fiber:spawn
+           (lambda ()
+             (db:with-tenant tenant
+               (lambda () (live:notify! pool tenant call)))))
+         (catch (e) #f))
     ok))
+
+; The HTTP acknowledgement must not wait for view construction, LISTEN
+; notification or a slow WebSocket peer. A transport timeout would make a
+; client retry a non-idempotent /end and see 404 after the first commit.
+(define (live:push-async! pool tenant call)
+  (try (fiber:spawn (lambda () (db:with-tenant tenant (lambda () (live:push! pool tenant call))))) (catch (e) #f))
+  #t)
