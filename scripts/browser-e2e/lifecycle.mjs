@@ -149,7 +149,7 @@ try {
       assert.equal(r.status, 200, `ticket field ${key}`);
     }
     const ended = await api('POST', `/api/v1/sessions/${CALL}/end`, { ended_at_ms: Date.now() });
-    assert.equal(ended.status, 200);
+    assert.equal(ended.status, 200, 'end: ' + JSON.stringify(ended.data));
     await page.waitForFunction(() => document.querySelector('#call-state').textContent.includes('已结束'), { timeout: 5000 });
     for (let i = 0; i < 20; i += 1) {
       const t2 = await api('GET', `/api/v1/tickets/${CALL}`);
