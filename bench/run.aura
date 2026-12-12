@@ -26,12 +26,14 @@
 (define ws-conns (if smoke? 10 50))
 (define http-fibers (if smoke? 4 16))
 (define search-fibers (if smoke? 4 12))
+(define llm-ms (if smoke? 2000 8000))
+(define llm-fibers (if smoke? 2 6))
 
 (define stop? #f)
 (define ws-stop? #f)
-(define stats (hash "session" (list) "mixed" (list) "search" (list) "rebind" (list)))
-(define okc (hash "session" 0 "mixed" 0 "search" 0 "rebind" 0))
-(define failc (hash "session" 0 "mixed" 0 "search" 0 "rebind" 0))
+(define stats (hash "session" (list) "mixed" (list) "search" (list) "rebind" (list) "llm" (list)))
+(define okc (hash "session" 0 "mixed" 0 "search" 0 "rebind" 0 "llm" 0))
+(define failc (hash "session" 0 "mixed" 0 "search" 0 "rebind" 0 "llm" 0))
 (define ws-received 0)
 (define ws-expected 0)
 (define ws-open-fail 0)
@@ -151,13 +153,15 @@
   (append (hash-ref stats "session")
           (hash-ref stats "mixed")
           (hash-ref stats "search")
-          (hash-ref stats "rebind")))
+          (hash-ref stats "rebind")
+          (hash-ref stats "llm")))
 
 (define (all-count)
   (+ (hash-ref okc "session") (hash-ref failc "session")
      (hash-ref okc "mixed") (hash-ref failc "mixed")
      (hash-ref okc "search") (hash-ref failc "search")
-     (hash-ref okc "rebind") (hash-ref failc "rebind")))
+     (hash-ref okc "rebind") (hash-ref failc "rebind")
+     (hash-ref okc "llm") (hash-ref failc "llm")))
 
 (define (seed-docs!)
   (let loop ((i 0))
@@ -272,13 +276,17 @@
                             #f))
                       (fiber:sleep 100)
                       (post (+ k 1)))))
+              (let wait ((n 0))
+                (if (or (>= ws-received ws-expected) (>= n 50))
+                    #f
+                    (begin (fiber:sleep 100) (wait (+ n 1)))))
               (set! ws-stop? #t)
-              (fiber:sleep 600)
+              (fiber:sleep 200)
               (for-each (lambda (ws) (try (ws:client-close ws) (catch (e) #f))) wss)
               (for-each (lambda (fid) (if fid (try (fiber:join fid) (catch (e) #f)) #f)) fids)))
           (let ((ws (try (ws:client-open host http-port
                                          (string-append "/live?call_id=" call)
-                                         token)
+                                         token 'proto)
                          (catch (e) #f))))
             (if (not ws) (set! ws-open-fail (+ ws-open-fail 1)) #f)
             (loop (+ i 1) (if ws (cons ws wss) wss)))))))
@@ -305,6 +313,29 @@
     ; argument order sampled (now - t0) first, which is why every failing
     ; rebind showed P50 0 ms even when the request took time.
     (record! "rebind" (- (now) t0) ok)))
+
+(define (llm-worker w end)
+  (let ((call (string-append "bench-llm-" (number->string w)))
+        (t0 (now)))
+    (req "POST" "/api/v1/sessions"
+         (hash "call_id" call "agent_id" "agent-llm" "started_at_ms" t0))
+    (req "POST" (string-append "/api/v1/sessions/" call "/segments")
+         (hash "segment_index" 0 "speaker" "customer"
+               "text" "我申请退款，金额一直没到账，请帮我处理。"
+               "start_ms" 0 "end_ms" 1000 "is_final" #t))
+    (let loop ((i 0))
+      (if (or stop? (>= (now) end))
+          #f
+          (let ((s0 (now)))
+            (hit! "llm" s0 (req "POST"
+                               (string-append "/api/v1/tickets/" call "/summary")
+                               #f 10000))
+            (fiber:sleep 50)
+            (loop (+ i 1)))))))
+
+(define (llm-phase)
+  (let ((end (+ (now) llm-ms)))
+    (join-all (start-workers llm-fibers llm-worker end))))
 
 (define (rebind-phase)
   (let ((end (+ (now) rebind-ms)))
@@ -352,7 +383,7 @@
     (if stop?
         #f
         (begin
-          (let ((kb (statm-kb "/proc/self/statm")))
+          (let ((kb (service-rss)))
             (if (> kb rss-peak) (set! rss-peak kb) #f))
           (fiber:sleep 100)
           (loop)))))
@@ -374,7 +405,7 @@
                            (number->string (hash-ref x "p95_ms")) " | "
                            (number->string (hash-ref x "p99_ms")) " |\n")))
         ""
-        (list "session" "mixed" "search" "rebind"))
+        (list "session" "mixed" "search" "rebind" "llm"))
       "\n"
       "| 指标 | 值 |\n|---|---|\n"
       "| 总请求 | " (number->string (hash-ref summary "total_requests")) " |\n"
@@ -409,7 +440,9 @@
       ;; 3) BM25 + pgvector + RRF
       (let ((end (+ (now) search-ms)))
         (join-all (start-workers search-fibers search-worker end)))
-      ;; 4) 流量下的 evo rebind / rollback
+      ;; 4) mock LLM 摘要并发
+      (llm-phase)
+      ;; 5) 流量下的 evo rebind / rollback
       (rebind-phase)
       (set! stop? #t)
       (fiber:sleep 300)
@@ -418,9 +451,9 @@
              (lats (all-lats))
              (total (all-count))
              (ok (+ (hash-ref okc "session") (hash-ref okc "mixed")
-                    (hash-ref okc "search") (hash-ref okc "rebind")))
+                    (hash-ref okc "search") (hash-ref okc "rebind") (hash-ref okc "llm")))
              (fail (+ (hash-ref failc "session") (hash-ref failc "mixed")
-                      (hash-ref failc "search") (hash-ref failc "rebind")))
+                      (hash-ref failc "search") (hash-ref failc "rebind") (hash-ref failc "llm")))
              (elapsed (- (now) t-all))
              (summary (hash
                         "mode" (if smoke? "smoke" "standard")
@@ -436,7 +469,8 @@
                         "workloads" (hash "session" (summary-of "session" sess-ms)
                                           "mixed" (summary-of "mixed" rebind-ms)
                                           "search" (summary-of "search" search-ms)
-                                          "rebind" (summary-of "rebind" rebind-ms))
+                                          "rebind" (summary-of "rebind" rebind-ms)
+                                          "llm" (summary-of "llm" llm-ms))
                         "rss_kb" (hash "start" rss-start "end" rss-end "peak" rss-top)
                         "pg_active_peak" pg-active-peak
                         "pg_connections_peak" pg-conn-peak

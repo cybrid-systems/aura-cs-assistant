@@ -9,9 +9,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.rstrip("/")
         n = int(self.headers.get("Content-Length", "0") or 0)
+        body = b""
         if n:
-            try: self.rfile.read(n)
+            try: body = self.rfile.read(n)
             except Exception: pass
+        prompt = ""
+        try:
+            prompt = json.dumps(json.loads(body.decode() or "{}"), ensure_ascii=False)
+        except Exception:
+            pass
         if path.endswith("/slow/chat/completions"):
             time.sleep(5)
         if path.endswith("/401/chat/completions"):
@@ -20,7 +26,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(429, {"error": {"message": "rate limited"}})
         if path.endswith("/500/chat/completions"):
             return self.send(500, {"error": {"message": "server error"}})
-        if path.endswith("/json/chat/completions"):
+        if path.endswith("/json/chat/completions") or ("category" in prompt or "工单摘要" in prompt):
             content = json.dumps({"category":"退款","issue":"退款未到账","actions_done":"已核实订单","follow_up":"提交财务复核","urgency":"high"}, ensure_ascii=False)
         else:
             content = "请先确认订单状态,再向客户说明退款时效,并给出下一步时间点。"

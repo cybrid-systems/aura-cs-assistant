@@ -47,7 +47,7 @@ CS_FIXTURE=sim/sample-ticket.json CS_TOKEN=demo-token aura --preset prod --grant
 
 坐席页通话编号改成 `call-ticket-001`，右侧「工单」页会看到预填。默认模板会抽出姓名、手机号、订单号、型号、地址、问题类型，并把诉求摘要拼出来。低置信字段带红框。改完点「保存修改」，通话结束后点「确认工单」。确认之后不能再改。
 
-`CS_TOKENS` 的格式是 `租户:坐席:角色:令牌`(角色 `admin`/`agent`/`readonly`;旧的 `租户:令牌` 仍按 agent 解析),多个租户用逗号隔开。请求带 `Authorization: Bearer <令牌>`。浏览器的 WebSocket 不能自带这个头，所以坐席页把令牌放在查询参数 `token` 里，别的客户端仍然可以带头。
+`CS_TOKENS` 的格式是 `租户:坐席:角色:令牌`(角色 `admin`/`agent`/`readonly`;旧的 `租户:令牌` 仍按 agent 解析),多个租户用逗号隔开。请求带 `Authorization: Bearer <令牌>`。浏览器的 WebSocket 不能自带这个头，坐席页改用 `Sec-WebSocket-Protocol: bearer.<令牌>`；令牌不进入 URL、浏览器历史或 console 日志。
 
 热更新分两条:敏感词 `sensitive-words` 返回 `rules:rows` 的全局数据,规则变更直接原子换数据(set!),不再 rebind 代码;工单 `ticket-config` 和演进审批仍走 `(mutate :rebind ...)`。进程用 prod 预设,授予 `mutate:rebind`、`network`(`net` 同样)和 `ffi`(ONNX 需要)。`set-code`、`eval` 和 `mutate :set-body` 不参与热更新。工单/演进 rebind 失败就换回旧定义,并把库写回提交前的快照。
 
@@ -224,12 +224,18 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `POST` | `/api/v1/sessions/:call_id/end` | `{ended_at_ms}` |
 | `GET` | `/api/v1/sessions/:call_id` | 当前转写、告警、工单和知识推荐快照 |
 | `GET` | `/api/v1/sessions/:call_id/events` | 同一份视图的 SSE。先一条 `snapshot`，之后每条 `update` |
-| `GET` | `/api/v1/live` | WebSocket。查询参数 `call_id`，令牌用 `Authorization` 或 `token` |
+| `GET` | `/api/v1/live` | WebSocket。查询参数 `call_id`；令牌用 `Authorization` 或 `Sec-WebSocket-Protocol: bearer.<token>` |
+| `GET` | `/api/v1/healthz` | 进程存活探针 |
+| `GET` | `/api/v1/readyz` | PG/迁移、ONNX、LISTEN、Kafka（启用时）就绪；未就绪 503 |
+| `GET` | `/api/v1/metrics` | 主端口 Prometheus 文本 |
+| `GET` | `/metrics` | 独立 `CS_METRICS_PORT`（部署默认 9090）的 Prometheus 文本 |
+| `GET` | `/api/v1/me` | `{tenant,agent,role}`，工作台角色门控 |
 | `GET` | `/api/v1/rules` | 本租户规则 |
 | `POST` | `/api/v1/rules` | `{word, level, group, enabled}`，成功后立即生效。`PUT` 返回 405，`Allow` 列出已注册方法 |
 | `GET` | `/api/v1/rules/audit` | 本租户告警规则变更记录 |
 | `GET` | `/api/v1/tickets/:call_id` | 当前草稿 |
 | `POST` | `/api/v1/tickets/:call_id/fields` | `{field_key, value}`，人工修改，来源记为 `user` |
+| `POST` | `/api/v1/tickets/:call_id/summary` | AI 五字段摘要（LLM/本地兜底） |
 | `POST` | `/api/v1/tickets/:call_id/confirm` | 通话结束后确认。必填没填会拒绝 |
 | `GET` | `/api/v1/ticket/config` | 当前已装上的模板、字段、词槽 |
 | `POST` | `/api/v1/ticket/slots` | 热更新一个词槽 |
@@ -243,6 +249,7 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `POST` | `/api/v1/kb/search` | `{query, top_k?}`，手动试双路检索 |
 | `GET` | `/api/v1/sessions/:call_id/recommendations` | 本通话已经推过的推荐 |
 | `POST` | `/api/v1/recommendations/:rec_id/feedback` | `{action: "adopt" 或 "dismiss"}` |
+| `POST` | `/api/v1/llm/suggestions/:id/feedback` | LLM 话术采纳/忽略反馈 |
 | `GET` | `/api/v1/evo/metrics` | 本租户采纳率。查询参数 `template_id` 按模板键过滤 |
 | `GET` | `/api/v1/evo/proposals` | 本租户演进提案 |
 | `POST` | `/api/v1/evo/proposals/generate` | 从坐席修改样本生成提案并离线回放。可选 `sensitive_word` |
