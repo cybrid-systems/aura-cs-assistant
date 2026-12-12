@@ -1,0 +1,120 @@
+; 通话结束后的轻量质检：及时回应、告警处理、工单完整、建议采纳。
+; 分数和明细都来自数据库里的合成通话记录，不额外猜测。
+(require "std/string" all:)
+(require "std/hash" all:)
+(require "lib/util")
+(require "lib/db")
+(require "lib/ticket/draft")
+
+(define (qa:pct n total)
+  (if (= total 0) 0 (as-int (+ 0.5 (* 1.0 (/ n total))))))
+
+(define (qa:timeout-ms c tenant)
+  (let ((v (db:value c "SELECT threshold FROM risk_rules WHERE tenant_id = $1 AND rule_key = 'agent_timeout' AND enabled" (list tenant))))
+    (if (number? v) (* 1000 (as-int v)) 20000)))
+
+(define (qa:response-item c tenant call)
+  (let ((segments (db:all c
+                    "SELECT segment_index, speaker, start_ms, end_ms FROM transcript_segments WHERE tenant_id = $1 AND call_id = $2 AND is_final ORDER BY segment_index"
+                    (list tenant call)))
+        (limit (qa:timeout-ms c tenant)))
+    (let loop ((ss segments) (customer 0) (timely 0))
+      (cond
+        ((null? ss)
+         (let ((score (if (= customer 0) 25 (as-int (+ 0.5 (* 25.0 (/ timely customer)))))))
+           (hash "key" "response" "label" "及时回应" "score" score "max" 25
+                 "detail" (if (= customer 0) "没有客户 final 句" (string-append (number->string timely) "/" (number->string customer) " 句在阈值内回应")))))
+        ((string=? (list-ref (car ss) 1) "customer")
+         (let* ((idx (list-ref (car ss) 0))
+                (end (list-ref (car ss) 3))
+                (agent (let find ((as (cdr ss)))
+                         (cond ((null? as) #f)
+                               ((and (string=? (list-ref (car as) 1) "agent")
+                                     (> (list-ref (car as) 0) idx)
+                                     (>= (list-ref (car as) 2) end))
+                                (car as))
+                               (else (find (cdr as))))))
+                (ok (and agent (<= (- (list-ref agent 2) end) limit))))
+           (loop (cdr ss) (+ customer 1) (if ok (+ timely 1) timely))))
+        (else (loop (cdr ss) customer timely))))))
+
+(define (qa:alert-item c tenant call)
+  (let* ((alerts (db:value c "SELECT count(*) FROM alerts WHERE tenant_id = $1 AND call_id = $2" (list tenant call)))
+         (events (db:all c "SELECT status FROM risk_events WHERE tenant_id = $1 AND call_id = $2" (list tenant call)))
+         (open (let loop ((es events) (n 0))
+                 (if (null? es) n
+                     (loop (cdr es) (if (string=? (list-ref (car es) 0) "open") (+ n 1) n))))))
+    (hash "key" "alerts" "label" "告警处理" "max" 25
+          "score" (cond ((= (as-int alerts) 0) 25)
+                        ((> open 0) 10)
+                        ((pair? events) 25)
+                        (else 15))
+          "detail" (string-append "告警 " (number->string alerts) " 条，未处理风险事件 " (number->string open) " 个"))))
+
+(define (qa:ticket-item c tenant call)
+  (let* ((ticket (try (ticket:present c tenant call) (catch (e) #f)))
+         (state (if (hash? ticket) (hash-ref ticket "state" "") "none"))
+         (missing (if (hash? ticket) (hash-ref ticket "missing_required" (list)) (list))))
+    (hash "key" "ticket" "label" "工单完整" "max" 25
+          "score" (cond ((string=? state "confirmed") 25)
+                        ((and (string=? state "ready") (null? missing)) 25)
+                        ((string=? state "ready") 10)
+                        ((string=? state "draft") 8)
+                        (else 5))
+          "detail" (string-append "工单状态 " state
+                                  (if (pair? missing)
+                                      (string-append "，缺 " (number->string (length missing)) " 个必填")
+                                      "")))))
+
+(define (qa:suggestion-item c tenant call)
+  (let ((rows (db:all c "SELECT feedback FROM llm_suggestions WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
+    (let loop ((rs rows) (used 0) (total 0))
+      (if (null? rs)
+          (hash "key" "suggestion" "label" "建议采纳" "max" 25
+                "score" (if (= total 0) 15 (as-int (+ 0.5 (* 25.0 (/ used total)))))
+                "detail" (if (= total 0) "没有话术建议" (string-append (number->string used) "/" (number->string total) " 条被采纳或改写")))
+          (let ((fb (list-ref (car rs) 0)))
+            (loop (cdr rs)
+                  (if (or (string=? fb "adopt") (string=? fb "edit")) (+ used 1) used)
+                  (+ total 1)))))))
+
+(define (qa:generate-conn! c tenant call)
+  (let* ((items (list (qa:response-item c tenant call)
+                      (qa:alert-item c tenant call)
+                      (qa:ticket-item c tenant call)
+                      (qa:suggestion-item c tenant call)))
+         (score (let loop ((xs items) (n 0))
+                  (if (null? xs) n (loop (cdr xs) (+ n (hash-ref (car xs) "score" 0))))))
+         (now (as-int (current-time-ms))))
+    (db:exec c
+      "INSERT INTO qa_reports (tenant_id, call_id, score, items_json, created_at_ms) VALUES ($1, $2, $3, $4::jsonb, $5) ON CONFLICT (tenant_id, call_id) DO UPDATE SET score = EXCLUDED.score, items_json = EXCLUDED.items_json, created_at_ms = EXCLUDED.created_at_ms"
+      (list tenant call score (json-encode (json-array items)) now))
+    (hash "call_id" call "score" score "items" (json-array items) "created_at_ms" now)))
+
+(define (qa:generate! pool tenant call)
+  (db:with pool (lambda (c) (db:transaction c (lambda () (qa:generate-conn! c tenant call))))))
+
+(define (qa:items-of s)
+  (if (string? s) (try (json-parse s) (catch (e) (list))) (list)))
+
+(define (qa:row->hash r)
+  (hash "call_id" (if (string? (list-ref r 0)) (list-ref r 0) "")
+        "score" (if (number? (list-ref r 1)) (list-ref r 1) 0)
+        "items" (json-array (qa:items-of (list-ref r 2)))
+        "created_at_ms" (if (number? (list-ref r 3)) (list-ref r 3) 0)))
+
+(define (qa:list pool tenant limit)
+  (db:with pool
+    (lambda (c)
+      (map qa:row->hash
+           (db:all c
+             (string-append "SELECT call_id, score, items_json::text, created_at_ms FROM qa_reports WHERE tenant_id = $1 ORDER BY created_at_ms DESC, call_id LIMIT " (number->string (as-int limit)))
+             (list tenant))))))
+
+(define (qa:get pool tenant call)
+  (db:with pool
+    (lambda (c)
+      (let ((r (db:one c
+                 "SELECT call_id, score, items_json::text, created_at_ms FROM qa_reports WHERE tenant_id = $1 AND call_id = $2"
+                 (list tenant call))))
+        (if r (qa:row->hash r) #f)))))

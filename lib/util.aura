@@ -102,7 +102,7 @@
              (car xs) (cdr xs))))
 
 ; CS_TOKENS: tenant:token (旧格式, agent=default, role=agent)
-;            tenant:agent:role:token (role=admin|agent|readonly)
+;            tenant:agent:role:token (role=admin|agent|readonly|supervisor)
 (define (parse-tokens spec)
   (let loop ((parts (string-split (if (string? spec) spec "") ",")) (acc (list)))
     (if (null? parts)
@@ -117,7 +117,7 @@
                (loop (cdr parts)
                      (cons (hash "tenant" (car xs)
                                  "agent" (cadr xs)
-                                 "role" (if (member? role (list "admin" "agent" "readonly")) role "agent")
+                                 "role" (if (member? role (list "admin" "agent" "readonly" "supervisor")) role "agent")
                                  "token" (join-colon (cdddr xs)))
                            acc))))
             ((and (= (length xs) 2)

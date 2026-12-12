@@ -8,10 +8,11 @@ AURA_BIN="${AURA_BIN:-$(command -v aura || true)}"
 PORT="${CONSOLE_PORT:-18150}"
 ADMIN="bench-token"
 AGENT="agent-token"
+SUP="sup-token"
 DB="${CONSOLE_PGDATABASE:-cs_console}"
 . scripts/prepare-packages.sh >/dev/null
 . .local-packages/env
-export PGDATABASE="$DB" CS_TOKENS="bench:agent:admin:$ADMIN,bench:agent:agent:$AGENT"
+export PGDATABASE="$DB" CS_TOKENS="bench:agent:admin:$ADMIN,bench:agent:agent:$AGENT,bench:sup:supervisor:$SUP"
 export CS_HTTP_PORT="$PORT" CS_METRICS_PORT=0 CS_RESET=1
 export AURA_PATH="$ROOT/vendor" AURA_PKG_PROJECT="$ROOT"
 unset AURA_SANDBOX AURA_ONNX_EXT DEEPSEEK_API_KEY LLM_API_KEY CS_EMBED_ENGINE
@@ -29,7 +30,7 @@ trap cleanup EXIT
 for _ in $(seq 1 120); do curl -fsS "http://127.0.0.1:$PORT/api/v1/readyz" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "http://127.0.0.1:$PORT/api/v1/healthz" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/" > /tmp/console-page.html
-for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer kb-manager kb-ingest kb-doc-list feedback-summary kb-gaps feedback-refresh; do
+for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer kb-manager kb-ingest kb-doc-list feedback-summary kb-gaps feedback-refresh supervisor-sessions risk-events qa-reports coach-banner; do
   grep -q "id=\"$id\"" /tmp/console-page.html || { echo "FAIL: missing $id" >&2; exit 1; }
 done
 if grep -Eq '<script[^>]+src=|<link[^>]+href="https?://' /tmp/console-page.html; then echo "FAIL: external asset" >&2; exit 1; fi
@@ -88,6 +89,29 @@ EDIT=$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/llm/suggestions/$SID/
 [ "$(printf '%s' "$EDIT" | jq -r .final_text)" = '先核对订单，再承诺 1-3 个工作日到账。' ]
 [ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/llm/suggestions/$SID/feedback" -H 'Content-Type: application/json' -d '{"action":"edit"}' -o /dev/null -w '%{http_code}')" = 400 ]
 [ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/tickets/$CALL/summary" -H 'Content-Type: application/json' -d '{}' -o /dev/null -w '%{http_code}')" = 200 ]
+# supervisor role, risk events, coach, escalation and QA
+[ "$(tok "$SUP" "http://127.0.0.1:$PORT/api/v1/supervisor/sessions" -o /dev/null -w '%{http_code}')" = 200 ]
+[ "$(tok "$AGENT" "http://127.0.0.1:$PORT/api/v1/supervisor/sessions" -o /dev/null -w '%{http_code}')" = 403 ]
+[ "$(tok "$AGENT" "http://127.0.0.1:$PORT/api/v1/risk/events" -o /dev/null -w '%{http_code}')" = 403 ]
+[ "$(tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/risk/rules" -H 'Content-Type: application/json' -d '{"rule_key":"agent_timeout","kind":"agent_timeout","threshold":20,"level":"important","enabled":true}' -o /dev/null -w '%{http_code}')" = 200 ]
+[ "$(tok "$SUP" -X POST "http://127.0.0.1:$PORT/api/v1/risk/rules" -H 'Content-Type: application/json' -d '{"rule_key":"agent_timeout","kind":"agent_timeout","threshold":20,"level":"important","enabled":true}' -o /dev/null -w '%{http_code}')" = 403 ]
+tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/rules" -H 'Content-Type: application/json' -d '{"word":"升级投诉","level":"urgent","group":"risk","enabled":true}' >/dev/null
+RISK="call-risk-$(date +%s)"
+tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions" -H 'Content-Type: application/json' -d "{\"call_id\":\"$RISK\",\"agent_id\":\"agent\",\"started_at_ms\":1000}" >/dev/null
+tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions/$RISK/segments" -H 'Content-Type: application/json' -d '{"segment_index":0,"speaker":"customer","text":"我要升级投诉","start_ms":1001,"end_ms":1500,"is_final":true}' >/dev/null
+EV=$(tok "$SUP" "http://127.0.0.1:$PORT/api/v1/risk/events?status=open&limit=50")
+EID=$(printf '%s' "$EV" | jq -r --arg c "$RISK" '.events[] | select(.call_id==$c and .rule_key=="urgent_alert") | .id' | head -1)
+[ -n "$EID" ]
+[ "$(tok "$SUP" -X POST "http://127.0.0.1:$PORT/api/v1/risk/events/$EID/handle" -H 'Content-Type: application/json' -d '{}' | jq -r .status)" = handled ]
+[ "$(tok "$SUP" -X POST "http://127.0.0.1:$PORT/api/v1/sessions/$RISK/coach" -H 'Content-Type: application/json' -d '{"text":"先安抚客户"}' -o /dev/null -w '%{http_code}')" = 200 ]
+ESC=$(tok "$SUP" -X POST "http://127.0.0.1:$PORT/api/v1/tickets/$RISK/escalate" -H 'Content-Type: application/json' -d '{"to_agent":"sup","reason":"客户要求升级"}')
+[ "$(printf '%s' "$ESC" | jq -r .status)" = open ]
+[ "$(tok "$SUP" "http://127.0.0.1:$PORT/api/v1/ticket/escalations?call_id=$RISK" | jq -r '.escalations | length')" = 1 ]
+tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions/$RISK/segments" -H 'Content-Type: application/json' -d '{"segment_index":1,"speaker":"agent","text":"我马上处理","start_ms":1600,"end_ms":2000,"is_final":true}' >/dev/null
+tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions/$RISK/end" -H 'Content-Type: application/json' -d '{"ended_at_ms":3000}' >/dev/null
+[ "$(tok "$SUP" "http://127.0.0.1:$PORT/api/v1/qa/reports/$RISK" | jq -r '.score >= 0')" = true ]
+[ "$(tok "$AGENT" "http://127.0.0.1:$PORT/api/v1/qa/reports/$RISK" -o /dev/null -w '%{http_code}')" = 403 ]
+
 # feedback summary and gaps (admin)
 GAPCALL="call-gap-$(date +%s)"
 tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions" -H 'Content-Type: application/json' -d "{\"call_id\":\"$GAPCALL\",\"agent_id\":\"agent\",\"started_at_ms\":1000}" >/dev/null

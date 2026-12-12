@@ -119,6 +119,17 @@
   .version-row { display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--line); padding: 6px 0; font-size: 12px; }
   .version-row .grow { flex: 1; }
   .file-drop { border: 1px dashed #9fb6cc; border-radius: 8px; padding: 10px; text-align: center; color: var(--muted); font-size: 12px; margin: 6px 0; }
+  .coach-banner { position: fixed; top: 62px; left: 50%; transform: translateX(-50%); z-index: 35; display: flex; align-items: center; gap: 10px; max-width: 90vw; padding: 9px 14px; border: 1px solid #f0c48a; border-left: 5px solid var(--warn); border-radius: 10px; background: #fff8ed; box-shadow: 0 6px 18px #10182022; font-size: 14px; }
+  .coach-banner b { color: var(--warn); white-space: nowrap; }
+  .coach-banner button { margin: 0; }
+  .risk-card { border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 9px; padding: 9px; margin-bottom: 8px; background: #fff; }
+  .risk-card.urgent { border-left-color: var(--urgent); background: #fff7f6; }
+  .risk-card.important { border-left-color: var(--warn); }
+  .risk-card.hint { border-left-color: var(--ok); }
+  .risk-card .top { display: flex; gap: 8px; align-items: baseline; }
+  .risk-card .top b { flex: 1; }
+  .risk-card .actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+  .risk-card .actions button { margin: 0; }
   [hidden] { display: none !important; }
   @media (max-width: 1100px) { main { grid-template-columns: 228px minmax(0, 1fr); } main > section.right { grid-column: 1 / -1; max-height: 42vh; } }
   @media (max-width: 960px) {
@@ -140,6 +151,12 @@
   <button class="icon-btn" id="open-drawer" type="button" title="设置与管理">设置</button>
   <button class="icon-btn" id="open-help" type="button" title="快捷键">?</button>
 </header>
+
+<div class="coach-banner" id="coach-banner" hidden>
+  <b>主管提示</b>
+  <span id="coach-text"></span>
+  <button class="btn ghost small" id="coach-close" type="button">知道了</button>
+</div>
 
 <main>
   <section>
@@ -179,6 +196,7 @@
     <button class="on" data-view="connection" type="button">连接与词库</button>
     <button data-view="knowledge" type="button">知识库</button>
     <button data-view="feedback" type="button">反馈与缺口</button>
+    <button data-view="supervisor" id="supervisor-nav" type="button" hidden>主管台</button>
     <button data-view="search" type="button">检索测试</button>
     <button data-view="evo" type="button">演进</button>
   </div>
@@ -274,6 +292,22 @@
       </div>
     </div>
 
+    <div class="drawer-view" data-view="supervisor" id="supervisor-view" hidden>
+      <div class="group">
+        <h3>风险事件</h3>
+        <div class="muted">urgent 告警、客户说完后超时未回应、超长通话；主管请求时惰性扫描。</div>
+        <div id="risk-events" style="margin-top:8px"></div>
+      </div>
+      <div class="group">
+        <h3>进行中通话</h3>
+        <div id="supervisor-sessions"></div>
+      </div>
+      <div class="group">
+        <h3>质检报告</h3>
+        <div id="qa-reports"></div>
+      </div>
+    </div>
+
     <div class="drawer-view" data-view="search" hidden>
       <div class="group" id="kb-tools">
         <h3>混合检索</h3>
@@ -351,6 +385,8 @@
     kbFilename: "",
     kbPreviewStamp: "",
     kbTags: [],
+    supervisorSocket: null,
+    supervisorRetry: 0,
     activeSuggestion: 0,
     editing: false,
     drawer: "",
@@ -447,6 +483,12 @@
     });
     const fb = $("feedback-refresh");
     if (fb) fb.disabled = !admin;
+    const supNav = $("supervisor-nav");
+    if (supNav) supNav.hidden = !isSupervisor();
+    if (!isSupervisor() && ui.supervisorSocket) {
+      try { ui.supervisorSocket.close(); } catch (err) { /* closed */ }
+      ui.supervisorSocket = null;
+    }
   }
 
   async function loadMe() {
@@ -555,9 +597,11 @@
       let data = {};
       try { data = JSON.parse(ev.data); } catch (err) { return; }
       if (data.type === "error") { setStatus(data.error || "监听失败"); return; }
+      if (data.type === "coach") { showCoach(data); return; }
       if (data.type === "snapshot") applyView(data, true);
       else if (data.type === "update") applyView(data, false);
     });
+    if (ui.socket.readyState === 1) paintWs(true);
     ui.socket.addEventListener("close", () => {
       paintWs(false);
       if (!ui.running || gen !== ui.generation) return;
@@ -951,6 +995,7 @@
     if (name === "evo") loadEvo();
     if (name === "knowledge") loadKnowledgeDocs();
     if (name === "feedback") loadFeedback();
+    if (name === "supervisor") { loadSupervisor(); connectSupervisor(); }
   }
 
   // ---------- 反馈与缺口 ----------
@@ -1021,6 +1066,136 @@
     }
     setText("feedback-msg", "统计范围 " + Math.round((to - from) / 86400000) + " 天");
     renderFeedback(sum.data, gaps.ok ? (gaps.data.gaps || []) : []);
+  }
+
+  // ---------- 主管台与质检 ----------
+  function isSupervisor() { return ui.me.role === "supervisor" || ui.me.role === "admin"; }
+  function riskLevelName(level) {
+    return level === "urgent" ? "紧急" : (level === "important" ? "重要" : (level === "hint" ? "提示" : "正常"));
+  }
+  function renderRiskEvents(rows) {
+    const box = $("risk-events");
+    box.textContent = "";
+    if (!rows.length) { box.appendChild(el("div", "empty", "没有未处理风险事件")); return; }
+    rows.forEach((e) => {
+      const card = el("div", "risk-card " + (e.level || "hint"));
+      const top = el("div", "top");
+      top.appendChild(el("b", "", (riskLevelName(e.level)) + " · " + e.call_id));
+      top.appendChild(el("span", "muted", e.rule_key + " · " + fmtTime(e.created_at_ms)));
+      card.appendChild(top);
+      card.appendChild(el("div", "muted", e.detail || ""));
+      const bar = el("div", "actions");
+      const handle = el("button", "btn small", "标记已处理");
+      handle.type = "button";
+      handle.disabled = !isSupervisor();
+      handle.addEventListener("click", async () => {
+        const res = await api("POST", "/api/v1/risk/events/" + e.id + "/handle", {});
+        setStatus(res.ok ? "风险事件已处理" : ((res.data && res.data.error) || "处理失败"));
+        loadSupervisor();
+      });
+      bar.appendChild(handle);
+      card.appendChild(bar);
+      box.appendChild(card);
+    });
+  }
+  function renderSupervisorSessions(rows) {
+    const box = $("supervisor-sessions");
+    box.textContent = "";
+    if (!rows.length) { box.appendChild(el("div", "empty", "暂无进行中通话")); return; }
+    rows.forEach((s) => {
+      const card = el("div", "risk-card " + (s.risk_level || "hint"));
+      const top = el("div", "top");
+      top.appendChild(el("b", "", s.call_id));
+      top.appendChild(el("span", "pill" + (s.risk_level === "urgent" ? "" : ""), riskLevelName(s.risk_level)));
+      top.appendChild(el("span", "muted", (s.agent_id || "") + " · " + fmtDuration(s.started_at_ms, 0)));
+      card.appendChild(top);
+      card.appendChild(el("div", "muted", s.last_text || "暂无转写"));
+      if ((s.risk_events || []).length) {
+        card.appendChild(el("div", "muted", "风险：" + s.risk_events.map((e) => e.rule_key).join("、")));
+      }
+      const bar = el("div", "actions");
+      const coach = el("button", "btn small", "发送提示");
+      coach.type = "button";
+      coach.addEventListener("click", async () => {
+        const text = prompt("给坐席的提示（1-500 字）", "先安抚客户，再确认订单状态。");
+        if (!text) return;
+        const res = await api("POST", "/api/v1/sessions/" + encodeURIComponent(s.call_id) + "/coach", { text });
+        setStatus(res.ok ? "提示已发送" : ((res.data && res.data.error) || "提示发送失败"));
+      });
+      const esc = el("button", "btn ghost small", "升级工单");
+      esc.type = "button";
+      esc.addEventListener("click", async () => {
+        const to = prompt("升级给谁（坐席/主管 agent id）", "sup");
+        if (to === null) return;
+        const reason = prompt("升级原因", "客户要求主管介入");
+        if (reason === null) return;
+        const res = await api("POST", "/api/v1/tickets/" + encodeURIComponent(s.call_id) + "/escalate", { to_agent: to, reason });
+        setStatus(res.ok ? "工单已升级" : ((res.data && res.data.error) || "升级失败"));
+        loadSupervisor();
+      });
+      bar.appendChild(coach);
+      bar.appendChild(esc);
+      card.appendChild(bar);
+      box.appendChild(card);
+    });
+  }
+  function renderQaReports(rows) {
+    const box = $("qa-reports");
+    box.textContent = "";
+    if (!rows.length) { box.appendChild(el("div", "empty", "还没有质检报告")); return; }
+    rows.forEach((r) => {
+      const card = el("div", "risk-card " + (r.score < 60 ? "urgent" : (r.score < 80 ? "important" : "hint")));
+      const top = el("div", "top");
+      top.appendChild(el("b", "", r.call_id));
+      top.appendChild(el("span", "muted", "得分 " + r.score + " · " + fmtTime(r.created_at_ms)));
+      card.appendChild(top);
+      (r.items || []).forEach((item) => {
+        const line = el("div", "muted", item.label + " " + item.score + "/" + item.max + " · " + (item.detail || ""));
+        card.appendChild(line);
+      });
+      box.appendChild(card);
+    });
+  }
+  async function loadSupervisor() {
+    if (!isSupervisor()) return;
+    const [sess, events, reports] = await Promise.all([
+      api("GET", "/api/v1/supervisor/sessions?limit=50"),
+      api("GET", "/api/v1/risk/events?status=open&limit=100"),
+      api("GET", "/api/v1/qa/reports?limit=30")
+    ]);
+    if (!sess.ok) { setText("status", (sess.data && sess.data.error) || "主管台读取失败"); return; }
+    renderSupervisorSessions(sess.data.sessions || []);
+    renderRiskEvents(events.ok ? (events.data.events || []) : []);
+    renderQaReports(reports.ok ? (reports.data.reports || []) : []);
+  }
+  function connectSupervisor() {
+    if (!isSupervisor() || !token() || ui.supervisorSocket) return;
+    const url = "ws://" + location.host + "/api/v1/supervisor/live";
+    let protocol = "bearer." + token();
+    try { ui.supervisorSocket = new WebSocket(url, [protocol]); } catch (err) { return; }
+    ui.supervisorSocket.addEventListener("message", (ev) => {
+      let data = {};
+      try { data = JSON.parse(ev.data); } catch (err) { return; }
+      if (data.type === "supervisor_snapshot") {
+        renderSupervisorSessions(data.sessions || []);
+        renderRiskEvents(data.events || []);
+        loadSupervisor();
+      } else if (data.type === "risk" || data.type === "escalation") {
+        loadSupervisor();
+      }
+    });
+    ui.supervisorSocket.addEventListener("close", () => {
+      ui.supervisorSocket = null;
+      if (isSupervisor() && ui.drawer === "supervisor") {
+        setTimeout(() => { if (ui.drawer === "supervisor") connectSupervisor(); }, 3000);
+      }
+    });
+  }
+  function showCoach(data) {
+    $("coach-text").textContent = (data.from_agent ? data.from_agent + "：" : "") + (data.text || "");
+    $("coach-banner").hidden = false;
+    clearTimeout(ui.coachTimer);
+    ui.coachTimer = setTimeout(() => { $("coach-banner").hidden = true; }, 20000);
   }
 
   // ---------- 知识库运营 ----------
@@ -1352,6 +1527,7 @@
   $("kb-versions").addEventListener("click", () => { if (ui.kbDoc) loadKbVersions(ui.kbDoc.doc_id); });
   $("kb-doc-filter").addEventListener("input", renderKnowledgeDocs);
   $("feedback-refresh").addEventListener("click", loadFeedback);
+  $("coach-close").addEventListener("click", () => { $("coach-banner").hidden = true; });
   $("feedback-days").addEventListener("change", loadFeedback);
   $("kb-format").addEventListener("change", () => { ui.kbPreviewStamp = ""; $("kb-ingest").disabled = true; });
   $("kb-drop").addEventListener("click", () => $("kb-file").click());
@@ -1408,6 +1584,9 @@
   loadMe().then(() => { ui.sessionStamp = ""; loadSessions(); });
   setInterval(() => { if (token()) { ui.sessionStamp = ""; loadSessions(); } }, 4000);
   setInterval(refreshReady, 8000);
+  setInterval(() => {
+    if (ui.drawer === "supervisor" && isSupervisor()) loadSupervisor();
+  }, 5000);
 </script>
 </body>
 </html>

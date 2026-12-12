@@ -1,0 +1,156 @@
+; 主管台、风险规则/SLA、提示、升级与质检报告的 HTTP 入口。
+; 角色：supervisor 与 admin；风险规则写入仅 admin。
+(require "std/webhook" all:)
+(require "std/string" all:)
+(require "lib/db")
+(require "lib/util")
+(require "lib/intake")
+(require "lib/risk")
+(require "lib/qa")
+
+(define *supervisor-pool* #f)
+
+(define (supervisor:http-bind! pool) (set! *supervisor-pool* pool))
+
+(define (supervisor:read-json req)
+  (try
+    (let ((body (hash-ref req "body" "")))
+      (if (or (not (string? body)) (string=? (string-trim body) ""))
+          (hash)
+          (let ((v (json-parse body))) (if (hash? v) v #f))))
+    (catch (e) #f)))
+
+(define (supervisor:param req name)
+  (hash-ref (hash-ref req "params" (hash)) name ""))
+
+(define (supervisor:id req)
+  (let ((s (supervisor:param req "id")))
+    (if (not (string? s)) #f
+        (let ((n (string->number s))) (if (and (number? n) (> n 0)) (as-int n) #f)))))
+
+(define (supervisor:call req)
+  (let ((s (supervisor:param req "call_id")))
+    (if (valid-id? s 64) s #f)))
+
+(define (supervisor:limit req default)
+  (let ((n (query-num (hash-ref req "query" "") "limit" default)))
+    (max 1 (min 200 (as-int n)))))
+
+(define (h-supervisor-sessions req)
+  (let ((tenant (hash-ref req "tenant")))
+    (risk:scan! *supervisor-pool* tenant)
+    (let* ((sessions (map sess-row->hash
+                          (intake:sessions *supervisor-pool* tenant "active" #f "" (supervisor:limit req 50))))
+           (events (risk:events *supervisor-pool* tenant "open" 100)))
+      (json-out 200 (hash "sessions" (json-array (risk:decorate sessions events))
+                          "events" (json-array events))))))
+
+(define (h-risk-rules-get req)
+  (json-out 200 (hash "rules" (json-array (risk:rules *supervisor-pool* (hash-ref req "tenant"))))))
+
+(define (h-risk-rules-post req)
+  (let ((obj (supervisor:read-json req)))
+    (if (not (hash? obj))
+        (json-out 400 (hash "error" "invalid json"))
+        (let ((key (hash-ref obj "rule_key" ""))
+              (kind (hash-ref obj "kind" ""))
+              (threshold (hash-ref obj "threshold" 0))
+              (level (hash-ref obj "level" "important"))
+              (enabled (jbool obj "enabled" #t)))
+          (cond
+            ((not (valid-id? key 64)) (json-out 400 (hash "error" "rule_key 不合法")))
+            ((not (or (string=? kind "urgent_alert") (string=? kind "agent_timeout")
+                      (string=? kind "long_call"))) (json-out 400 (hash "error" "kind 不合法")))
+            ((not (and (number? threshold) (>= threshold 0) (<= threshold 86400)))
+             (json-out 400 (hash "error" "threshold 不合法")))
+            ((not (valid-level? level)) (json-out 400 (hash "error" "level 不合法")))
+            (else
+             (json-out 200 (risk:save-rule! *supervisor-pool* (hash-ref req "tenant")
+                                            key kind (as-int threshold) level enabled))))))))
+
+(define (h-risk-events req)
+  (let* ((q (hash-ref req "query" ""))
+         (status (query-get q "status"))
+         (limit (supervisor:limit req 50)))
+    (json-out 200 (hash "events" (json-array (risk:events *supervisor-pool* (hash-ref req "tenant") status limit))))))
+
+(define (h-risk-handle req)
+  (let ((id (supervisor:id req)))
+    (if (not id)
+        (json-out 400 (hash "error" "缺少事件 id"))
+        (let ((r (risk:handle! *supervisor-pool* (hash-ref req "tenant") id (hash-ref req "agent" ""))))
+          (if (= (car r) 200) (json-out 200 (cdr r)) (json-out (car r) (hash "error" (cdr r))))))))
+
+(define (h-coach req)
+  (let ((call (supervisor:call req))
+        (obj (supervisor:read-json req)))
+    (cond
+      ((not call) (json-out 400 (hash "error" "缺少 call_id")))
+      ((not (hash? obj)) (json-out 400 (hash "error" "invalid json")))
+      (else
+       (let ((text (hash-ref obj "text" "")))
+         (if (or (not (string? text)) (string=? (string-trim text) "") (> (string-length text) 500))
+             (json-out 400 (hash "error" "text 需为 1-500 字"))
+             (let ((r (risk:coach! *supervisor-pool* (hash-ref req "tenant") call
+                                   (hash-ref req "agent" "") (string-trim text))))
+               (if (= (car r) 200) (json-out 200 (cdr r)) (json-out (car r) (hash "error" (cdr r)))))))))))
+
+(define (h-escalate req)
+  (let ((call (supervisor:call req))
+        (obj (supervisor:read-json req)))
+    (cond
+      ((not call) (json-out 400 (hash "error" "缺少 call_id")))
+      ((not (hash? obj)) (json-out 400 (hash "error" "invalid json")))
+      (else
+       (let ((to (hash-ref obj "to_agent" ""))
+             (reason (hash-ref obj "reason" "")))
+         (cond
+           ((and (string? to) (not (string=? to "")) (not (valid-id? to 64)))
+            (json-out 400 (hash "error" "to_agent 不合法")))
+           ((not (and (string? reason) (<= (string-length reason) 500)))
+            (json-out 400 (hash "error" "reason 不合法")))
+           (else
+            (let ((r (risk:escalate! *supervisor-pool* (hash-ref req "tenant") call
+                                     (hash-ref req "agent" "")
+                                     (if (string? to) to "")
+                                     (if (string? reason) (string-trim reason) ""))))
+              (if (= (car r) 200) (json-out 200 (cdr r)) (json-out (car r) (hash "error" (cdr r))))))))))))
+
+(define (h-escalations req)
+  (let ((call (query-get (hash-ref req "query" "") "call_id")))
+    (json-out 200 (hash "escalations"
+                        (json-array (risk:escalations *supervisor-pool* (hash-ref req "tenant") call))))))
+
+(define (h-escalation-status req)
+  (let ((id (supervisor:id req))
+        (obj (supervisor:read-json req)))
+    (cond
+      ((not id) (json-out 400 (hash "error" "缺少升级 id")))
+      ((not (hash? obj)) (json-out 400 (hash "error" "invalid json")))
+      (else
+       (let ((status (hash-ref obj "status" "")))
+         (let ((r (risk:transition! *supervisor-pool* (hash-ref req "tenant") id status (hash-ref req "agent" ""))))
+           (if (= (car r) 200) (json-out 200 (cdr r)) (json-out (car r) (hash "error" (cdr r))))))))))
+
+(define (h-qa-list req)
+  (json-out 200 (hash "reports" (json-array (qa:list *supervisor-pool* (hash-ref req "tenant") (supervisor:limit req 50))))))
+
+(define (h-qa-get req)
+  (let ((call (supervisor:call req)))
+    (if (not call)
+        (json-out 400 (hash "error" "缺少 call_id"))
+        (let ((r (qa:get *supervisor-pool* (hash-ref req "tenant") call)))
+          (if r (json-out 200 r) (json-out 404 (hash "error" "没有质检报告")))))))
+
+(define (supervisor:install-routes! server api-guard)
+  (webhook:route! server "/api/v1/supervisor/sessions" (list "GET") (api-guard h-supervisor-sessions))
+  (webhook:route! server "/api/v1/risk/rules" (list "GET") (api-guard h-risk-rules-get))
+  (webhook:route! server "/api/v1/risk/rules" (list "POST") (api-guard h-risk-rules-post))
+  (webhook:route! server "/api/v1/risk/events" (list "GET") (api-guard h-risk-events))
+  (webhook:route! server "/api/v1/risk/events/:id/handle" (list "POST") (api-guard h-risk-handle))
+  (webhook:route! server "/api/v1/sessions/:call_id/coach" (list "POST") (api-guard h-coach))
+  (webhook:route! server "/api/v1/tickets/:call_id/escalate" (list "POST") (api-guard h-escalate))
+  (webhook:route! server "/api/v1/ticket/escalations" (list "GET") (api-guard h-escalations))
+  (webhook:route! server "/api/v1/ticket/escalations/:id/status" (list "POST") (api-guard h-escalation-status))
+  (webhook:route! server "/api/v1/qa/reports" (list "GET") (api-guard h-qa-list))
+  (webhook:route! server "/api/v1/qa/reports/:call_id" (list "GET") (api-guard h-qa-get)))

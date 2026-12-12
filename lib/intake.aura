@@ -6,6 +6,7 @@
 (require "lib/kb/recommend")
 (require "lib/llm/suggest")
 (require "lib/events")
+(require "lib/qa")
 
 (define (seg->hash row)
   (hash "segment_index" (list-ref row 0)
@@ -102,6 +103,8 @@
             (if (db:inserted? result)
                 (begin
                   (try (ticket:refresh! c tenant call) (catch (e) #f))
+                  (db:savepoint-try c "qa_report"
+                                    (lambda () (qa:generate-conn! c tenant call)))
                   (hash "call_id" call "state" "closed" "ended_at_ms" ended))
                 #f)))))))
 
