@@ -1,0 +1,14 @@
+; One JSON object per line. Callers must pass only non-secret fields.
+(require "std/string" all:)
+(require "lib/util")
+
+(define (log:json! level event fields)
+  (if (not (string=? (env-str "CS_LOG_JSON" "0") "1"))
+      #f
+      (let ((h (if (hash? fields) fields (hash))))
+    (hash-set! h "ts_ms" (as-int (current-time-ms)))
+    (hash-set! h "level" level)
+    (hash-set! h "event" event)
+        (display (json-encode h))
+        (newline)
+        #t)))

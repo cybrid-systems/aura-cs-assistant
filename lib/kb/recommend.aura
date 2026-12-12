@@ -7,6 +7,7 @@
 (require "lib/kb/text")
 (require "lib/kb/rank")
 (require "lib/kb/embed")
+(require "lib/metrics")
 
 (define kb:live-k 3)
 (define kb:search-k 5)
@@ -104,7 +105,11 @@
                           k))))))
 
 (define (kb:search pool tenant query top-k)
-  (db:with pool (lambda (c) (kb:rank-conn c tenant query top-k))))
+  (let* ((t0 (current-time-ms))
+         (hits (db:with pool (lambda (c) (kb:rank-conn c tenant query top-k)))))
+    (metrics:observe! "kb_search_duration_ms" (- (current-time-ms) t0))
+    (if (null? hits) (metrics:inc! "kb_empty_total") #f)
+    hits))
 
 (define (insert-hit! c tenant call seg hit)
   (db:exec c

@@ -124,6 +124,24 @@ AURA_BIN=/path/to/aura AURA_PATH="$PWD/vendor" scripts/check-llm.sh
 
 没有可用真实 Key 时,`scripts/check-llm.sh` 全过即可;设置 `LLM_API_KEY` 后可用同一服务做真实联调。
 
+### 可观测性与生产部署
+
+- `GET /api/v1/healthz`:进程在监听;`GET /api/v1/health` 保留兼容。
+- `GET /api/v1/readyz`:检查 PG/迁移、ONNX(启用时)、LISTEN;任一未就绪返回 503。
+- Prometheus 文本:独立 `CS_METRICS_PORT`(部署默认 9090)上的 `GET /metrics`;主端口也有 `GET /api/v1/metrics` 兼容。包含 HTTP 请求/延迟、WS active/push 帧、LISTEN 重连、KB 检索耗时/空召回、LLM 成功/失败/降级、evo 采纳/回滚和规则版本。
+- JSON 行日志由 `CS_LOG_JSON=1` 开启(容器镜像默认);事件字段只含 provider/model/status/reason 等,不输出 Token、API Key 或密码。
+
+本地探针:
+
+```sh
+AURA_BIN=/path/to/aura AURA_PATH="$PWD/vendor" \
+  PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=aura PGDATABASE=cs_bench \
+  scripts/check-observability.sh
+PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=aura scripts/check-prod-db.sh
+```
+
+生产编排在 [`deploy/`](deploy/):非 root Dockerfile、PG19+pgvector、`cs_app` 非 superuser RLS 初始化、单/双实例 Compose。详见 [deploy/README.md](deploy/README.md)。
+
 ## 架构
 
 ```

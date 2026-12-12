@@ -1,4 +1,6 @@
 ; 进程内订阅。WebSocket 和 SSE 各登记一个发送过程，转写写入后按通话推送。
+(require "lib/metrics")
+
 (define *subs* (list))
 (define *sub-seq* 0)
 
@@ -31,6 +33,7 @@
               (let ((s (car xs)))
                 (if (and (string=? (hash-ref s "tenant") tenant)
                          (string=? (hash-ref s "call") call))
-                    (try ((hash-ref s "send") payload) (catch (e) #f))
+                    (begin (metrics:inc! "push_frames_total")
+                         (try ((hash-ref s "send") payload) (catch (e) #f)))
                     #f)
                 (loop (cdr xs))))))))

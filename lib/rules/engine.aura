@@ -2,6 +2,7 @@
 (require "lib/db")
 (require "lib/util")
 (require "lib/live/install")
+(require "lib/metrics")
 (require "std/string" all:)
 
 (define *rule-src* "(define (sensitive-words)\n  (list))")

@@ -5,6 +5,8 @@
 (require "std/string" all:)
 (require "std/list" all:)
 (require "lib/util")
+(require "lib/metrics")
+(require "lib/log")
 
 (define llm-default-base "https://api.deepseek.com/v1")
 (define llm-default-model "deepseek-v4.1-flash")
@@ -63,8 +65,10 @@
          (timeout (hash-ref opts "timeout_ms" (hash-ref cfg "timeout_ms")))
          (start (current-time-ms)))
     (if (= (string-length key) 0)
-        (hash "ok" #f "fallback" #t "status" 0 "error" "no-key"
-              "model" model "text" "" "ms" 0)
+        (begin (metrics:inc! "llm_fallbacks_total")
+               (log:json! "warn" "llm_fallback" (hash "provider" (hash-ref cfg "provider") "model" model "status" 0 "reason" "no-key"))
+               (hash "ok" #f "fallback" #t "status" 0 "error" "no-key"
+                     "model" model "text" "" "ms" 0))
         (let* ((body (json-encode
                        (hash "model" model
                              "messages" (json-array messages)
@@ -77,17 +81,24 @@
                                        body headers (llm:timeout-sec timeout) 'response)
                          (catch (e) (string-append "http-request: " (if (string? e) e ""))))))
           (if (string? raw)
-              (hash "ok" #f "fallback" #t "status" 0 "error" (llm:preview raw)
-                    "model" model "text" "" "ms" (- (current-time-ms) start))
+              (begin (metrics:inc! "llm_failures_total")
+                     (metrics:inc! "llm_fallbacks_total")
+                     (log:json! "warn" "llm_fallback" (hash "provider" (hash-ref cfg "provider") "model" model "status" 0 "reason" "transport"))
+                     (hash "ok" #f "fallback" #t "status" 0 "error" (llm:preview raw)
+                           "model" model "text" "" "ms" (- (current-time-ms) start)))
               (let ((status (if (number? (hash-ref raw "status" 0)) (hash-ref raw "status" 0) 0))
                     (text (llm:parse-choice raw)))
                 (if (or (< status 200) (>= status 300) (not (string? text)))
-                    (hash "ok" #f "fallback" #t "status" status
-                          "error" (if (string? text) "bad-response"
-                                      (llm:preview (hash-ref raw "body" "")))
-                          "model" model "text" "" "ms" (- (current-time-ms) start))
-                    (hash "ok" #t "fallback" #f "status" status "error" ""
-                          "model" model "text" text "ms" (- (current-time-ms) start)))))))))
+                    (begin (metrics:inc! "llm_failures_total")
+                           (metrics:inc! "llm_fallbacks_total")
+                           (log:json! "warn" "llm_fallback" (hash "provider" (hash-ref cfg "provider") "model" model "status" status "reason" "upstream"))
+                           (hash "ok" #f "fallback" #t "status" status
+                                 "error" (if (string? text) "bad-response"
+                                             (llm:preview (hash-ref raw "body" "")))
+                                 "model" model "text" "" "ms" (- (current-time-ms) start)))
+                    (begin (metrics:inc! "llm_success_total")
+                           (hash "ok" #t "fallback" #f "status" status "error" ""
+                                 "model" model "text" text "ms" (- (current-time-ms) start))))))))))
 
 (define (llm:complete system user . opts)
   (let* ((cfg (llm:config))

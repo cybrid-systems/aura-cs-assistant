@@ -1,0 +1,49 @@
+; Process-local Prometheus counters/gauges. Cells are created once at load;
+; increments use atomic cells so request fibers never race the registry.
+(require "std/string" all:)
+(require "std/list" all:)
+
+(define metric-names
+  (list "http_requests_total" "http_status_2xx_total" "http_status_4xx_total"
+        "http_status_5xx_total" "http_request_duration_ms_count"
+        "http_request_duration_ms_sum" "ws_active" "push_frames_total"
+        "listen_reconnects_total" "kb_search_duration_ms_count"
+        "kb_search_duration_ms_sum" "kb_empty_total" "llm_success_total"
+        "llm_failures_total" "llm_fallbacks_total" "evo_adopted_total"
+        "evo_rolled_back_total" "rules_installs_total" "rules_version"))
+
+(define *cells*
+  (let loop ((ns metric-names) (h (hash)))
+    (if (null? ns)
+        h
+        (begin (hash-set! h (car ns) (atomic:counter 0))
+               (loop (cdr ns) h)))))
+
+(define (metrics:value key)
+  (let ((c (hash-ref *cells* key #f)))
+    (if c (atomic:counter-value c) 0)))
+
+(define (metrics:inc! key . delta)
+  (let ((c (hash-ref *cells* key #f)))
+    (if c
+        (begin (atomic:add! c (if (pair? delta) (car delta) 1))
+               (atomic:counter-value c))
+        0)))
+
+(define (metrics:set! key value)
+  (let ((c (hash-ref *cells* key #f)))
+    (if c
+        (begin (atomic:add! c (- value (atomic:counter-value c))) value)
+        value)))
+
+(define (metrics:observe! name ms)
+  (metrics:inc! (string-append name "_count"))
+  (metrics:inc! (string-append name "_sum") (if (number? ms) ms 0))
+  #t)
+
+(define (metrics:render)
+  (let loop ((ns (sort metric-names string<?)) (acc ""))
+    (if (null? ns)
+        acc
+        (loop (cdr ns)
+              (string-append acc (car ns) " " (number->string (metrics:value (car ns))) "\n")))))

@@ -1,0 +1,47 @@
+; Dedicated unauthenticated metrics listener. The std/webhook health listener
+; owns /metrics on its ops port; this separate port serves app metrics only.
+(require "std/net" all:)
+(require "std/string" all:)
+(require "lib/metrics")
+
+(define *ms-on* #f)
+(define *ms-listener* #f)
+(define *ms-fid* #f)
+
+(define (metrics:http-answer c)
+  (let ((req (try (tcp-recv c 8192) (catch (e) ""))))
+    (if (and (string? req) (string-prefix? req "GET /metrics"))
+        (let ((body (metrics:render)))
+          (tcp-send c (string-append "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: "
+                                     (number->string (string-length body)) "\r\nConnection: close\r\n\r\n" body)))
+        (tcp-send c "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+    (try (tcp-close c) (catch (e) #f))))
+
+(define (metrics:start! port)
+  (if (or (not (number? port)) (<= port 0))
+      #f
+      (let ((l (try (tcp-listen port (env-str "CS_METRICS_HOST" "127.0.0.1")) (catch (e) #f))))
+        (if (not (number? l))
+            #f
+            (begin
+              (set! *ms-on* #t)
+              (set! *ms-listener* l)
+              (set! *ms-fid*
+                    (fiber:spawn
+                      (lambda ()
+                        (let loop ()
+                          (if (not *ms-on*)
+                              #f
+                              (let ((c (try (tcp-accept l) (catch (e) #f))))
+                                (if (number? c)
+                                    (begin (fiber:spawn (lambda () (metrics:http-answer c))) (loop))
+                                    (loop))))))))
+              port)))))
+
+(define (metrics:stop!)
+  (set! *ms-on* #f)
+  (if *ms-listener*
+      (begin (try (tcp-close *ms-listener*) (catch (e) #f))
+             (set! *ms-listener* #f)
+             #t)
+      #t))

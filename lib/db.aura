@@ -348,14 +348,27 @@
         (if (null? ss)
             #t
             (begin
-              (db:exec c (car ss) (list))
+              (try (db:exec c (car ss) (list))
+                   (catch (e)
+                     (if (and (string-prefix? (car ss) "CREATE EXTENSION")
+                              (> (db:value c "SELECT count(*) FROM pg_extension WHERE extname='vector'" (list)) 0))
+                         #t
+                         (raise e))))
               (loop (cdr ss))))))))
+
+(define (db:ready? pool)
+  (try
+    (db:with pool
+      (lambda (c)
+        (and (= (db:value c "SELECT 1" (list)) 1)
+             (> (db:value c "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='llm_suggestions'" (list)) 0))))
+    (catch (e) #f)))
 
 (define (db:reset! pool)
   (db:with-admin pool
     (lambda (c)
       (db:exec c
-        "TRUNCATE evo_audit, evo_proposals, evo_observations, kb_feedback, kb_recommendations, kb_chunks, kb_docs, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
+        "TRUNCATE llm_suggestions, evo_audit, evo_proposals, evo_observations, kb_feedback, kb_recommendations, kb_chunks, kb_docs, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
         (list))
       (db:exec c "ALTER SEQUENCE IF EXISTS kb_doc_seq RESTART WITH 1" (list)))))
 
