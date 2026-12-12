@@ -23,8 +23,17 @@
                   (loop (cdr xs) (cons (car xs) acc))))))
   #t)
 
-(define *hub-pending* (list))
+(define *hub-cap* 65536)
+(define *hub-slots* (make-vector *hub-cap* #f))
+(define *hub-seq* (atomic:counter 0))
+(define *hub-head* 0)
 (define *hub-dispatcher* #f)
+
+; MPSC ring: publishers take a unique sequence with an atomic add and write
+; distinct slots; one dispatcher fiber sends in order. The old shared-list
+; append/set lost the last frames under concurrent HTTP/end fibers.
+(define (hub:slot-index n) (modulo n *hub-cap*))
+
 (define (hub:publish-now! tenant call text)
   (if (not (string? text))
       #f
@@ -42,12 +51,18 @@
 
 (define (hub:dispatch-loop)
   (let loop ()
-    (if (null? *hub-pending*)
-        (fiber:sleep 1)
-        (let ((x (car *hub-pending*)))
-          (set! *hub-pending* (cdr *hub-pending*))
-          (hub:publish-now! (hash-ref x "tenant") (hash-ref x "call") (hash-ref x "text"))))
-    (loop)))
+    (let ((seq (atomic:counter-value *hub-seq*)))
+      (if (< *hub-head* seq)
+          (let ((x (vector-ref *hub-slots* (hub:slot-index *hub-head*))))
+            (if x
+                (hub:publish-now! (hash-ref x "tenant") (hash-ref x "call") (hash-ref x "text"))
+                #f))
+          (fiber:sleep 1))
+      (if (< *hub-head* seq)
+          (begin (set! *hub-head* (+ *hub-head* 1))
+                 (metrics:inc! "hub_dispatched_total")
+                 (loop))
+          (loop)))))
 
 (define (hub:start!)
   (if *hub-dispatcher*
@@ -55,5 +70,8 @@
       (begin (set! *hub-dispatcher* (fiber:spawn hub:dispatch-loop)) #t)))
 
 (define (hub:publish! tenant call text)
-  (set! *hub-pending* (append *hub-pending* (list (hash "tenant" tenant "call" call "text" text))))
-  #t)
+  (let ((i (atomic:add! *hub-seq* 1)))
+    (vector-set! *hub-slots* (hub:slot-index (- i 1))
+                 (hash "tenant" tenant "call" call "text" text))
+    (metrics:inc! "hub_enqueued_total")
+    #t))
