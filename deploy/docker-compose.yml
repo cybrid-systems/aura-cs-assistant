@@ -1,0 +1,86 @@
+services:
+  pg:
+    image: pgvector/pgvector:pg19
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-admin}
+      POSTGRES_DB: postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  init:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      pg:
+        condition: service_healthy
+    environment:
+      PGHOST: pg
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:-change-me-admin}
+      CS_DB: ${CS_DB:-cs}
+      CS_APP_USER: ${CS_APP_USER:-cs_app}
+      CS_APP_PASSWORD: ${CS_APP_PASSWORD:-change-me-app}
+    entrypoint: ["/bin/bash", "/app/scripts/init-prod-db.sh"]
+
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      pg:
+        condition: service_healthy
+    environment:
+      PGHOST: pg
+      PGPORT: 5432
+      PGUSER: ${CS_APP_USER:-cs_app}
+      PGPASSWORD: ${CS_APP_PASSWORD:-change-me-app}
+      PGDATABASE: ${CS_DB:-cs}
+      CS_TOKENS: ${CS_TOKENS:-demo:agent:admin:change-me-token}
+      CS_HTTP_PORT: 8080
+      CS_INSTANCE_ID: app1
+      CS_METRICS_PORT: 9090
+      CS_METRICS_HOST: 0.0.0.0
+      CS_LOG_JSON: "1"
+      GLIBC_TUNABLES: glibc.pthread.stack_cache_size=0
+    ports:
+      - "8080:8080"
+      - "9090:9090"
+
+  app2:
+    profiles: ["dual"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      pg:
+        condition: service_healthy
+    environment:
+      PGHOST: pg
+      PGPORT: 5432
+      PGUSER: ${CS_APP_USER:-cs_app}
+      PGPASSWORD: ${CS_APP_PASSWORD:-change-me-app}
+      PGDATABASE: ${CS_DB:-cs}
+      CS_TOKENS: ${CS_TOKENS:-demo:agent:admin:change-me-token}
+      CS_HTTP_PORT: 8080
+      CS_INSTANCE_ID: app2
+      CS_METRICS_PORT: 9091
+      CS_METRICS_HOST: 0.0.0.0
+      CS_LOG_JSON: "1"
+      GLIBC_TUNABLES: glibc.pthread.stack_cache_size=0
+    ports:
+      - "8081:8080"
+      - "9091:9091"
+
+volumes:
+  pgdata:

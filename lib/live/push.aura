@@ -7,9 +7,11 @@
 (require "lib/intake")
 (require "lib/live/hub")
 (require "lib/util")
+(require "lib/metrics")
 
 (define live-channel "cs_live")
 (define *listener-on* #f)
+(define *listener-ready* #f)
 (define *listener-fid* #f)
 (define *instance-id*
   (env-str "CS_INSTANCE_ID"
@@ -17,6 +19,7 @@
                           "-" (env-str "CS_HTTP_PORT" "0"))))
 
 (define (live:instance-id) *instance-id*)
+(define (live:listener-ready?) *listener-ready*)
 
 (define (ready-field f)
   (hash-set! f "enum_values" (json-array (hash-ref f "enum_values" (list))))
@@ -74,9 +77,10 @@
                                    3000)
                       (catch (e) #f))))
           (if (not c)
-              (begin (fiber:sleep backoff) (loop (min 5000 (* backoff 2))))
+              (begin (metrics:inc! "listen_reconnects_total") (fiber:sleep backoff) (loop (min 5000 (* backoff 2))))
               (begin
                 (try (pg-listen c live-channel) (catch (e) #f))
+                (set! *listener-ready* #t)
                 (let inner ()
                   (if (not *listener-on*)
                       #f
@@ -88,6 +92,7 @@
                                   #f))
                             #f)
                         (if *listener-on* (inner) #f))))
+                (set! *listener-ready* #f)
                 (try (pg-close c) (catch (e) #f))
                 (if *listener-on*
                     (begin (fiber:sleep backoff) (loop 500))
@@ -100,6 +105,7 @@
   #t)
 
 (define (live:stop-listener!)
+  (set! *listener-ready* #f)
   (set! *listener-on* #f)
   (if *listener-fid*
       (begin (try (fiber:join *listener-fid*) (catch (e) #f))

@@ -282,6 +282,11 @@
         (embed:onnx-batch ts)
         (map embed:text ts))))
 
+(define (embed:ready?)
+  (if (string=? (env-str "CS_EMBED_ENGINE" "local-hash") "onnx")
+      (try (> (embed:active-dim) 0) (catch (e) #f))
+      #t))
+
 (define (embed:active-dim)
   (if (string=? (env-str "CS_EMBED_ENGINE" "local-hash") "onnx")
       (if (> *onnx-dim* 0)

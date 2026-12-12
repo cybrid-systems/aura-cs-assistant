@@ -15,6 +15,9 @@
 (require "lib/live/hub")
 (require "lib/live/push")
 (require "lib/llm/suggest")
+(require "lib/llm")
+(require "lib/kb/embed")
+(require "lib/metrics")
 
 (define *pool* #f)
 (define *page* "")
@@ -77,7 +80,10 @@
   (let ((m (method-of req)) (p (path-of req)))
     (cond
       ((or (string=? p "/") (string=? p "/favicon.ico")
-           (string=? p "/api/v1/health")) #f)
+           (string=? p "/api/v1/health")
+           (string=? p "/api/v1/healthz")
+           (string=? p "/api/v1/readyz")
+           (string=? p "/api/v1/metrics")) #f)
       ((and (string=? m "POST") (string=? p "/api/v1/sessions")) (list "agent" "admin"))
       ((and (string=? m "GET") (string-prefix? p "/api/v1/sessions/")) #f)
       ((and (string=? m "POST") (string-prefix? p "/api/v1/sessions/")) (list "agent" "admin"))
@@ -98,15 +104,27 @@
       ((string=? m "GET") #f)
       (else (list "admin")))))
 
+(define (resp-status r)
+  (if (hash? r) (if (number? (hash-ref r "status" 0)) (hash-ref r "status" 0) 0) 0))
+
 (define (api-guard proc)
   (lambda (req)
     (db:with-tenant (hash-ref req "tenant" "")
       (lambda ()
-      (let ((roles (route-roles req)))
-        (if (and roles (not (member? (role-of req) roles)))
-            (json-out 403 (hash "error" "forbidden"))
-            (try (proc req)
-                 (catch (e) (json-out 500 (hash "error" (if (string? e) e "internal")))))))))))
+      (let* ((roles (route-roles req))
+             (p (path-of req))
+             (m (method-of req))
+             (t0 (current-time-ms))
+             (resp (if (and roles (not (member? (role-of req) roles)))
+                       (json-out 403 (hash "error" "forbidden"))
+                       (try (proc req)
+                            (catch (e) (json-out 500 (hash "error" (if (string? e) e "internal")))))))
+             (st (resp-status resp)))
+        (metrics:inc! "http_requests_total")
+        (metrics:inc! (if (and (>= st 200) (< st 300)) "http_status_2xx_total"
+                          (if (and (>= st 400) (< st 500)) "http_status_4xx_total" "http_status_5xx_total")))
+        (metrics:observe! "http_request_duration_ms" (- (current-time-ms) t0))
+        resp)))))
 
 (define (api-guard-roles roles proc)
   (api-guard (lambda (req)
@@ -184,7 +202,9 @@
                                 (if (and final? (string=? speaker "customer"))
                                     (begin
                                       (kb:on-customer-final! *pool* (hash-ref req "tenant") call seg text)
-                                      (llm-suggest-async *pool* (hash-ref req "tenant") call seg text))
+                                      (if (llm:available?)
+                                          (llm-suggest-async *pool* (hash-ref req "tenant") call seg text)
+                                          (llm:suggest! *pool* (hash-ref req "tenant") call seg text)))
                                     #f)
                                 (live:push! *pool* (hash-ref req "tenant") call))
                               #f)
@@ -243,6 +263,24 @@
 (define (h-health req)
   (json-out 200 (hash "ok" #t)))
 
+(define (h-good key value obj)
+  (hash-set! obj key (if value #t #f))
+  obj)
+
+(define (h-readyz req)
+  (let* ((pg (db:ready? *pool*))
+         (onnx (embed:ready?))
+         (listen (live:listener-ready?))
+         (checks (hash "pg" pg "migrations" pg "onnx" onnx "listen" listen))
+         (ok (and pg onnx listen)))
+    (json-out (if ok 200 503) (hash "ok" ok "checks" checks))))
+
+(define (h-metrics req)
+  (hash "status" 200
+        "body" (metrics:render)
+        "headers" (hash "Content-Type" "text/plain; version=0.0.4; charset=utf-8"
+                        "Cache-Control" "no-store")))
+
 (define (ws-token req)
   (let ((header (bearer-token (hash-ref (hash-ref req "headers" (hash)) "authorization" "")))
         (query (query-get (hash-ref req "query" "") "token")))
@@ -253,6 +291,7 @@
     (if entry (put-identity! req entry) #f)))
 
 (define (ws-on-open conn req)
+  (metrics:inc! "ws_active" 1)
   (db:with-tenant (hash-ref req "tenant" "")
     (lambda ()
     (try (ws-on-open-body conn req)
@@ -275,6 +314,7 @@
                 (ws:send! conn (json-encode (hash "type" "error" "error" "没有这通通话")))))))))
 
 (define (ws-on-close conn code reason)
+  (metrics:inc! "ws_active" -1)
   (let ((id (hash-ref conn "sub" #f)))
     (if (number? id) (hub:unsubscribe! id) #f)))
 
@@ -320,6 +360,9 @@
       (webhook:route! server "/favicon.ico" (list "GET")
         (lambda (req) (hash "status" 204 "body" "")) (hash "public" #t))
       (webhook:route! server "/api/v1/health" (list "GET") (api-guard h-health) (hash "public" #t))
+      (webhook:route! server "/api/v1/healthz" (list "GET") (api-guard h-health) (hash "public" #t))
+      (webhook:route! server "/api/v1/readyz" (list "GET") (api-guard h-readyz) (hash "public" #t))
+      (webhook:route! server "/api/v1/metrics" (list "GET") h-metrics (hash "public" #t))
       (webhook:route! server "/api/v1/sessions" (list "POST") (api-guard-roles (list "agent" "admin") h-start))
       (webhook:route! server "/api/v1/sessions/:call_id" (list "GET") (api-guard h-snapshot))
       (webhook:route! server "/api/v1/sessions/:call_id/segments" (list "POST") (api-guard-roles (list "agent" "admin") h-segment))

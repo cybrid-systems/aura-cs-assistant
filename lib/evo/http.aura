@@ -3,6 +3,7 @@
 (require "std/string" all:)
 (require "lib/db")
 (require "lib/util")
+(require "lib/metrics")
 (require "lib/evo/apply")
 (require "lib/evo/propose")
 
@@ -76,7 +77,9 @@
   (let ((id (evo:id-of req)))
     (if (not id)
         (json-out 400 (hash "error" "缺少提案 id"))
-        (evo:emit (evo:approve! *evo-pool* (hash-ref req "tenant") id)))))
+        (let ((r (evo:approve! *evo-pool* (hash-ref req "tenant") id)))
+          (if (= (car r) 200) (metrics:inc! "evo_adopted_total") #f)
+          (evo:emit r)))))
 
 (define (h-evo-reject req)
   (let ((id (evo:id-of req)))
@@ -88,7 +91,9 @@
   (let ((id (evo:id-of req)))
     (if (not id)
         (json-out 400 (hash "error" "缺少提案 id"))
-        (evo:emit (evo:rollback! *evo-pool* (hash-ref req "tenant") id)))))
+        (let ((r (evo:rollback! *evo-pool* (hash-ref req "tenant") id)))
+          (if (= (car r) 200) (metrics:inc! "evo_rolled_back_total") #f)
+          (evo:emit r)))))
 
 (define (evo:install-routes! server api-guard)
   (webhook:route! server "/api/v1/evo/metrics" (list "GET") (api-guard h-evo-metrics))
