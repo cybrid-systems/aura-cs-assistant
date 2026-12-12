@@ -192,32 +192,60 @@
         "category" (text-or (list-ref row 2))
         "tags" (json-array (split-tags (text-or (list-ref row 3))))
         "updated_at_ms" (num-or (list-ref row 4))
-        "chunks" (num-or (list-ref row 5))))
+        "chunks" (num-or (list-ref row 5))
+        "version" (num-or (list-ref row 6))
+        "updated_by" (text-or (list-ref row 7))))
 
 (define (kb:list-docs c tenant)
   (map doc-row->hash
        (db:all c
-         "SELECT d.doc_id, d.title, d.category, d.tags, d.updated_at_ms, (SELECT count(*) FROM kb_chunks c WHERE c.tenant_id = d.tenant_id AND c.doc_id = d.doc_id) FROM kb_docs d WHERE d.tenant_id = $1 ORDER BY d.updated_at_ms DESC, d.doc_id"
+         "SELECT d.doc_id, d.title, d.category, d.tags, d.updated_at_ms, (SELECT count(*) FROM kb_chunks c WHERE c.tenant_id = d.tenant_id AND c.doc_id = d.doc_id), d.version, d.updated_by FROM kb_docs d WHERE d.tenant_id = $1 ORDER BY d.updated_at_ms DESC, d.doc_id"
          (list tenant))))
 
 (define (fresh-doc-id c)
   (string-append "doc-" (number->string (as-int (db:value c "SELECT nextval('kb_doc_seq')" (list))))))
 
+(define (chunk-body x)
+  (cond ((string? x) x)
+        ((hash? x) (text-or (hash-ref x "body" "")))
+        (else "")))
+
+(define (chunk-path x)
+  (if (hash? x) (text-or (hash-ref x "section_path" "")) ""))
+
+(define (chunk-hashes chunks)
+  (map (lambda (x) (hash "body" (chunk-body x) "section_path" (chunk-path x))) chunks))
+
 (define (write-chunks! c tenant doc-id title chunks)
   (db:exec c "DELETE FROM kb_chunks WHERE tenant_id = $1 AND doc_id = $2" (list tenant doc-id))
-  (let ((vecs (embed:batch (map (lambda (x) (doc-text title x)) chunks))))
-    (let loop ((xs chunks) (vs vecs) (i 0))
+  (let* ((rows (chunk-hashes chunks))
+         (vecs (embed:batch (map (lambda (x) (doc-text title (hash-ref x "body"))) rows))))
+    (let loop ((xs rows) (vs vecs) (i 0))
       (if (or (null? xs) (null? vs))
           i
           (begin
             (db:exec c
-              "INSERT INTO kb_chunks (tenant_id, doc_id, chunk_index, body, embedding) VALUES ($1, $2, $3, $4, $5)"
-              (list tenant doc-id i (car xs) (car vs)))
+              "INSERT INTO kb_chunks (tenant_id, doc_id, chunk_index, body, section_path, embedding) VALUES ($1, $2, $3, $4, $5, $6)"
+              (list tenant doc-id i (hash-ref (car xs) "body") (hash-ref (car xs) "section_path") (car vs)))
             (loop (cdr xs) (cdr vs) (+ i 1)))))))
 
-(define (kb:save! pool tenant doc-id title category content tags)
-  (let ((chunks (kb:chunks content)))
-    (if (null? chunks)
+(define (kb:next-version c tenant doc-id)
+  (let ((v (db:value c "SELECT version FROM kb_docs WHERE tenant_id = $1 AND doc_id = $2" (list tenant doc-id))))
+    (if (number? v) (+ (as-int v) 1) 1)))
+
+(define (snapshot-version! c tenant doc-id version title category content tags chunks created-by)
+  (db:exec c
+    "INSERT INTO kb_doc_versions (tenant_id, doc_id, version, title, category, content, tags, chunks_json, created_by, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10) ON CONFLICT (tenant_id, doc_id, version) DO UPDATE SET title = EXCLUDED.title, category = EXCLUDED.category, content = EXCLUDED.content, tags = EXCLUDED.tags, chunks_json = EXCLUDED.chunks_json, created_by = EXCLUDED.created_by, created_at_ms = EXCLUDED.created_at_ms"
+    (list tenant doc-id version title category content (join-tags tags)
+          (json-encode (json-array (chunk-hashes chunks))) created-by (as-int (current-time-ms)))))
+
+(define (kb:save-chunks! pool tenant doc-id title category content tags chunks created-by)
+  (let ((rows (chunk-hashes chunks)))
+    (if (or (null? rows)
+            (let loop ((xs rows))
+              (cond ((null? xs) #f)
+                    ((string=? (string-trim (hash-ref (car xs) "body")) "") #t)
+                    (else (loop (cdr xs))))))
         (cons 400 "没有可入库的正文")
         (if (null? (kb:features content))
             (cons 400 "没有可入库的正文")
@@ -226,20 +254,90 @@
                 (kb:ensure-vector! c)
                 (db:transaction c
                   (lambda ()
-                    (let ((id (if (and (string? doc-id) (> (string-length doc-id) 0)) doc-id (fresh-doc-id c))))
+                    (let* ((id (if (and (string? doc-id) (> (string-length doc-id) 0)) doc-id (fresh-doc-id c)))
+                           (version (kb:next-version c tenant id))
+                           (now (as-int (current-time-ms))))
                       (db:exec c
-                        "INSERT INTO kb_docs (tenant_id, doc_id, title, category, content, tags, updated_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (tenant_id, doc_id) DO UPDATE SET title = EXCLUDED.title, category = EXCLUDED.category, content = EXCLUDED.content, tags = EXCLUDED.tags, updated_at_ms = EXCLUDED.updated_at_ms"
-                        (list tenant id title category content (join-tags tags) (as-int (current-time-ms))))
-                      (let ((n (write-chunks! c tenant id title chunks)))
+                        "INSERT INTO kb_docs (tenant_id, doc_id, title, category, content, tags, updated_at_ms, version, updated_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (tenant_id, doc_id) DO UPDATE SET title = EXCLUDED.title, category = EXCLUDED.category, content = EXCLUDED.content, tags = EXCLUDED.tags, updated_at_ms = EXCLUDED.updated_at_ms, version = EXCLUDED.version, updated_by = EXCLUDED.updated_by"
+                        (list tenant id title category content (join-tags tags) now version created-by))
+                      (let ((n (write-chunks! c tenant id title rows)))
+                        (snapshot-version! c tenant id version title category content tags rows created-by)
                         (cons 200 (hash "doc_id" id
                                         "title" title
                                         "category" category
                                         "tags" (json-array tags)
-                                        "chunks" n))))))))))))
+                                        "chunks" n
+                                        "version" version
+                                        "updated_at_ms" now))))))))))))
+
+(define (kb:save! pool tenant doc-id title category content tags . created)
+  (kb:save-chunks! pool tenant doc-id title category content tags
+                   (map (lambda (body) (hash "body" body "section_path" "")) (kb:chunks content))
+                   (if (pair? created) (car created) "")))
+
+(define (parse-json-list s)
+  (if (not (string? s))
+      (list)
+      (json-list (try (json-parse s) (catch (e) (list))))))
+
+(define (json-list v)
+  (cond ((null? v) (list))
+        ((pair? v) v)
+        ((vector? v)
+         (let loop ((i 0) (acc (list)))
+           (if (>= i (vector-length v))
+               (reverse acc)
+               (loop (+ i 1) (cons (vector-ref v i) acc)))))
+        (else (list))))
+
+(define (kb:versions pool tenant doc-id)
+  (db:with pool
+    (lambda (c)
+      (map (lambda (r)
+             (hash "version" (num-or (list-ref r 0))
+                   "title" (text-or (list-ref r 1))
+                   "category" (text-or (list-ref r 2))
+                   "chunks" (num-or (list-ref r 3))
+                   "created_by" (text-or (list-ref r 4))
+                   "created_at_ms" (num-or (list-ref r 5))))
+           (db:all c
+             "SELECT version, title, category, jsonb_array_length(chunks_json), created_by, created_at_ms FROM kb_doc_versions WHERE tenant_id = $1 AND doc_id = $2 ORDER BY version DESC"
+             (list tenant doc-id))))))
+
+(define (kb:rollback! pool tenant doc-id target-version created-by)
+  (db:with pool
+    (lambda (c)
+      (db:transaction c
+        (lambda ()
+          (let ((v (db:one c
+                    "SELECT title, category, content, tags, chunks_json::text FROM kb_doc_versions WHERE tenant_id = $1 AND doc_id = $2 AND version = $3"
+                    (list tenant doc-id target-version))))
+            (if (not v)
+                (cons 404 "没有这个版本")
+                (let ((chunks (parse-json-list (list-ref v 4)))
+                      (title (text-or (list-ref v 0)))
+                      (category (text-or (list-ref v 1)))
+                      (content (text-or (list-ref v 2)))
+                      (tags (split-tags (text-or (list-ref v 3)))))
+                  (if (null? chunks)
+                      (cons 400 "版本没有分块")
+                      (let ((version (kb:next-version c tenant doc-id)))
+                        (db:exec c
+                          "UPDATE kb_docs SET title = $3, category = $4, content = $5, tags = $6, updated_at_ms = $7, version = $8, updated_by = $9 WHERE tenant_id = $1 AND doc_id = $2"
+                          (list tenant doc-id title category content (join-tags tags)
+                                (as-int (current-time-ms)) version created-by))
+                        (write-chunks! c tenant doc-id title chunks)
+                        (snapshot-version! c tenant doc-id version title category content tags chunks created-by)
+                        (cons 200 (hash "doc_id" doc-id
+                                        "restored_version" target-version
+                                        "version" version
+                                        "title" title
+                                        "category" category
+                                        "chunks" (length chunks)))))))))))))
 
 (define (kb:doc-detail! c tenant doc-id)
   (let ((row (db:one c
-               "SELECT doc_id, title, category, content, tags, updated_at_ms FROM kb_docs WHERE tenant_id = $1 AND doc_id = $2"
+               "SELECT doc_id, title, category, content, tags, updated_at_ms, version, updated_by FROM kb_docs WHERE tenant_id = $1 AND doc_id = $2"
                (list tenant doc-id))))
     (if (not row)
         #f
@@ -249,13 +347,16 @@
               "content" (text-or (list-ref row 3))
               "tags" (json-array (split-tags (text-or (list-ref row 4))))
               "updated_at_ms" (num-or (list-ref row 5))
+              "version" (num-or (list-ref row 6))
+              "updated_by" (text-or (list-ref row 7))
               "chunks"
               (json-array
                 (map (lambda (r)
                        (hash "chunk_index" (num-or (list-ref r 0))
-                             "body" (text-or (list-ref r 1))))
+                             "body" (text-or (list-ref r 1))
+                             "section_path" (text-or (list-ref r 2))))
                      (db:all c
-                       "SELECT chunk_index, body FROM kb_chunks WHERE tenant_id = $1 AND doc_id = $2 ORDER BY chunk_index"
+                       "SELECT chunk_index, body, section_path FROM kb_chunks WHERE tenant_id = $1 AND doc_id = $2 ORDER BY chunk_index"
                        (list tenant doc-id))))))))
 
 (define (kb:doc-detail pool tenant doc-id)

@@ -160,6 +160,12 @@ AURA_ARENA_MOVING_COMPACT=0 aura test --preset prod --grant mutate:rebind,networ
 
 `check-console.sh` 校验静态页/无外部资源/Token 不进 URL、JS 语法、healthz/readyz、`/me` 角色、会话列表与 `mine=1`、建议 `refs`、KB 原文、KB 检索与 admin 录入、工单摘要、LLM 建议的 adopt/edit/dismiss 反馈、evo admin 权限,以及带 `Sec-WebSocket-Protocol: bearer.<token>` 的 101 握手与子协议回显。
 
+### 知识库运营
+
+导入接口不引入 multipart：前端读取 `.md`/`.txt`/FAQ 文本后用 JSON 提交。`POST /api/v1/kb/import` 的 `dry_run=true` 与实际入库复用同一份分块结果，所以预览块数等于入库块数。Markdown 识别 1–6 级标题并写入 `kb_chunks.section_path`；FAQ 支持 `Q:/问：` 与 `A:/答：`，每个完整问答对成一篇文章和一个分块，问题进入标题与正文以提升 BM25。超长文件由前端拆分后分批提交，单次 content 上限 200000 字、分块上限 2000。
+
+每次保存写入 `kb_doc_versions` 快照（`chunks_json` 保留当次分块）。回滚不删除历史：它按目标版本的正文和分块重新嵌入，生成新的当前版本，因此审计链完整。`kb_docs.version` 是当前版本，`updated_by` 记录最后一次编辑令牌的 agent。版本表与文档、分块一样启用 `ENABLE + FORCE ROW LEVEL SECURITY`。
+
 ### 可选 Kafka 事件总线
 
 Kafka 默认完全关闭:未设置 `CS_KAFKA_BROKERS` 时不加载原生客户端,现有 HTTP + PG19 路径和全部离线测试不受影响。配置后:
@@ -251,9 +257,13 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `POST` | `/api/v1/ticket/init` | 按字段表和可选样例生成初始配置，不落库 |
 | `POST` | `/api/v1/ticket/init/apply` | 保存生成结果并热更新 |
 | `GET` | `/api/v1/ticket/audit` | 本租户工单配置变更记录 |
-| `GET` | `/api/v1/kb/docs` | 本租户知识文档 |
-| `POST` | `/api/v1/kb/docs` | `{doc_id?, title, category?, content, tags?}`，切块并写入向量。同一 `doc_id` 会整篇替换 |
-| `DELETE` | `/api/v1/kb/docs/:doc_id` | 删除文档及其分块 |
+| `GET` | `/api/v1/kb/docs` | 本租户知识文档（含 `version/chunks/updated_by`） |
+| `POST` | `/api/v1/kb/docs` | `{doc_id?, title, category?, content, tags?}`，切块并写入向量。同一 `doc_id` 会整篇替换并追加版本 |
+| `GET` | `/api/v1/kb/docs/:doc_id` | 原文、分块（含 `section_path`）与当前版本；agent 可读 |
+| `POST` | `/api/v1/kb/import` | `{format:"md"\|"txt"\|"faq", filename?, title?, category?, tags?, content, dry_run?, doc_id?}`；Markdown 按标题层级、FAQ 按 Q/A 对成块。`dry_run` 只返回预览，块数与实际入库一致；admin |
+| `GET` | `/api/v1/kb/docs/:doc_id/versions` | 版本历史（版本、块数、编辑者、时间） |
+| `POST` | `/api/v1/kb/docs/:doc_id/rollback` | `{version}`；按该版本原文重新切块/嵌入，当前版本号继续递增；admin |
+| `DELETE` | `/api/v1/kb/docs/:doc_id` | 删除文档及其分块、版本 |
 | `POST` | `/api/v1/kb/search` | `{query, top_k?}`，手动试双路检索 |
 | `GET` | `/api/v1/sessions/:call_id/recommendations` | 本通话已经推过的推荐 |
 | `POST` | `/api/v1/recommendations/:rec_id/feedback` | `{action: "adopt" 或 "dismiss"}` |
