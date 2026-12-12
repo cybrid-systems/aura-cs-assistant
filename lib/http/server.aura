@@ -108,6 +108,11 @@
 (define (resp-status r)
   (if (hash? r) (if (number? (hash-ref r "status" 0)) (hash-ref r "status" 0) 0) 0))
 
+(define (rls-error? e)
+  (and (string? e)
+       (or (string-contains? e "row-level security")
+           (string-contains? e "42501"))))
+
 (define (api-guard proc)
   (lambda (req)
     (db:with-tenant (hash-ref req "tenant" "")
@@ -119,7 +124,11 @@
              (resp (if (and roles (not (member? (role-of req) roles)))
                        (json-out 403 (hash "error" "forbidden"))
                        (try (proc req)
-                            (catch (e) (json-out 500 (hash "error" (if (string? e) e "internal")))))))
+                            (catch (e)
+                              (if (rls-error? e)
+                                  (try (proc req)
+                                       (catch (e2) (json-out 500 (hash "error" (if (string? e2) e2 "internal")))))
+                                  (json-out 500 (hash "error" (if (string? e) e "internal"))))))))
              (st (resp-status resp)))
         (metrics:inc! "http_requests_total")
         (metrics:inc! (if (and (>= st 200) (< st 300)) "http_status_2xx_total"
@@ -160,7 +169,7 @@
                   (let ((row (intake:end *pool* (hash-ref req "tenant") call ended)))
                     (if row
                         (begin
-                          (live:push! *pool* (hash-ref req "tenant") call)
+                          (live:push-async! *pool* (hash-ref req "tenant") call)
                           (json-out 200 row))
                         (json-out 404 (hash "error" "没有这通通话"))))))))))
 

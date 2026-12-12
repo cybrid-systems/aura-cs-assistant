@@ -77,7 +77,7 @@
           (db:exec c
             "INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) VALUES ($1, $2, $3, 'active', $4) ON CONFLICT (tenant_id, call_id) DO NOTHING"
             (list tenant call agent t0))
-          (ticket:refresh! c tenant call)
+          (try (ticket:refresh! c tenant call) (catch (e) #f))
           (let ((row (db:one c
                        "SELECT agent_id, state, started_at_ms FROM call_sessions WHERE tenant_id = $1 AND call_id = $2"
                        (list tenant call))))
@@ -96,7 +96,7 @@
                           (list tenant call ended))))
             (if (db:inserted? result)
                 (begin
-                  (ticket:refresh! c tenant call)
+                  (try (ticket:refresh! c tenant call) (catch (e) #f))
                   (hash "call_id" call "state" "closed" "ended_at_ms" ended))
                 #f)))))))
 
@@ -119,7 +119,7 @@
                                         (save-alerts c tenant call seg speaker end-ms
                                                      (intake:hits tenant text))
                                         (list))))
-                        (if final? (ticket:refresh! c tenant call) #f)
+                        (if final? (try (ticket:refresh! c tenant call) (catch (e) #f)) #f)
                         (hash "status" "stored" "alerts" (json-array alerts))))))))))))
 
 (define (intake:live pool tenant call after-seg after-alert)
@@ -144,7 +144,7 @@
               (if (number? (list-ref sess 2))
                   (hash-set! view "ended_at_ms" (list-ref sess 2))
                   #f)
-              (let ((ticket (ticket:present c tenant call)))
+              (let ((ticket (try (ticket:present c tenant call) (catch (e) #f))))
                 (if (hash? ticket) (hash-set! view "ticket" ticket) #f))
               (hash-set! view "recommendations" (kb:list-call c tenant call))
               (hash-set! view "suggestions" (llm:list-call c tenant call))

@@ -23,7 +23,9 @@
                   (loop (cdr xs) (cons (car xs) acc))))))
   #t)
 
-(define (hub:publish! tenant call text)
+(define *hub-pending* (list))
+(define *hub-dispatcher* #f)
+(define (hub:publish-now! tenant call text)
   (if (not (string? text))
       #f
       (let ((payload (string-append text "")))
@@ -37,3 +39,21 @@
                          (try ((hash-ref s "send") payload) (catch (e) #f)))
                     #f)
                 (loop (cdr xs))))))))
+
+(define (hub:dispatch-loop)
+  (let loop ()
+    (if (null? *hub-pending*)
+        (fiber:sleep 1)
+        (let ((x (car *hub-pending*)))
+          (set! *hub-pending* (cdr *hub-pending*))
+          (hub:publish-now! (hash-ref x "tenant") (hash-ref x "call") (hash-ref x "text"))))
+    (loop)))
+
+(define (hub:start!)
+  (if *hub-dispatcher*
+      #t
+      (begin (set! *hub-dispatcher* (fiber:spawn hub:dispatch-loop)) #t)))
+
+(define (hub:publish! tenant call text)
+  (set! *hub-pending* (append *hub-pending* (list (hash "tenant" tenant "call" call "text" text))))
+  #t)
