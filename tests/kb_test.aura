@@ -207,3 +207,13 @@
           "1" "0"))
 (show "import-bad-format" (if (car (kb-import:parse "pdf" "正文" "" "" "" (list))) "1" "0"))
 (show "import-empty" (if (car (kb-import:parse "txt" "   " "" "" "" (list))) "1" "0"))
+
+; #44 缺口聚类相似度：同义发票问句应聚在一起，无关问句分开。
+(require "lib/feedback")
+(define gap-a (feedback:unique-terms "发票抬头怎么修改"))
+(define gap-b (feedback:unique-terms "发票抬头写错了怎么办"))
+(define gap-c (feedback:unique-terms "量子纠缠和黑洞蒸发完全无关"))
+(show "gap-sim"
+      (if (> (feedback:jaccard gap-a (feedback:term-table gap-a) gap-b) 0.25) "1" "0"))
+(show "gap-diff"
+      (if (< (feedback:jaccard gap-a (feedback:term-table gap-a) gap-c) 0.1) "1" "0"))

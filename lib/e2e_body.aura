@@ -256,6 +256,15 @@
                        (string-append "/api/v1/recommendations/" (number->string (as-int (hash-ref refund-rec "id"))) "/feedback")
                        (hash "action" "nope"))))
         (expect "kb-bad" (number->string (car bad)) "400"))
+      (let ((edited (demo "POST"
+                          (string-append "/api/v1/recommendations/" (number->string (as-int (hash-ref refund-rec "id"))) "/feedback")
+                          (hash "action" "edit" "final_text" "退款分块已改写。"))))
+        (expect "kb-edit-action" (hash-ref (cadr edited) "action" "") "edit")
+        (expect "kb-edit-text" (hash-ref (cadr edited) "final_text" "") "退款分块已改写。"))
+      (let ((bad-edit (demo "POST"
+                            (string-append "/api/v1/recommendations/" (number->string (as-int (hash-ref install-rec "id"))) "/feedback")
+                            (hash "action" "edit"))))
+        (expect "kb-edit-missing" (number->string (car bad-edit)) "400"))
       (let ((hidden (invoke "other-token" "GET" "/api/v1/kb/docs" #f 3000)))
         (expect "kb-iso-docs" (number->string (length (rows-of (cadr hidden) "docs"))) "0"))
       (invoke "other-token" "POST" "/api/v1/kb/docs"
@@ -357,7 +366,104 @@
     (expect "kb-ops-iso-versions" (number->string (car other-vers)) "404"))
   (let ((other-rollback (invoke "other-token" "POST" "/api/v1/kb/docs/policy-doc/rollback"
                                 (hash "version" 1) 3000)))
-    (expect "kb-ops-iso-rollback" (number->string (car other-rollback)) "404")))
+    (expect "kb-ops-iso-rollback" (number->string (car other-rollback)) "404"))
+  ; #44 反馈加权：refund 分块已 adopt，开启后分数应高于关闭。
+  (let* ((on (demo "POST" "/api/v1/kb/search" (hash "query" "预约安装师傅上门安装空调" "top_k" 3)))
+         (on-score (let ((h (car (rows-of (cadr on) "hits"))))
+                     (if h (hash-ref h "score" 0) 0))))
+    (embed:setenv! "CS_KB_FEEDBACK_RANK" "0")
+    (let* ((off (demo "POST" "/api/v1/kb/search" (hash "query" "预约安装师傅上门安装空调" "top_k" 3)))
+           (off-score (let ((h (car (rows-of (cadr off) "hits"))))
+                        (if h (hash-ref h "score" 0) 0))))
+      (embed:setenv! "CS_KB_FEEDBACK_RANK" "1")
+      (expect "rank-feedback-on" (if (< on-score off-score) "1" "0") "1")))
+  ; 用新通话隔离反馈汇总的统计窗口。
+  (define from-ms (current-time-ms))
+  (demo "POST" "/api/v1/sessions"
+        (hash "call_id" "call-summary-001" "agent_id" "agent-9" "started_at_ms" from-ms))
+  (demo "POST" "/api/v1/sessions/call-summary-001/segments"
+        (hash "segment_index" 0 "speaker" "customer" "text" "退款怎么处理"
+              "start_ms" from-ms "end_ms" (+ from-ms 100) "is_final" #t))
+  (demo "POST" "/api/v1/sessions/call-summary-001/segments"
+        (hash "segment_index" 1 "speaker" "customer" "text" "安装怎么预约"
+              "start_ms" (+ from-ms 200) "end_ms" (+ from-ms 300) "is_final" #t))
+  (let* ((snap (demo "GET" "/api/v1/sessions/call-summary-001" #f))
+         (sugs (rows-of (cadr snap) "suggestions"))
+         (recs (rows-of (cadr snap) "recommendations")))
+    (expect "summary-sugs" (if (>= (length sugs) 2) "1" "0") "1")
+    (expect "summary-recs" (if (>= (length recs) 2) "1" "0") "1")
+    (demo "POST" (string-append "/api/v1/llm/suggestions/"
+                                (number->string (as-int (hash-ref (car sugs) "id"))) "/feedback")
+          (hash "action" "edit" "final_text" "先核对订单，再承诺 1-3 个工作日到账。"))
+    (demo "POST" (string-append "/api/v1/llm/suggestions/"
+                                (number->string (as-int (hash-ref (cadr sugs) "id"))) "/feedback")
+          (hash "action" "dismiss"))
+    (demo "POST" (string-append "/api/v1/recommendations/"
+                                (number->string (as-int (hash-ref (car recs) "id"))) "/feedback")
+          (hash "action" "adopt"))
+    (demo "POST" (string-append "/api/v1/recommendations/"
+                                (number->string (as-int (hash-ref (cadr recs) "id"))) "/feedback")
+          (hash "action" "dismiss")))
+  (define to-ms (+ (current-time-ms) 1000))
+  (let* ((sum (demo "GET" (string-append "/api/v1/feedback/summary?from="
+                                         (number->string from-ms) "&to="
+                                         (number->string to-ms)) #f))
+         (sources (rows-of (cadr sum) "sources"))
+         (fallback (let loop ((xs sources))
+                     (cond ((null? xs) #f)
+                           ((string=? (hash-ref (car xs) "source" "") "fallback") (car xs))
+                           (else (loop (cdr xs))))))
+         (kb (let loop ((xs sources))
+               (cond ((null? xs) #f)
+                     ((string=? (hash-ref (car xs) "source" "") "kb") (car xs))
+                     (else (loop (cdr xs)))))))
+    (expect "feedback-summary-status" (number->string (car sum)) "200")
+    (expect "feedback-fallback-total" (number->string (hash-ref fallback "total" 0)) "2")
+    (expect "feedback-fallback-edit" (number->string (hash-ref fallback "edit" 0)) "1")
+    (expect "feedback-fallback-dismiss" (number->string (hash-ref fallback "dismiss" 0)) "1")
+    (expect "feedback-fallback-rate" (number->string (hash-ref fallback "edit_rate" 0)) "50")
+    (expect "feedback-kb-total" (number->string (hash-ref kb "total" 0)) "4")
+    (expect "feedback-kb-adopt" (number->string (hash-ref kb "adopt" 0)) "1")
+    (expect "feedback-kb-dismiss" (number->string (hash-ref kb "dismiss" 0)) "1")
+    (expect "feedback-kb-none" (number->string (hash-ref kb "none" 0)) "2"))
+  (let ((agent-sum (invoke "agent-token" "GET" "/api/v1/feedback/summary" #f 3000)))
+    (expect "feedback-summary-agent" (number->string (car agent-sum)) "403"))
+  (let ((other-sum (invoke "other-token" "GET" "/api/v1/feedback/summary" #f 3000)))
+    (expect "feedback-summary-other"
+            (let ((n (let loop ((xs (rows-of (cadr other-sum) "sources")) (acc 0))
+                       (if (null? xs) acc (loop (cdr xs) (+ acc (hash-ref (car xs) "total" 0)))))))
+              (number->string n))
+            "0"))
+  ; 空召回/低分召回写入缺口，再按二字组聚类。
+  (demo "POST" "/api/v1/sessions"
+        (hash "call_id" "call-gap-001" "agent_id" "agent-9" "started_at_ms" to-ms))
+  (demo "POST" "/api/v1/sessions/call-gap-001/segments"
+        (hash "segment_index" 0 "speaker" "customer" "text" "发票抬头写错了怎么办"
+              "start_ms" to-ms "end_ms" (+ to-ms 100) "is_final" #t))
+  (demo "POST" "/api/v1/sessions/call-gap-001/segments"
+        (hash "segment_index" 1 "speaker" "customer" "text" "发票抬头怎么修改"
+              "start_ms" (+ to-ms 200) "end_ms" (+ to-ms 300) "is_final" #t))
+  (demo "POST" "/api/v1/sessions/call-gap-001/segments"
+        (hash "segment_index" 2 "speaker" "customer" "text" "量子纠缠和黑洞蒸发完全无关"
+              "start_ms" (+ to-ms 400) "end_ms" (+ to-ms 500) "is_final" #t))
+  (let ((n (db:with-tenant "demo"
+             (lambda ()
+               (db:with (hash-ref app "pool")
+                 (lambda (c)
+                   (db:value c "SELECT count(*) FROM kb_miss_log WHERE tenant_id = 'demo' AND call_id = 'call-gap-001'" (list))))))))
+    (expect "gap-log" (number->string n) "3"))
+  (let* ((gaps (demo "GET" "/api/v1/kb/gaps?limit=10" #f))
+         (rows (rows-of (cadr gaps) "gaps"))
+         (invoice (let loop ((xs rows))
+                    (cond ((null? xs) #f)
+                          ((string-contains? (hash-ref (car xs) "representative" "") "发票") (car xs))
+                          (else (loop (cdr xs)))))))
+    (expect "gaps-status" (number->string (car gaps)) "200")
+    (expect "gaps-cluster" (if (and invoice (>= (hash-ref invoice "count" 0) 2)) "1" "0") "1")
+    (expect "gap-agent" (number->string (car (invoke "agent-token" "GET" "/api/v1/kb/gaps" #f 3000))) "403")
+    (expect "gap-other"
+            (number->string (length (rows-of (cadr (invoke "other-token" "GET" "/api/v1/kb/gaps" #f 3000)) "gaps")))
+            "0")))
 
 (define (run-e2e)
   (let ((health (invoke "" "GET" "/api/v1/health" #f 3000)))

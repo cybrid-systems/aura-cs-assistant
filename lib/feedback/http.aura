@@ -1,0 +1,33 @@
+; 反馈汇总与知识缺口的 HTTP 入口（admin）。
+(require "std/webhook" all:)
+(require "std/string" all:)
+(require "lib/db")
+(require "lib/util")
+(require "lib/feedback")
+
+(define *feedback-pool* #f)
+
+(define (feedback:http-bind! pool)
+  (set! *feedback-pool* pool))
+
+(define (feedback:qnum query key default)
+  (let ((s (query-get query key)))
+    (if (string=? s "")
+        default
+        (let ((n (string->number s)))
+          (if (number? n) (as-int n) default)))))
+
+(define (h-feedback-summary req)
+  (let* ((q (hash-ref req "query" ""))
+         (from (max 0 (feedback:qnum q "from" 0)))
+         (to (max from (feedback:qnum q "to" (as-int (current-time-ms))))))
+    (json-out 200 (feedback:summary *feedback-pool* (hash-ref req "tenant") from to))))
+
+(define (h-kb-gaps req)
+  (let* ((q (hash-ref req "query" ""))
+         (limit (max 1 (min 100 (feedback:qnum q "limit" 20)))))
+    (json-out 200 (hash "gaps" (feedback:gaps *feedback-pool* (hash-ref req "tenant") limit)))))
+
+(define (feedback:install-routes! server api-guard)
+  (webhook:route! server "/api/v1/feedback/summary" (list "GET") (api-guard h-feedback-summary))
+  (webhook:route! server "/api/v1/kb/gaps" (list "GET") (api-guard h-kb-gaps)))
