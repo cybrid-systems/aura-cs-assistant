@@ -345,11 +345,13 @@
           (ws:send! conn "{\"type\":\"error\",\"error\":\"missing call\"}")
           (ws:close! conn))
         (begin
-          (hub:subscribe! tenant call (lambda (text) (ws:send! conn text)))
-          (let ((view (intake:live *pool* tenant call -1 0)))
-            (if view
-                (ws:send! conn (json-encode (live:frame "snapshot" view)))
-                (ws:send! conn (json-encode (hash "type" "error" "error" "没有这通通话")))))))))
+          (let ((sub (hub:subscribe! tenant call (lambda (text) (ws:send! conn text)))))
+            (hash-set! conn "sub" sub))
+          (let* ((view (intake:live *pool* tenant call -1 0))
+                 (ok (if view
+                         (ws:send! conn (json-encode (live:frame "snapshot" view)))
+                         (ws:send! conn (json-encode (hash "type" "error" "error" "没有这通通话"))))))
+            (metrics:inc! (if ok "ws_snapshot_ok_total" "ws_snapshot_fail_total")))))))
 
 (define (ws-on-close conn code reason)
   (metrics:inc! "ws_active" -1)

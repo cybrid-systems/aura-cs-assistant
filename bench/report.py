@@ -63,7 +63,7 @@ def markdown(doc: dict) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("input", type=pathlib.Path)
-    ap.add_argument("--mode", choices=("smoke", "standard"), default="standard")
+    ap.add_argument("--mode", choices=("smoke", "standard", "ws"), default="standard")
     args = ap.parse_args()
     text = args.input.read_text()
     m = re.search(r"=== BENCH JSON ===\s*(\{.*?\})\s*=== BENCH MARKDOWN ===", text, re.S)
@@ -76,8 +76,11 @@ def main() -> int:
         print(f"bad BENCH JSON: {exc}", file=sys.stderr)
         return 1
     OUT.mkdir(parents=True, exist_ok=True)
-    suffix = "-smoke" if args.mode == "smoke" else ""
+    suffix = "-smoke" if args.mode == "smoke" else ("-ws" if args.mode == "ws" else "")
     (OUT / f"summary{suffix}.json").write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+    if args.mode == "ws":
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
+        return 0
     md = markdown(doc)
     (OUT / f"report{suffix}.md").write_text(md + "\n")
     print(md)

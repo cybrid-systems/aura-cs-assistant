@@ -6,7 +6,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 MODE="standard"
-if [ "${1:-}" = "--smoke" ]; then MODE="smoke"; fi
+case "${1:-}" in
+  --smoke) MODE="smoke" ;;
+  --ws) MODE="ws" ;;    # WS-only 丢帧定位,不写 README
+esac
 AURA_BIN="${AURA_BIN:-$(command -v aura || true)}"
 [ -n "$AURA_BIN" ] || { echo "set AURA_BIN to an Aura nightly including a76213c" >&2; exit 1; }
 

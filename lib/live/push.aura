@@ -98,15 +98,54 @@
                     (begin (fiber:sleep backoff) (loop 500))
                     #f)))))))
 
+; Cross-instance NOTIFY runs on one dedicated fiber fed by a bounded channel.
+; Spawning a fiber per push made the CLI thread backend start one native thread
+; per frame: 50 sockets x 44 pushes exhausted memory and starved the scheduler.
+(define *notify-ch* #f)
+(define *notifier-on* #f)
+(define *notifier-fid* #f)
+
+(define (live:notifier-loop pool)
+  (let loop ()
+    (if (not *notifier-on*)
+        #f
+        (let ((msg (try (channel:recv *notify-ch*) (catch (e) 'stop))))
+          (if (not *notifier-on*)
+              #f
+              (begin
+                (if (pair? msg)
+                    (try (db:with-tenant (car msg)
+                           (lambda () (live:notify! pool (car msg) (cadr msg))))
+                         (catch (e) #f))
+                    #f)
+                (loop)))))))
+
+(define (live:ensure-notifier! pool)
+  (if *notify-ch*
+      #t
+      (begin
+        (set! *notify-ch* (channel:create 8192))
+        (set! *notifier-on* #t)
+        (set! *notifier-fid*
+              (try (fiber:spawn (lambda () (live:notifier-loop pool))) (catch (e) #f)))
+        #t)))
+
 (define (live:start-listener! pool cfg)
   (set! *listener-on* #t)
   (set! *listener-fid*
         (try (fiber:spawn (lambda () (live:listener-loop pool cfg))) (catch (e) #f)))
+  (live:ensure-notifier! pool)
   #t)
 
 (define (live:stop-listener!)
   (set! *listener-ready* #f)
   (set! *listener-on* #f)
+  (set! *notifier-on* #f)
+  (if *notify-ch* (try (channel:send *notify-ch* 'stop) (catch (e) #f)) #f)
+  (if *notifier-fid*
+      (begin (try (fiber:join *notifier-fid*) (catch (e) #f))
+             (set! *notifier-fid* #f))
+      #f)
   (if *listener-fid*
       (begin (try (fiber:join *listener-fid*) (catch (e) #f))
              (set! *listener-fid* #f)
@@ -116,13 +155,12 @@
 (define (live:push! pool tenant call)
   (let ((ok (try (live:publish-local! pool tenant call) (catch (e) #f))))
     ; The local frame is synchronous so the HTTP acknowledgement and tests
-    ; observe the push; cross-instance NOTIFY is fire-and-forget and must not
-    ; hold the request (or a slow LISTEN peer) open.
-    (try (fiber:spawn
-           (lambda ()
-             (db:with-tenant tenant
-               (lambda () (live:notify! pool tenant call)))))
-         (catch (e) #f))
+    ; observe the push; the cross-instance NOTIFY is queued for the single
+    ; notifier fiber and never spawns a thread per frame.
+    (live:ensure-notifier! pool)
+    (if *notify-ch*
+        (try (channel:send *notify-ch* (list tenant call)) (catch (e) #f))
+        #f)
     ok))
 
 ; The HTTP acknowledgement must not wait for view construction, LISTEN
