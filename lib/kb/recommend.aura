@@ -200,14 +200,15 @@
 
 (define (write-chunks! c tenant doc-id title chunks)
   (db:exec c "DELETE FROM kb_chunks WHERE tenant_id = $1 AND doc_id = $2" (list tenant doc-id))
-  (let loop ((xs chunks) (i 0))
-    (if (null? xs)
-        i
-        (begin
-          (db:exec c
-            "INSERT INTO kb_chunks (tenant_id, doc_id, chunk_index, body, embedding) VALUES ($1, $2, $3, $4, $5)"
-            (list tenant doc-id i (car xs) (embed:text (doc-text title (car xs)))))
-          (loop (cdr xs) (+ i 1))))))
+  (let ((vecs (embed:batch (map (lambda (x) (doc-text title x)) chunks))))
+    (let loop ((xs chunks) (vs vecs) (i 0))
+      (if (or (null? xs) (null? vs))
+          i
+          (begin
+            (db:exec c
+              "INSERT INTO kb_chunks (tenant_id, doc_id, chunk_index, body, embedding) VALUES ($1, $2, $3, $4, $5)"
+              (list tenant doc-id i (car xs) (car vs)))
+            (loop (cdr xs) (cdr vs) (+ i 1)))))))
 
 (define (kb:save! pool tenant doc-id title category content tags)
   (let ((chunks (kb:chunks content)))

@@ -8,6 +8,9 @@
 (require "std/string" all:)
 (require "lib/util")
 (require "lib/kb/text")
+; ONNX symbols must be resolved when this module is compiled; the native
+; library itself is still loaded lazily on the first onnx:embed call.
+(require "aura-onnx/lib/onnx" all:)
 
 (define embed:dim 128)
 (define *embedders* (list))
@@ -252,6 +255,32 @@
                 (begin
                   (set! *onnx-dim* n)
                   (embed:check-dim! vec))))))))
+
+; Batch path for ingest. ONNX reuses one session and the native
+; embed_batch entry; other engines fall back to the scalar path.
+(define (embed:onnx-batch texts)
+  (let ((model (env-str "CS_EMBED_MODEL_PATH" ""))
+        (vocab (env-str "CS_EMBED_VOCAB_PATH" "")))
+    (if (or (string=? model "") (string=? vocab ""))
+        (error "onnx 向量化缺少 CS_EMBED_MODEL_PATH 或 CS_EMBED_VOCAB_PATH")
+        (let* ((h (embed:ensure-onnx! model vocab))
+               (raw (embed:raise (onnx:embed-batch h texts)))
+               (xs (as-num-list raw)))
+          (if (not (pair? xs))
+              (error "onnx batch 返回为空")
+              (map (lambda (v)
+                     (let ((vec (if (vector? v) v (list->vector v))))
+                       (let ((n (vector-length vec)))
+                         (if (and (> *onnx-dim* 0) (not (= *onnx-dim* n)))
+                             (error "onnx 向量维度前后不一致")
+                             (begin (set! *onnx-dim* n) (embed:check-dim! vec))))))
+                   xs))))))
+
+(define (embed:batch texts)
+  (let ((ts (if (list? texts) texts (list))))
+    (if (string=? (env-str "CS_EMBED_ENGINE" "local-hash") "onnx")
+        (embed:onnx-batch ts)
+        (map embed:text ts))))
 
 (define (embed:active-dim)
   (if (string=? (env-str "CS_EMBED_ENGINE" "local-hash") "onnx")
