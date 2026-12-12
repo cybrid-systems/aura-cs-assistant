@@ -1,0 +1,314 @@
+; 主管风险：规则、事件、SLA 扫描、提示、升级。全部按租户在 RLS 事务里。
+; 超时/长通话用请求时惰性扫描，不新增常驻线程。
+(require "std/string" all:)
+(require "std/hash" all:)
+(require "lib/util")
+(require "lib/db")
+(require "lib/live/hub")
+
+(define (risk:num v) (if (number? v) (as-int v) 0))
+(define (risk:text v) (if (string? v) v ""))
+(define (risk:bool v) (eq? v #t))
+
+(define (risk:rule-row r)
+  (hash "rule_key" (risk:text (list-ref r 0))
+        "kind" (risk:text (list-ref r 1))
+        "threshold" (risk:num (list-ref r 2))
+        "level" (risk:text (list-ref r 3))
+        "enabled" (risk:bool (list-ref r 4))
+        "updated_at_ms" (risk:num (list-ref r 5))))
+
+(define (risk:rules pool tenant)
+  (db:with pool
+    (lambda (c)
+      (map risk:rule-row
+           (db:all c "SELECT rule_key, kind, threshold, level, enabled, updated_at_ms FROM risk_rules WHERE tenant_id = $1 ORDER BY rule_key" (list tenant))))))
+
+(define (risk:rule-map c tenant)
+  (let ((h (hash)))
+    (for-each (lambda (r) (hash-set! h (hash-ref r "rule_key") r))
+              (map risk:rule-row
+                   (db:all c "SELECT rule_key, kind, threshold, level, enabled, updated_at_ms FROM risk_rules WHERE tenant_id = $1" (list tenant))))
+    h))
+
+(define (risk:rule-enabled? rules key)
+  (let ((r (hash-ref rules key #f)))
+    (and r (hash-ref r "enabled"))))
+
+(define (risk:rule-level rules key default)
+  (let ((r (hash-ref rules key #f)))
+    (if (and r (string? (hash-ref r "level" ""))) (hash-ref r "level") default)))
+
+(define (risk:rule-threshold rules key default)
+  (let ((r (hash-ref rules key #f)))
+    (if r (hash-ref r "threshold" default) default)))
+
+(define (risk:save-rule! pool tenant key kind threshold level enabled)
+  (db:with pool
+    (lambda (c)
+      (db:exec c
+        "INSERT INTO risk_rules (tenant_id, rule_key, kind, threshold, level, enabled, updated_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (tenant_id, rule_key) DO UPDATE SET kind = EXCLUDED.kind, threshold = EXCLUDED.threshold, level = EXCLUDED.level, enabled = EXCLUDED.enabled, updated_at_ms = EXCLUDED.updated_at_ms"
+        (list tenant key kind threshold level enabled (as-int (current-time-ms))))
+      (risk:rule-row (db:one c "SELECT rule_key, kind, threshold, level, enabled, updated_at_ms FROM risk_rules WHERE tenant_id = $1 AND rule_key = $2" (list tenant key))))))
+
+(define (risk:event-row r)
+  (hash "id" (risk:num (list-ref r 0))
+        "call_id" (risk:text (list-ref r 1))
+        "rule_key" (risk:text (list-ref r 2))
+        "level" (risk:text (list-ref r 3))
+        "detail" (risk:text (list-ref r 4))
+        "status" (risk:text (list-ref r 5))
+        "created_at_ms" (risk:num (list-ref r 6))
+        "handled_by" (risk:text (list-ref r 7))
+        "handled_at_ms" (risk:num (list-ref r 8))))
+
+(define risk-event-columns "id, call_id, rule_key, level, detail, status, created_at_ms, handled_by, handled_at_ms")
+
+(define (risk:raise! c tenant call key level detail)
+  (let ((id (db:value c
+              "INSERT INTO risk_events (tenant_id, call_id, rule_key, level, detail, status, created_at_ms) VALUES ($1, $2, $3, $4, $5, 'open', $6) ON CONFLICT (tenant_id, call_id, rule_key) DO NOTHING RETURNING id"
+              (list tenant call key level detail (as-int (current-time-ms))))))
+    (if (number? id)
+        (hash "id" (as-int id) "call_id" call "rule_key" key "level" level
+              "detail" detail "status" "open"
+              "created_at_ms" (as-int (current-time-ms))
+              "handled_by" "" "handled_at_ms" 0)
+        #f)))
+
+(define (risk:publish-event! tenant event)
+  (if (hash? event)
+      (hub:publish! tenant "*supervisor*"
+                    (json-encode (hash "type" "risk" "event" event)))
+      #f))
+
+(define (risk:publish-events! tenant events)
+  (for-each (lambda (e) (risk:publish-event! tenant e)) events)
+  events)
+
+(define (risk:keep-hashes xs)
+  (let loop ((ys xs) (acc (list)))
+    (if (null? ys)
+        (reverse acc)
+        (loop (cdr ys) (if (hash? (car ys)) (cons (car ys) acc) acc)))))
+
+(define (risk:urgent-alerts c tenant call)
+  (db:value c "SELECT count(*) FROM alerts WHERE tenant_id = $1 AND call_id = $2 AND level = 'urgent'" (list tenant call)))
+
+(define (risk:raise-urgent! c tenant call rules)
+  (if (risk:rule-enabled? rules "urgent_alert")
+      (let ((n (risk:urgent-alerts c tenant call)))
+        (if (and (number? n) (> n 0))
+            (risk:raise! c tenant call "urgent_alert"
+                         (risk:rule-level rules "urgent_alert" "urgent")
+                         (string-append "出现 " (number->string n) " 条 urgent 告警"))
+            #f))
+      #f))
+
+(define (risk:scan-conn! c tenant)
+  (let* ((rules (risk:rule-map c tenant))
+         (now (as-int (current-time-ms)))
+         (sessions (db:all c "SELECT call_id, started_at_ms FROM call_sessions WHERE tenant_id = $1 AND state = 'active'" (list tenant))))
+    (let loop ((ss sessions) (events (list)))
+      (if (null? ss)
+          (reverse events)
+          (let* ((call (list-ref (car ss) 0))
+                 (started (risk:num (list-ref (car ss) 1)))
+                 (long (if (risk:rule-enabled? rules "long_call")
+                           (risk:raise! c tenant call "long_call"
+                                        (risk:rule-level rules "long_call" "hint")
+                                        (string-append "通话已持续 "
+                                                       (number->string (max 0 (quotient (- now started) 1000)))
+                                                       " 秒"))
+                           #f))
+                 (urgent (risk:raise-urgent! c tenant call rules))
+                 (timeout
+                   (if (risk:rule-enabled? rules "agent_timeout")
+                       (let ((cust (db:one c
+                                     "SELECT segment_index, end_ms FROM transcript_segments WHERE tenant_id = $1 AND call_id = $2 AND speaker = 'customer' AND is_final ORDER BY segment_index DESC LIMIT 1"
+                                     (list tenant call))))
+                         (if (not cust)
+                             #f
+                             (let* ((idx (risk:num (list-ref cust 0)))
+                                    (end (risk:num (list-ref cust 1)))
+                                    (answered (db:value c
+                                                "SELECT count(*) FROM transcript_segments WHERE tenant_id = $1 AND call_id = $2 AND speaker = 'agent' AND is_final AND segment_index > $3"
+                                                (list tenant call idx)))
+                                    (limit (* 1000 (risk:rule-threshold rules "agent_timeout" 20))))
+                               (if (and (= (risk:num answered) 0) (>= (- now end) limit))
+                                   (risk:raise! c tenant call "agent_timeout"
+                                                (risk:rule-level rules "agent_timeout" "important")
+                                                (string-append "客户最后一句后已 "
+                                                               (number->string (quotient (- now end) 1000))
+                                                               " 秒无坐席回应"))
+                                   #f))))
+                       #f)))
+            (loop (cdr ss)
+                  (append events
+                          (risk:keep-hashes
+                                  (list long urgent timeout)))))))))
+
+(define (risk:scan! pool tenant)
+  (let ((events (db:with pool (lambda (c) (db:transaction c (lambda () (risk:scan-conn! c tenant)))))))
+    (risk:publish-events! tenant events)))
+
+; 切片写入后立即检查 urgent；超时/长通话等主管请求时扫描。
+(define (risk:check-urgent! pool tenant call)
+  (let ((events (db:with pool
+                  (lambda (c)
+                    (db:transaction c
+                      (lambda ()
+                        (let ((e (risk:raise-urgent! c tenant call (risk:rule-map c tenant))))
+                          (if e (list e) (list)))))))))
+    (risk:publish-events! tenant events)))
+
+(define (risk:events pool tenant status limit)
+  (db:with pool
+    (lambda (c)
+      (map risk:event-row
+           (db:all c
+             (string-append "SELECT " risk-event-columns " FROM risk_events WHERE tenant_id = $1"
+                            (if (or (string=? status "open") (string=? status "handled")) " AND status = $2" "")
+                            " ORDER BY id DESC LIMIT " (number->string (as-int limit)))
+             (if (or (string=? status "open") (string=? status "handled"))
+                 (list tenant status)
+                 (list tenant)))))))
+
+(define (risk:handle! pool tenant id by)
+  (db:with pool
+    (lambda (c)
+      (let ((r (db:exec c
+                 "UPDATE risk_events SET status = 'handled', handled_by = $3, handled_at_ms = $4 WHERE tenant_id = $1 AND id = $2 AND status = 'open'"
+                 (list tenant id by (as-int (current-time-ms))))))
+        (if (db:inserted? r)
+            (let ((row (db:one c (string-append "SELECT " risk-event-columns " FROM risk_events WHERE tenant_id = $1 AND id = $2") (list tenant id))))
+              (let ((event (if row (risk:event-row row) #f)))
+                (if event (risk:publish-event! tenant event) #f)
+                (cons 200 event)))
+            (let ((row (db:one c (string-append "SELECT " risk-event-columns " FROM risk_events WHERE tenant_id = $1 AND id = $2") (list tenant id))))
+              (if row (cons 200 (risk:event-row row)) (cons 404 "没有这个风险事件"))))))))
+
+(define (risk:active-sessions pool tenant)
+  (db:with pool
+    (lambda (c)
+      (map (lambda (r)
+             (hash "call_id" (risk:text (list-ref r 0))
+                   "agent_id" (risk:text (list-ref r 1))
+                   "state" (risk:text (list-ref r 2))
+                   "started_at_ms" (risk:num (list-ref r 3))
+                   "ended_at_ms" (risk:num (list-ref r 4))
+                   "last_text" (risk:text (list-ref r 5))
+                   "alert_count" (risk:num (list-ref r 6))))
+           (db:all c
+             "SELECT s.call_id, s.agent_id, s.state, s.started_at_ms, COALESCE(s.ended_at_ms, 0), (SELECT t.body FROM transcript_segments t WHERE t.tenant_id = s.tenant_id AND t.call_id = s.call_id ORDER BY t.segment_index DESC LIMIT 1), (SELECT count(*) FROM alerts a WHERE a.tenant_id = s.tenant_id AND a.call_id = s.call_id) FROM call_sessions s WHERE s.tenant_id = $1 AND s.state = 'active' ORDER BY s.started_at_ms DESC"
+             (list tenant))))))
+
+(define (risk:level-rank level)
+  (cond ((string=? level "urgent") 3)
+        ((string=? level "important") 2)
+        ((string=? level "hint") 1)
+        (else 0)))
+
+(define (risk:decorate sessions events)
+  (let ((by-call (hash)))
+    (for-each
+      (lambda (e)
+        (let ((call (hash-ref e "call_id" "")))
+          (hash-set! by-call call (cons e (hash-ref by-call call (list))))))
+      events)
+    (map
+      (lambda (s)
+        (let* ((call (hash-ref s "call_id" ""))
+               (es (hash-ref by-call call (list)))
+               (level (let loop ((xs es) (best ""))
+                        (if (null? xs)
+                            best
+                            (let ((l (hash-ref (car xs) "level" "")))
+                              (loop (cdr xs) (if (> (risk:level-rank l) (risk:level-rank best)) l best)))))))
+          (hash-set! s "risk_events" (json-array (reverse es)))
+          (hash-set! s "risk_level" level)
+          s))
+      sessions)))
+
+(define (risk:supervisor-snapshot pool tenant)
+  (risk:scan! pool tenant)
+  (let* ((events (risk:events pool tenant "open" 50))
+         (sessions (risk:decorate (risk:active-sessions pool tenant) events)))
+    (hash "type" "supervisor_snapshot"
+          "sessions" (json-array sessions)
+          "events" (json-array events))))
+
+(define (risk:call-exists? c tenant call)
+  (string? (db:value c "SELECT state FROM call_sessions WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
+
+(define (risk:coach! pool tenant call from body)
+  (db:with pool
+    (lambda (c)
+      (if (not (risk:call-exists? c tenant call))
+          (cons 404 "没有这通通话")
+          (let ((now (as-int (current-time-ms))))
+            (db:exec c
+              "INSERT INTO coach_messages (tenant_id, call_id, from_agent, body, created_at_ms) VALUES ($1, $2, $3, $4, $5)"
+              (list tenant call from body now))
+            (hub:publish! tenant call
+                          (json-encode (hash "type" "coach" "text" body
+                                             "from_agent" from "created_at_ms" now)))
+            (cons 200 (hash "call_id" call "from_agent" from "text" body "created_at_ms" now)))))))
+
+(define (risk:escalation-row r)
+  (hash "id" (risk:num (list-ref r 0))
+        "call_id" (risk:text (list-ref r 1))
+        "from_agent" (risk:text (list-ref r 2))
+        "to_agent" (risk:text (list-ref r 3))
+        "reason" (risk:text (list-ref r 4))
+        "status" (risk:text (list-ref r 5))
+        "created_at_ms" (risk:num (list-ref r 6))
+        "updated_at_ms" (risk:num (list-ref r 7))))
+
+(define risk-escalation-columns "id, call_id, from_agent, to_agent, reason, status, created_at_ms, updated_at_ms")
+
+(define (risk:escalate! pool tenant call from to reason)
+  (db:with pool
+    (lambda (c)
+      (db:transaction c
+        (lambda ()
+          (if (not (risk:call-exists? c tenant call))
+              (cons 404 "没有这通通话")
+              (let ((now (as-int (current-time-ms)))
+                    (id (db:value c
+                          "INSERT INTO ticket_escalations (tenant_id, call_id, from_agent, to_agent, reason, status, created_at_ms, updated_at_ms) VALUES ($1, $2, $3, $4, $5, 'open', $6, $6) RETURNING id"
+                          (list tenant call from to reason now))))
+                (db:exec c
+                  "INSERT INTO ticket_audit (tenant_id, action, target, detail, created_at_ms) VALUES ($1, 'escalate', $2, $3, $4)"
+                  (list tenant call (string-append "to=" to " reason=" reason) now))
+                (let ((row (db:one c (string-append "SELECT " risk-escalation-columns " FROM ticket_escalations WHERE tenant_id = $1 AND id = $2") (list tenant id))))
+                  (let ((event (risk:escalation-row row)))
+                    (hub:publish! tenant "*supervisor*"
+                                  (json-encode (hash "type" "escalation" "escalation" event)))
+                    (cons 200 event))))))))))
+
+(define (risk:escalations pool tenant call)
+  (db:with pool
+    (lambda (c)
+      (map risk:escalation-row
+           (db:all c
+             (string-append "SELECT " risk-escalation-columns " FROM ticket_escalations WHERE tenant_id = $1"
+                            (if (and (string? call) (not (string=? call ""))) " AND call_id = $2" "")
+                            " ORDER BY id DESC LIMIT 100")
+             (if (and (string? call) (not (string=? call ""))) (list tenant call) (list tenant)))))))
+
+(define (risk:transition! pool tenant id status by)
+  (if (not (or (string=? status "acknowledged") (string=? status "closed")))
+      (cons 400 "status 只能是 acknowledged 或 closed")
+      (db:with pool
+        (lambda (c)
+          (let ((r (db:exec c
+                     "UPDATE ticket_escalations SET status = $3, updated_at_ms = $4 WHERE tenant_id = $1 AND id = $2 AND status <> 'closed'"
+                     (list tenant id status (as-int (current-time-ms))))))
+            (if (db:inserted? r)
+                (let ((row (db:one c (string-append "SELECT " risk-escalation-columns " FROM ticket_escalations WHERE tenant_id = $1 AND id = $2") (list tenant id))))
+                  (let ((event (risk:escalation-row row)))
+                    (hub:publish! tenant "*supervisor*"
+                                  (json-encode (hash "type" "escalation" "escalation" event)))
+                    (cons 200 event)))
+                (let ((row (db:one c (string-append "SELECT " risk-escalation-columns " FROM ticket_escalations WHERE tenant_id = $1 AND id = $2") (list tenant id))))
+                  (if row (cons 200 (risk:escalation-row row)) (cons 404 "没有这个升级")))))))))

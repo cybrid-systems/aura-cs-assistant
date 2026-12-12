@@ -30,7 +30,7 @@
         "pg-user" (env-str "PGUSER" "aura")
         "pg-password" (env-str "PGPASSWORD" "aura")
         "pg-database" (env-str "PGDATABASE" "cs")
-        "tokens" (parse-tokens "demo:agent:admin:demo-token,demo:agent:agent:agent-token,other:agent:admin:other-token")
+        "tokens" (parse-tokens "demo:agent:admin:demo-token,demo:agent:agent:agent-token,demo:sup:supervisor:sup-token,other:agent:admin:other-token")
         "http-host" "127.0.0.1"
         "http-port" 0
         "reset" #t))
@@ -465,6 +465,135 @@
             (number->string (length (rows-of (cadr (invoke "other-token" "GET" "/api/v1/kb/gaps" #f 3000)) "gaps")))
             "0")))
 
+(define (find-event rows call rule)
+  (let loop ((xs rows))
+    (cond ((null? xs) #f)
+          ((and (string=? (hash-ref (car xs) "call_id" "") call)
+                (string=? (hash-ref (car xs) "rule_key" "") rule))
+           (car xs))
+          (else (loop (cdr xs))))))
+
+(define (run-supervisor)
+  (define now (current-time-ms))
+  ; 角色：supervisor 可读主管接口，agent 403；规则写入仅 admin。
+  (let ((sup (invoke "sup-token" "GET" "/api/v1/supervisor/sessions" #f 5000)))
+    (expect "supervisor-sessions" (number->string (car sup)) "200"))
+  (expect "supervisor-agent-deny"
+          (number->string (car (invoke "agent-token" "GET" "/api/v1/supervisor/sessions" #f 3000))) "403")
+  (let ((rules (demo "GET" "/api/v1/risk/rules" #f)))
+    (expect "risk-rules" (if (>= (length (rows-of (cadr rules) "rules")) 3) "1" "0") "1"))
+  (let ((save (demo "POST" "/api/v1/risk/rules"
+                    (hash "rule_key" "agent_timeout" "kind" "agent_timeout"
+                          "threshold" 20 "level" "important" "enabled" #t))))
+    (expect "risk-rule-save" (number->string (car save)) "200"))
+  (expect "risk-rule-supervisor-deny"
+          (number->string (car (invoke "sup-token" "POST" "/api/v1/risk/rules"
+                                       (hash "rule_key" "agent_timeout" "kind" "agent_timeout"
+                                             "threshold" 20 "level" "important" "enabled" #t) 3000))) "403")
+  ; urgent 告警 -> 风险事件；主管 WS 实时收到 risk 帧。
+  (let ((sup-ws (ws:client-open "127.0.0.1" port "/api/v1/supervisor/live" "sup-token")))
+    (if (not sup-ws) (error "supervisor websocket failed") #f)
+    (let ((snap (ws:client-recv sup-ws 3000)))
+      (expect "supervisor-ws-snap" (if (and (string? snap) (string-contains? snap "supervisor_snapshot")) "1" "0") "1"))
+    (demo "POST" "/api/v1/rules" (hash "word" "升级投诉" "level" "urgent" "group" "risk" "enabled" #t))
+    (demo "POST" "/api/v1/sessions"
+          (hash "call_id" "call-risk-urgent" "agent_id" "agent-r" "started_at_ms" now))
+    (demo "POST" "/api/v1/sessions/call-risk-urgent/segments"
+          (hash "segment_index" 0 "speaker" "customer" "text" "再不处理我就升级投诉"
+                "start_ms" now "end_ms" (+ now 1000) "is_final" #t))
+    (let ((pushed (ws:client-recv sup-ws 3000)))
+      (expect "supervisor-ws-risk" (if (and (string? pushed) (string-contains? pushed "risk") (string-contains? pushed "urgent_alert")) "1" "0") "1"))
+    (ws:client-close sup-ws))
+  (let* ((events (demo "GET" "/api/v1/risk/events?status=open&limit=50" #f))
+         (ev (find-event (rows-of (cadr events) "events") "call-risk-urgent" "urgent_alert")))
+    (expect "risk-urgent-event" (if ev "1" "0") "1")
+    (if (not ev) (error "没有 urgent risk event") #f)
+    (let ((handled (demo "POST" (string-append "/api/v1/risk/events/"
+                                               (number->string (as-int (hash-ref ev "id"))) "/handle")
+                         (hash))))
+      (expect "risk-handle" (hash-ref (cadr handled) "status" "") "handled")))
+  ; 主管提示到达坐席 WS。
+  (let ((agent-ws (ws:client-open "127.0.0.1" port "/live?call_id=call-risk-urgent" "agent-token")))
+    (if (not agent-ws) (error "agent websocket failed") #f)
+    (ws:client-recv agent-ws 3000)
+    (let ((coached (invoke "sup-token" "POST" "/api/v1/sessions/call-risk-urgent/coach"
+                           (hash "text" "先安抚客户，立刻升级处理。") 3000)))
+      (expect "coach-status" (number->string (car coached)) "200"))
+    (let ((pushed (ws:client-recv agent-ws 3000)))
+      (expect "coach-ws" (if (and (string? pushed) (string-contains? pushed "coach") (string-contains? pushed "安抚客户")) "1" "0") "1"))
+    (ws:client-close agent-ws))
+  ; 升级工单并走状态流转。
+  (let ((esc (invoke "sup-token" "POST" "/api/v1/tickets/call-risk-urgent/escalate"
+                     (hash "to_agent" "sup" "reason" "客户要求升级处理") 3000)))
+    (expect "escalate-status" (number->string (car esc)) "200")
+    (let ((id (as-int (hash-ref (cadr esc) "id"))))
+      (expect "escalate-list"
+              (number->string (length (rows-of (cadr (invoke "sup-token" "GET" "/api/v1/ticket/escalations?call_id=call-risk-urgent" #f 3000)) "escalations")))
+              "1")
+      (expect "escalate-ack"
+              (hash-ref (cadr (invoke "sup-token" "POST" (string-append "/api/v1/ticket/escalations/"
+                                                                          (number->string id) "/status")
+                                     (hash "status" "acknowledged") 3000)) "status" "")
+              "acknowledged")
+      (expect "escalate-closed"
+              (hash-ref (cadr (invoke "sup-token" "POST" (string-append "/api/v1/ticket/escalations/"
+                                                                          (number->string id) "/status")
+                                     (hash "status" "closed") 3000)) "status" "")
+              "closed")))
+  ; SLA：2 分钟未回应 + 2 小时长通话。
+  (let ((old (- now 7200000)))
+    (demo "POST" "/api/v1/sessions"
+          (hash "call_id" "call-risk-timeout" "agent_id" "agent-r" "started_at_ms" old))
+    (demo "POST" "/api/v1/sessions/call-risk-timeout/segments"
+          (hash "segment_index" 0 "speaker" "customer" "text" "我需要一个解释"
+                "start_ms" (- now 120000) "end_ms" (- now 119000) "is_final" #t))
+    (demo "GET" "/api/v1/supervisor/sessions?limit=50" #f)
+    (let* ((events (demo "GET" "/api/v1/risk/events?limit=100" #f))
+           (rows (rows-of (cadr events) "events")))
+      (expect "risk-timeout" (if (find-event rows "call-risk-timeout" "agent_timeout") "1" "0") "1")
+      (expect "risk-long-call" (if (find-event rows "call-risk-timeout" "long_call") "1" "0") "1")))
+  (demo "POST" "/api/v1/sessions"
+        (hash "call_id" "call-risk-live" "agent_id" "agent-r" "started_at_ms" now))
+  (demo "POST" "/api/v1/sessions/call-risk-live/segments"
+        (hash "segment_index" 0 "speaker" "customer" "text" "我现在就要升级投诉"
+              "start_ms" now "end_ms" (+ now 1000) "is_final" #t))
+  (let* ((sup (demo "GET" "/api/v1/supervisor/sessions?limit=50" #f))
+         (rows (rows-of (cadr sup) "sessions"))
+         (urgent (let loop ((xs rows))
+                   (cond ((null? xs) #f)
+                         ((string=? (hash-ref (car xs) "call_id" "") "call-risk-live") (car xs))
+                         (else (loop (cdr xs)))))))
+    (expect "supervisor-risk-level" (if (and urgent (string=? (hash-ref urgent "risk_level" "") "urgent")) "1" "0") "1"))
+  ; 质检：一通简单通话的分数和分项固定可核对。
+  (demo "POST" "/api/v1/sessions"
+        (hash "call_id" "call-qa-001" "agent_id" "agent-q" "started_at_ms" now))
+  (demo "POST" "/api/v1/sessions/call-qa-001/segments"
+        (hash "segment_index" 0 "speaker" "customer" "text" "我要投诉，请退款"
+              "start_ms" now "end_ms" (+ now 1000) "is_final" #t))
+  (demo "POST" "/api/v1/sessions/call-qa-001/segments"
+        (hash "segment_index" 1 "speaker" "agent" "text" "我先帮您登记处理"
+              "start_ms" (+ now 1100) "end_ms" (+ now 2000) "is_final" #t))
+  (demo "POST" "/api/v1/sessions/call-qa-001/end" (hash "ended_at_ms" (+ now 3000)))
+  (let* ((report (demo "GET" "/api/v1/qa/reports/call-qa-001" #f))
+         (body (cadr report))
+         (items (rows-of body "items")))
+    (expect "qa-status" (number->string (car report)) "200")
+    (expect "qa-score" (number->string (hash-ref body "score" 0)) "50")
+    (expect "qa-items" (number->string (length items)) "4")
+    (expect "qa-response" (number->string (hash-ref (car items) "score" 0)) "25")
+    (expect "qa-alerts" (number->string (hash-ref (cadr items) "score" 0)) "15")
+    (expect "qa-ticket" (number->string (hash-ref (list-ref items 2) "score" 0)) "10")
+    (expect "qa-suggestion" (number->string (hash-ref (list-ref items 3) "score" 0)) "0"))
+  (let ((reports (demo "GET" "/api/v1/qa/reports?limit=20" #f)))
+    (expect "qa-list" (if (>= (length (rows-of (cadr reports) "reports")) 1) "1" "0") "1"))
+  (expect "qa-agent-deny"
+          (number->string (car (invoke "agent-token" "GET" "/api/v1/qa/reports/call-qa-001" #f 3000))) "403")
+  (expect "qa-other"
+          (number->string (car (invoke "other-token" "GET" "/api/v1/qa/reports/call-qa-001" #f 3000))) "404")
+  (expect "risk-other"
+          (number->string (length (rows-of (cadr (invoke "other-token" "GET" "/api/v1/risk/events" #f 3000)) "events")))
+          "0"))
+
 (define (run-e2e)
   (let ((health (invoke "" "GET" "/api/v1/health" #f 3000)))
     (expect "health" (number->string (car health)) "200"))
@@ -533,12 +662,17 @@
       (error "规则恢复失败")
       #f)
   (run-kb)
+  (run-supervisor)
   (let ((ended (sim:end demo fixture 500000)))
     (expect "state" (hash-ref (cadr ended) "state") "closed"))
   (let* ((closed (demo "GET" "/api/v1/sessions?state=closed&limit=50" #f))
          (rows (rows-of (cadr closed) "sessions")))
     (expect "sessions-closed"
-            (if (and (pair? rows) (string=? (hash-ref (car rows) "call_id" "") "call-demo-001")) "1" "0")
+            (if (let loop ((xs rows))
+                  (and (pair? xs)
+                       (or (string=? (hash-ref (car xs) "call_id" "") "call-demo-001")
+                           (loop (cdr xs)))))
+                "1" "0")
             "1"))
   (let ((denied (invoke "no-such-token" "POST" "/api/v1/sessions"
                         (hash "call_id" "call-x" "agent_id" "agent-1" "started_at_ms" 1) 3000)))

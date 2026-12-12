@@ -12,6 +12,8 @@
 (require "lib/ticket/http")
 (require "lib/kb/http")
 (require "lib/feedback/http")
+(require "lib/risk")
+(require "lib/supervisor/http")
 (require "lib/evo/http")
 (require "lib/live/hub")
 (require "lib/live/push")
@@ -88,6 +90,7 @@
            (string=? p "/api/v1/metrics")) #f)
       ((and (string=? m "POST") (string=? p "/api/v1/sessions")) (list "agent" "admin"))
       ((and (string=? m "GET") (string-prefix? p "/api/v1/sessions/")) #f)
+      ((and (string=? m "POST") (string-suffix? p "/coach")) (list "supervisor" "admin"))
       ((and (string=? m "POST") (string-prefix? p "/api/v1/sessions/")) (list "agent" "admin"))
       ((and (string=? m "POST") (string=? p "/api/v1/rules")) (list "admin"))
       ((and (string=? m "POST") (string-prefix? p "/api/v1/evo/")) (list "admin"))
@@ -106,7 +109,15 @@
                                     (string=? p "/api/v1/ticket/init/apply"))) (list "admin"))
       ((and (string=? m "GET") (or (string=? p "/api/v1/ticket/config")
                                    (string=? p "/api/v1/ticket/audit"))) (list "admin"))
+      ((and (string=? m "POST") (string-suffix? p "/escalate")) (list "supervisor" "admin"))
       ((and (string=? m "POST") (string-prefix? p "/api/v1/tickets/")) (list "agent" "admin"))
+      ((and (string=? m "POST") (string=? p "/api/v1/risk/rules")) (list "admin"))
+      ((and (string=? m "POST") (string-prefix? p "/api/v1/risk/events/")) (list "supervisor" "admin"))
+      ((and (string=? m "POST") (string-prefix? p "/api/v1/ticket/escalations/")) (list "supervisor" "admin"))
+      ((and (string=? m "GET") (or (string-prefix? p "/api/v1/supervisor/")
+                                   (string-prefix? p "/api/v1/risk/")
+                                   (string-prefix? p "/api/v1/qa/")
+                                   (string=? p "/api/v1/ticket/escalations"))) (list "supervisor" "admin"))
       ((string=? m "GET") #f)
       (else (list "admin")))))
 
@@ -221,6 +232,9 @@
                         (begin
                           (if (string=? (hash-ref row "status" "") "stored")
                               (begin
+                                (if final?
+                                    (risk:check-urgent! *pool* (hash-ref req "tenant") call)
+                                    #f)
                                 (if (and final? (string=? speaker "customer"))
                                     (begin
                                       (kb:on-customer-final! *pool* (hash-ref req "tenant") call seg text)
@@ -386,21 +400,36 @@
            (ws:send! conn (json-encode (hash "type" "error"
                                              "error" (if (string? e) e "open-fail")))))))))
 
+(define (supervisor-ws-path? path)
+  (or (string=? path "/supervisor/live") (string=? path "/api/v1/supervisor/live")))
+
 (define (ws-on-open-body conn req)
   (let ((tenant (string-append (hash-ref req "tenant" "") ""))
-        (call (string-append (query-get (hash-ref req "query" "") "call_id") "")))
-    (if (not (valid-id? call 64))
-        (begin
-          (ws:send! conn "{\"type\":\"error\",\"error\":\"missing call\"}")
-          (ws:close! conn))
-        (begin
-          (let ((sub (hub:subscribe! tenant call (lambda (text) (ws:send! conn text)))))
-            (hash-set! conn "sub" sub))
-          (let* ((view (intake:live *pool* tenant call -1 0))
-                 (ok (if view
-                         (ws:send! conn (json-encode (live:frame "snapshot" view)))
-                         (ws:send! conn (json-encode (hash "type" "error" "error" "没有这通通话"))))))
-            (metrics:inc! (if ok "ws_snapshot_ok_total" "ws_snapshot_fail_total")))))))
+        (call (string-append (query-get (hash-ref req "query" "") "call_id") ""))
+        (path (string-append (hash-ref req "path" "") "")))
+    (if (supervisor-ws-path? path)
+        (if (member? (role-of req) (list "supervisor" "admin"))
+            (begin
+              (let ((sub (hub:subscribe! tenant "*supervisor*" (lambda (text) (ws:send! conn text)))))
+                (hash-set! conn "sub" sub))
+              (let ((snap (risk:supervisor-snapshot *pool* tenant)))
+                (ws:send! conn (json-encode snap)))
+              (metrics:inc! "ws_snapshot_ok_total"))
+            (begin
+              (ws:send! conn (json-encode (hash "type" "error" "error" "forbidden")))
+              (ws:close! conn)))
+        (if (not (valid-id? call 64))
+            (begin
+              (ws:send! conn "{\"type\":\"error\",\"error\":\"missing call\"}")
+              (ws:close! conn))
+            (begin
+              (let ((sub (hub:subscribe! tenant call (lambda (text) (ws:send! conn text)))))
+                (hash-set! conn "sub" sub))
+              (let* ((view (intake:live *pool* tenant call -1 0))
+                     (ok (if view
+                             (ws:send! conn (json-encode (live:frame "snapshot" view)))
+                             (ws:send! conn (json-encode (hash "type" "error" "error" "没有这通通话"))))))
+                (metrics:inc! (if ok "ws_snapshot_ok_total" "ws_snapshot_fail_total"))))))))
 
 (define (ws-on-close conn code reason)
   (metrics:inc! "ws_active" -1)
@@ -415,7 +444,8 @@
         (up (string-downcase (header-of req "upgrade")))
         (proto (ws-bearer-protocol req)))
     (if (and (string=? up "websocket")
-             (or (string=? path "/live") (string=? path "/api/v1/live")))
+             (or (string=? path "/live") (string=? path "/api/v1/live")
+                 (string=? path "/supervisor/live") (string=? path "/api/v1/supervisor/live")))
         (begin
           (if (and (hash? *ws*) (not (string=? proto "")))
               (hash-set! *ws* "protocol" proto)
@@ -435,7 +465,7 @@
         (error "缺少 web/console.html")
         (set! *page* page)))
   (let ((ws (ws:make (hash "listen" #f
-                           "path" (list "/live" "/api/v1/live")
+                           "path" (list "/live" "/api/v1/live" "/supervisor/live" "/api/v1/supervisor/live")
                            "auth" ws-auth
                            "max-frame" 65536
                            "max-message" 262144))))
@@ -476,6 +506,8 @@
       (kb:install-routes! server api-guard)
       (feedback:http-bind! pool)
       (feedback:install-routes! server api-guard)
+      (supervisor:http-bind! pool)
+      (supervisor:install-routes! server api-guard)
       (evo:http-bind! pool)
       (evo:install-routes! server api-guard)
       (webhook:start! server)

@@ -47,7 +47,7 @@ CS_FIXTURE=sim/sample-ticket.json CS_TOKEN=demo-token aura --preset prod --grant
 
 坐席页通话编号改成 `call-ticket-001`，右侧「工单」页会看到预填。默认模板会抽出姓名、手机号、订单号、型号、地址、问题类型，并把诉求摘要拼出来。低置信字段带红框。改完点「保存修改」，通话结束后点「确认工单」。确认之后不能再改。
 
-`CS_TOKENS` 的格式是 `租户:坐席:角色:令牌`(角色 `admin`/`agent`/`readonly`;旧的 `租户:令牌` 仍按 agent 解析),多个租户用逗号隔开。请求带 `Authorization: Bearer <令牌>`。浏览器的 WebSocket 不能自带这个头，坐席页改用 `Sec-WebSocket-Protocol: bearer.<令牌>`；令牌不进入 URL、浏览器历史或 console 日志。
+`CS_TOKENS` 的格式是 `租户:坐席:角色:令牌`(角色 `admin`/`agent`/`readonly`/`supervisor`;旧的 `租户:令牌` 仍按 agent 解析),多个租户用逗号隔开。请求带 `Authorization: Bearer <令牌>`。浏览器的 WebSocket 不能自带这个头，坐席页改用 `Sec-WebSocket-Protocol: bearer.<令牌>`；令牌不进入 URL、浏览器历史或 console 日志。
 
 热更新分两条:敏感词 `sensitive-words` 返回 `rules:rows` 的全局数据,规则变更直接原子换数据(set!),不再 rebind 代码;工单 `ticket-config` 和演进审批仍走 `(mutate :rebind ...)`。进程用 prod 预设,授予 `mutate:rebind`、`network`(`net` 同样)和 `ffi`(ONNX 需要)。`set-code`、`eval` 和 `mutate :set-body` 不参与热更新。工单/演进 rebind 失败就换回旧定义,并把库写回提交前的快照。
 
@@ -174,6 +174,14 @@ AURA_ARENA_MOVING_COMPACT=0 aura test --preset prod --grant mutate:rebind,networ
 
 排序在 RRF 融合分上叠加有上限的反馈先验：分块历史 `adopt-dismiss` 差值 / 反馈数 × 10%，`CS_KB_FEEDBACK_RANK=0` 可关闭，默认开启。60 篇合成文档、40 条口语查询的 `scripts/eval-kb-onnx.sh` 实测（开启 vs 关闭）：local-hash Recall@1/3/5 = 0.750/0.875/0.975、MRR@5 = 0.831；ONNX 512 维 = 0.925/0.975/0.975、MRR@5 = 0.950。两次运行完全一致，空召回均为 0。
 
+### 主管台、SLA 与质检
+
+`CS_TOKENS` 新增 `supervisor` 角色。主管接口统一要求 `supervisor` 或 `admin`，`agent` 返回 403；风险规则写入仍只允许 `admin`。接口包括 `GET /api/v1/supervisor/sessions`、`GET/POST /api/v1/risk/rules`、`GET /api/v1/risk/events`、`POST /api/v1/risk/events/:id/handle`、`POST /api/v1/sessions/:call_id/coach`、`POST /api/v1/tickets/:call_id/escalate`、`GET /api/v1/ticket/escalations`、`POST /api/v1/ticket/escalations/:id/status`、`GET /api/v1/qa/reports` 与 `GET /api/v1/qa/reports/:call_id`。
+
+风险规则默认每租户三条：urgent 告警（`urgent_alert`）、客户 final 后 N 秒无坐席回应（`agent_timeout`，默认 20 秒）、长通话（`long_call`，默认 900 秒）。urgent 告警在切片写入后立即检查；超时/长通话在主管请求或主管 WS 打开时惰性扫描，不新增常驻线程。`risk_events` 对同一通话同一规则唯一，避免重复打扰；事件通过 `hub:publish!` 推到 `/api/v1/supervisor/live`，坐席页通过普通 WS 收到 `type=coach` 横幅。
+
+主管提示写 `coach_messages` 并推送到对应通话；升级写 `ticket_escalations` 与工单审计，状态 `open → acknowledged → closed`。通话结束时在 `intake:end` 内用 savepoint 生成 `qa_reports`，四项各 25 分：及时回应、告警处理、工单完整、建议采纳，分数与明细都来自该通话的合成记录。
+
 ### 可选 Kafka 事件总线
 
 Kafka 默认完全关闭:未设置 `CS_KAFKA_BROKERS` 时不加载原生客户端,现有 HTTP + PG19 路径和全部离线测试不受影响。配置后:
@@ -278,6 +286,17 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `POST` | `/api/v1/llm/suggestions/:id/feedback` | `{action:"adopt"\|"edit"\|"dismiss", final_text?}`；`edit` 必须带改写后的 `final_text` |
 | `GET` | `/api/v1/feedback/summary` | `?from&to`（毫秒）；按 llm/fallback/kb 统计采纳、改写、忽略、未反馈与比率；admin |
 | `GET` | `/api/v1/kb/gaps` | `?limit`；按中文二字组聚类 `kb_miss_log` 的高频缺口；admin |
+| `GET` | `/api/v1/supervisor/sessions` | 全租户进行中通话 + 未处理风险事件；supervisor/admin |
+| `GET` | `/api/v1/risk/rules` | 风险规则；supervisor/admin |
+| `POST` | `/api/v1/risk/rules` | `{rule_key,kind,threshold,level,enabled}`；admin |
+| `GET` | `/api/v1/risk/events` | `?status=open\|handled&limit`；supervisor/admin |
+| `POST` | `/api/v1/risk/events/:id/handle` | 标记风险事件已处理；supervisor/admin |
+| `POST` | `/api/v1/sessions/:call_id/coach` | `{text}`；写 `coach_messages` 并推送到坐席 WS；supervisor/admin |
+| `POST` | `/api/v1/tickets/:call_id/escalate` | `{to_agent?,reason?}`；supervisor/admin |
+| `GET` | `/api/v1/ticket/escalations` | `?call_id`；升级记录；supervisor/admin |
+| `POST` | `/api/v1/ticket/escalations/:id/status` | `{status:"acknowledged"\|"closed"}`；supervisor/admin |
+| `GET` | `/api/v1/qa/reports` | 质检报告列表；supervisor/admin |
+| `GET` | `/api/v1/qa/reports/:call_id` | 单通质检明细；supervisor/admin |
 | `GET` | `/api/v1/evo/metrics` | 本租户采纳率。查询参数 `template_id` 按模板键过滤 |
 | `GET` | `/api/v1/evo/proposals` | 本租户演进提案 |
 | `POST` | `/api/v1/evo/proposals/generate` | 从坐席修改样本生成提案并离线回放。可选 `sensitive_word` |
@@ -334,7 +353,7 @@ ASR 文本  --HTTP-->  接入 lib/intake
 
 ## 租户、角色与 RLS
 
-- 每个请求从 `CS_TOKENS` 解析 `tenant`/`agent`/`role`,HTTP 和 WS 握手共用同一份令牌表;缺失或伪造令牌返回 401,已认证但角色不足返回 403。`readonly` 只能读,`agent` 能读写业务数据(会话、转写、反馈),`admin` 才能改规则、工单配置、知识文档和演进提案。
+- 每个请求从 `CS_TOKENS` 解析 `tenant`/`agent`/`role`,HTTP 和 WS 握手共用同一份令牌表;缺失或伪造令牌返回 401,已认证但角色不足返回 403。`readonly` 只能读,`agent` 能读写业务数据(会话、转写、反馈),`supervisor` 可读全租户会话、处理风险事件、发送提示、升级工单与查看质检,但不能改规则/知识/工单配置;`admin` 才能改规则、工单配置、知识文档和演进提案。
 - 业务表启用 `FORCE ROW LEVEL SECURITY`(`call_sessions`、转写、告警、工单、知识切片/推荐、演进记录等),策略读 `current_setting('app.tenant_id', true)`;每个请求的事务用 `SET LOCAL app.tenant_id/app.admin`。启动/全局配置重载显式走 admin 上下文,普通请求拿不到 admin 位。
 - 生产必须用**非 superuser** 业务角色(superuser 会绕过 RLS)。本地示例:
 
