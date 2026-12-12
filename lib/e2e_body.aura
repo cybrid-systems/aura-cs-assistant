@@ -633,6 +633,8 @@
   (embed:setenv! "LLM_PRICE_PER_CALL_CNY" ""))
 
 (define (run-e2e)
+  ; 既有 golden 断言同步语义；渐进管线由 scripts/check-pipeline.sh 单独覆盖。
+  (embed:setenv! "CS_PIPELINE_SYNC" "1")
   (let ((health (invoke "" "GET" "/api/v1/health" #f 3000)))
     (expect "health" (number->string (car health)) "200"))
   (let ((words (sim:feed demo fixture)))

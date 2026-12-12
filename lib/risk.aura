@@ -157,6 +157,11 @@
   (let ((events (db:with-tenant-fixed pool tenant (lambda (c) (db:transaction c (lambda () (risk:scan-conn! c tenant)))))))
     (risk:publish-events! tenant events)))
 
+; 和切片写入共用同一事务/连接，省掉一次取连接与提交。
+(define (risk:check-urgent-conn! c tenant call)
+  (let ((e (risk:raise-urgent! c tenant call (risk:rule-map c tenant))))
+    (if e (list e) (list))))
+
 ; 切片写入后立即检查 urgent；超时/长通话等主管请求时扫描。
 (define (risk:check-urgent! pool tenant call)
   (let ((events (db:with-tenant-fixed pool tenant

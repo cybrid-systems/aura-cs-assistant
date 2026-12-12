@@ -19,6 +19,7 @@
 (require "lib/policy/http")
 (require "lib/live/hub")
 (require "lib/live/push")
+(require "lib/pipeline")
 (require "lib/llm/suggest")
 (require "lib/llm")
 (require "lib/kb/embed")
@@ -215,41 +216,54 @@
 (define (h-segment req)
   (let ((call (call-param req))
         (obj (read-json req)))
-    (if (not call)
-        (json-out 400 (hash "error" "缺少 call_id"))
-        (if (not (hash? obj))
-            (json-out 400 (hash "error" "invalid json"))
-            (let ((seg (jnum obj "segment_index"))
-                  (speaker (jstr obj "speaker"))
-                  (text (jtext obj "text"))
-                  (start-ms (jnum obj "start_ms"))
-                  (end-ms (jnum obj "end_ms"))
-                  (final? (jbool obj "is_final" #t)))
-              (if (or (not (nonneg? seg))
-                      (not (valid-speaker? speaker))
-                      (not (string? text))
-                      (not (nonneg? start-ms))
-                      (not (nonneg? end-ms)))
-                  (json-out 400 (hash "error" "转写字段不完整"))
-                  (let ((row (intake:segment *pool* (hash-ref req "tenant") call seg speaker text start-ms end-ms final?)))
-                    (if row
-                        (begin
-                          (if (string=? (hash-ref row "status" "") "stored")
+    (cond
+      ((not call) (json-out 400 (hash "error" "缺少 call_id")))
+      ((not (hash? obj)) (json-out 400 (hash "error" "invalid json")))
+      (else
+       (let ((seg (jnum obj "segment_index"))
+             (speaker (jstr obj "speaker"))
+             (text (jtext obj "text"))
+             (start-ms (jnum obj "start_ms"))
+             (end-ms (jnum obj "end_ms"))
+             (final? (jbool obj "is_final" #t)))
+         (if (or (not (nonneg? seg)) (not (valid-speaker? speaker))
+                 (not (string? text)) (not (nonneg? start-ms)) (not (nonneg? end-ms)))
+             (json-out 400 (hash "error" "转写字段不完整"))
+             (let* ((t0 (current-time-ms))
+                    (tenant (hash-ref req "tenant"))
+                    (row (intake:segment *pool* tenant call seg speaker text start-ms end-ms final?
+                                         (pipeline:sync-mode?))))
+               (cond
+                 ((not row) (json-out 404 (hash "error" "没有这通通话")))
+                 (else
+                  (if (string=? (hash-ref row "status" "") "stored")
+                      (begin
+                        (let ((evs (hash-ref row "risk_events" (list))))
+                          (if (pair? evs) (risk:publish-events! tenant evs) #f))
+                        (let ((rules-ms (- (current-time-ms) t0))
+                              (v (if (and final? (string=? speaker "customer"))
+                                     (pipeline:version! call) 0)))
+                          (metrics:observe! "pipeline_rules_ms" rules-ms)
+                          (if (pipeline:sync-mode?)
                               (begin
-                                (if final?
-                                    (risk:check-urgent! *pool* (hash-ref req "tenant") call)
-                                    #f)
                                 (if (and final? (string=? speaker "customer"))
                                     (begin
-                                      (kb:on-customer-final! *pool* (hash-ref req "tenant") call seg text)
+                                      (kb:on-customer-final! *pool* tenant call seg text)
                                       (if (llm:available?)
-                                          (llm-suggest-async *pool* (hash-ref req "tenant") call seg text)
-                                          (llm:suggest! *pool* (hash-ref req "tenant") call seg text)))
+                                          (llm-suggest-async *pool* tenant call seg text)
+                                          (llm:suggest! *pool* tenant call seg text)))
                                     #f)
-                                (live:push! *pool* (hash-ref req "tenant") call))
-                              #f)
-                          (json-out 200 row))
-                        (json-out 404 (hash "error" "没有这通通话"))))))))))
+                                (live:push! *pool* tenant call))
+                              (begin
+                                (pipeline:push-live! tenant call
+                                                     (pipeline:stage "rules" seg v rules-ms 0 0))
+                                (if final?
+                                    (if (string=? speaker "customer")
+                                        (pipeline:enqueue-kb! *pool* tenant call seg text v rules-ms)
+                                        (pipeline:enqueue-ticket! *pool* tenant call rules-ms))
+                                    #f)))))
+                      #f)
+                  (json-out 200 row))))))))))
 
 (define (h-sessions req)
   (let* ((q (hash-ref req "query" ""))
@@ -271,7 +285,10 @@
         (json-out 400 (hash "error" "缺少 call_id"))
         (let ((view (intake:live *pool* (hash-ref req "tenant") call -1 0)))
           (if view
-              (json-out 200 (live:frame "snapshot" view))
+              (begin
+                (let ((st (live:last-stage (hash-ref req "tenant") call)))
+                  (if (hash? st) (hash-set! view "last_stage" st) #f))
+                (json-out 200 (live:frame "snapshot" view)))
               (json-out 404 (hash "error" "没有这通通话")))))))
 
 (define (h-events req)

@@ -7,6 +7,7 @@
 (require "lib/llm/suggest")
 (require "lib/events")
 (require "lib/qa")
+(require "lib/risk")
 (require "lib/policy/store")
 
 (define (seg->hash row)
@@ -110,7 +111,8 @@
                   (hash "call_id" call "state" "closed" "ended_at_ms" ended))
                 #f)))))))
 
-(define (intake:segment pool tenant call seg speaker text start-ms end-ms final?)
+(define (intake:segment pool tenant call seg speaker text start-ms end-ms final? . refresh)
+  (let ((do-refresh (if (pair? refresh) (car refresh) #t)))
   (db:with-tenant-fixed pool tenant
     (lambda (c)
       (db:transaction c
@@ -129,11 +131,14 @@
                                         (save-alerts c tenant call seg speaker end-ms
                                                      (intake:hits tenant text))
                                         (list))))
-                        (if final?
+                        (if (and final? do-refresh)
                             (db:savepoint-try c "ticket_refresh"
                                               (lambda () (ticket:refresh! c tenant call)))
                             #f)
-                        (hash "status" "stored" "alerts" (json-array alerts))))))))))))
+                        (let ((events (if final? (risk:check-urgent-conn! c tenant call) (list))))
+                          (hash "status" "stored"
+                                "alerts" (json-array alerts)
+                                "risk_events" events)))))))))))))
 
 (define (intake:live pool tenant call after-seg after-alert)
   (db:with-tenant-fixed pool tenant

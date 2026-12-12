@@ -227,6 +227,26 @@ PGUSER=cs_app PGPASSWORD=... PGDATABASE=cs_rls scripts/check-rls.sh
 
 `check-policy.sh` 覆盖非法/可执行形式拒绝、自动提案、影子回放差异、热生效命中、回滚后不再命中、版本历史与审计；`check-rls.sh` 覆盖 `policy_versions`/`policy_audit` 的跨租户隔离。
 
+### 渐进式实时辅助管线
+
+`h-segment` 只做确定性快路径：落转写、敏感词/风险告警、工单刷新入队，然后立即返回；知识检索和 AI 话术交给固定 worker 的有界队列，不按请求 spawn fiber。三阶段通过 WS `stage` 字段渐进到达：
+
+| 阶段 | 内容 | 实测（`scripts/check-pipeline.sh`，本机） |
+|---|---|---|
+| `rules` | 敏感词、urgent 风险、工单任务入队 | 服务端 `rules_ms` P50/P95 13–16 ms |
+| `kb` | BM25 + pgvector 知识卡、工单草稿 | 紧随规则帧；kb 帧带完整 `recommendations` |
+| `llm` | DeepSeek/mock 话术 | 异步；同会话防抖，过期结果丢弃 |
+
+同一通话每收一条客户 final 就递增原子版本；KB/LLM worker 在写库和推送前检查版本，过期任务分别计入 `kb_stale_dropped_total` / `llm_stale_dropped_total`。队列有界（`CS_PIPELINE_KB_QUEUE`、`CS_PIPELINE_LLM_QUEUE`、`CS_PIPELINE_LIVE_QUEUE`），满时丢弃并计 `pipeline_queue_dropped_total`；worker 数 `CS_PIPELINE_KB_WORKERS=2`、`CS_PIPELINE_LLM_WORKERS=4`、`CS_PIPELINE_LIVE_WORKERS=2`。`/api/v1/sessions/:call_id` 的 `last_stage` 保留最近一次三阶段耗时。
+
+原同步语义只保留给既有 golden 测试（`CS_PIPELINE_SYNC=1`，由 `lib/e2e_body.aura` 设置）；`aura run`/浏览器默认走异步。契约检查：
+
+```sh
+AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=... scripts/check-pipeline.sh
+```
+
+覆盖：快路径响应、WS `rules/kb/llm` 三段帧、同会话连发 3 句只有最新一句的 AI 建议落库、`kb_stale_dropped_total` 计数。标准压测（异步）3 轮：HTTP 100%，会话 P50 348/360/363 ms（改造前 755 ms），混合 P50 400–407 ms，检索 P50 2169–2192 ms，RSS 峰值 1.28–1.32 GB，线程峰值 123–127，WS 仍 `lost=0`。
+
 ### 运营看板与本地 DX
 
 `GET /api/v1/ops/overview?from=&to=`（admin，RLS 按租户）聚合：通话量（进行/结束）、知识推荐数与命中通话占比、`kb_miss_log` 缺口数、反馈来源、告警级别分布、风险事件状态、LLM 在线/降级次数与建议延迟 P50/P95。`llm_suggestions.latency_ms` 在生成建议时落库。数字全部来自业务表，不是进程级 `/metrics`。

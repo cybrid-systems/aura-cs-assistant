@@ -200,20 +200,23 @@
                                            (+ 1.0 (feedback-prior h stats tenant))))
                     (loop (cdr hs) (prior-insert h acc)))))))))
 
-(define (kb:on-customer-final! pool tenant call seg text)
+(define (kb:on-customer-final! pool tenant call seg text . guard)
   (let ((vec (kb:query-vector text)))
     (db:with-tenant-fixed pool tenant
       (lambda (c)
         (db:transaction c
           (lambda ()
             (let ((hits (kb:rank-conn c tenant text kb:live-k vec)))
-              (kb:log-miss! c tenant call seg text hits)
-              (let loop ((hs hits))
-                (if (null? hs)
-                    #t
-                    (begin
-                      (insert-hit! c tenant call seg (car hs))
-                      (loop (cdr hs))))))))))))
+              (if (and (pair? guard) (not ((car guard))))
+                  'stale
+                  (begin
+                    (kb:log-miss! c tenant call seg text hits)
+                    (let loop ((hs hits))
+                      (if (null? hs)
+                          hits
+                          (begin
+                            (insert-hit! c tenant call seg (car hs))
+                            (loop (cdr hs))))))))))))))
 
 (define (text-or v)
   (if (string? v) v ""))

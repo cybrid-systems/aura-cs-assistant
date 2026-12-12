@@ -8,6 +8,7 @@
 (require "lib/http/server")
 (require "lib/live/push")
 (require "lib/live/hub")
+(require "lib/pipeline")
 (require "lib/llm/evo")
 (require "lib/metrics_server")
 (require "lib/kafka/boot")
@@ -36,6 +37,7 @@
         (error "工单配置装载失败")
         #f)
     (policy:bootstrap! pool)
+    (pipeline:start! pool)
     (llm:evo-register!)
     (let ((http (http:serve pool cfg)))
       (live:start-listener! pool cfg)
@@ -53,6 +55,7 @@
 
 (define (app:stop app)
   (try (kafka-boot:stop!) (catch (e) #f))
+  (try (pipeline:stop!) (catch (e) #f))
   (try (metrics:stop!) (catch (e) #f))
   (try (live:stop-listener!) (catch (e) #f))
   (try (http:stop! app) (catch (e) #f))

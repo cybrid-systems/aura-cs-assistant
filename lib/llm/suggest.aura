@@ -43,7 +43,7 @@
         (string-append "先确认客户诉求,再参考:「" (substring snippet 0 (min 80 (string-length snippet))) "」给出可执行下一步。")
         "先确认订单/账号状态和客户诉求,再给出退款、发货或报修的可执行下一步。")))
 
-(define (llm:suggest-data! pool tenant call seg text chunks recent)
+(define (llm:suggest-data! pool tenant call seg text chunks recent . guard)
   (let* ((t0 (current-time-ms))
          (context (let loop ((rs (reverse recent)) (acc ""))
                     (if (null? rs) acc
@@ -65,17 +65,21 @@
                            (if (and (string? t) (> (string-length t) 0)) t
                                (llm:fallback-suggestion chunks)))))
          (source (if degraded "fallback" "llm"))
-         (model (hash-ref r "model" ""))
-         (id (db:with-tenant-fixed pool tenant
-               (lambda (c)
-                 (db:value c
-                   "INSERT INTO llm_suggestions (tenant_id, call_id, segment_index, source, model, body, created_at_ms, kb_refs, latency_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9) RETURNING id"
-                   (list tenant call seg source model suggestion (as-int (current-time-ms))
-                         (json-encode (json-array (chunk-refs chunks)))
-                         (as-int (- (current-time-ms) t0))))))))
-    (hash "id" id "segment_index" seg "text" suggestion "source" source
-          "model" model "degraded" degraded "status" (hash-ref r "status" 0)
-          "refs" (json-array (chunk-refs chunks)))))
+         (model (hash-ref r "model" "")))
+    ; 版本检查放在模型调用之后、写库之前：同一会话更新的一句话已经到达时，
+    ; 这条过期结果不写 llm_suggestions、也不推送。
+    (if (and (pair? guard) (not ((car guard))))
+        #f
+        (let ((id (db:with-tenant-fixed pool tenant
+                    (lambda (c)
+                      (db:value c
+                        "INSERT INTO llm_suggestions (tenant_id, call_id, segment_index, source, model, body, created_at_ms, kb_refs, latency_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9) RETURNING id"
+                        (list tenant call seg source model suggestion (as-int (current-time-ms))
+                              (json-encode (json-array (chunk-refs chunks)))
+                              (as-int (- (current-time-ms) t0))))))))
+          (hash "id" id "segment_index" seg "text" suggestion "source" source
+                "model" model "degraded" degraded "status" (hash-ref r "status" 0)
+                "refs" (json-array (chunk-refs chunks)))))))
 
 (define (llm:suggest! pool tenant call seg text)
   (let ((chunks (try (kb:search pool tenant text 3) (catch (e) (list))))
@@ -85,15 +89,16 @@
 (define (llm:list-call c tenant call)
   (map (lambda (r)
          (hash "id" (list-ref r 0)
-               "source" (list-ref r 1)
-               "model" (list-ref r 2)
-               "text" (list-ref r 3)
-               "created_at_ms" (list-ref r 4)
-               "feedback" (list-ref r 5)
-               "refs" (json-array (parse-refs (list-ref r 6)))
-               "final_text" (if (string? (list-ref r 7)) (list-ref r 7) "")))
+               "segment_index" (list-ref r 1)
+               "source" (list-ref r 2)
+               "model" (list-ref r 3)
+               "text" (list-ref r 4)
+               "created_at_ms" (list-ref r 5)
+               "feedback" (list-ref r 6)
+               "refs" (json-array (parse-refs (list-ref r 7)))
+               "final_text" (if (string? (list-ref r 8)) (list-ref r 8) "")))
        (db:all c
-         "SELECT id, source, model, body, created_at_ms, feedback, kb_refs::text, final_text FROM llm_suggestions WHERE tenant_id = $1 AND call_id = $2 ORDER BY id DESC LIMIT 5"
+         "SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs::text, final_text FROM llm_suggestions WHERE tenant_id = $1 AND call_id = $2 ORDER BY id DESC LIMIT 5"
          (list tenant call))))
 
 (define (llm:feedback! pool tenant id action final-text)

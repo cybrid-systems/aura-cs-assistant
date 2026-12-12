@@ -18,6 +18,10 @@
            (string-append (number->string (current-time-ms))
                           "-" (env-str "CS_HTTP_PORT" "0"))))
 
+(define *last-stages* (hash))
+(define (live:last-stage tenant call)
+  (hash-ref *last-stages* (string-append tenant "|" call) #f))
+
 (define (live:instance-id) *instance-id*)
 (define (live:listener-ready?) *listener-ready*)
 
@@ -25,8 +29,11 @@
   (hash-set! f "enum_values" (json-array (hash-ref f "enum_values" (list))))
   f)
 
-(define (live:frame kind view)
+(define (live:frame kind view . stage)
   (hash-set! view "type" kind)
+  (if (and (pair? stage) (hash? (car stage)))
+      (hash-set! view "stage" (car stage))
+      #f)
   (hash-set! view "segments" (json-array (hash-ref view "segments")))
   (hash-set! view "alerts" (json-array (hash-ref view "alerts")))
   (hash-set! view "recommendations" (json-array (hash-ref view "recommendations" (list))))
@@ -38,10 +45,16 @@
         #f))
   view)
 
-(define (live:publish-local! pool tenant call)
+(define (live:publish-local! pool tenant call . stage)
+  (if (and (pair? stage) (hash? (car stage)))
+      (hash-set! *last-stages* (string-append tenant "|" call) (car stage))
+      #f)
   (let ((view (intake:live pool tenant call -1 0)))
     (if view
-        (hub:publish! tenant call (json-encode (live:frame "update" view)))
+        (hub:publish! tenant call
+                      (json-encode (if (pair? stage)
+                                       (live:frame "update" view (car stage))
+                                       (live:frame "update" view))))
         #f)))
 
 (define (live:notify! pool tenant call)
@@ -152,8 +165,10 @@
              #t)
       #t))
 
-(define (live:push! pool tenant call)
-  (let ((ok (try (live:publish-local! pool tenant call) (catch (e) #f))))
+(define (live:push! pool tenant call . stage)
+  (let ((ok (try (live:publish-local! pool tenant call
+                                        (if (pair? stage) (car stage) #f))
+                 (catch (e) #f))))
     ; The local frame is synchronous so the HTTP acknowledgement and tests
     ; observe the push; the cross-instance NOTIFY is queued for the single
     ; notifier fiber and never spawns a thread per frame.
@@ -166,6 +181,8 @@
 ; The HTTP acknowledgement must not wait for view construction, LISTEN
 ; notification or a slow WebSocket peer. A transport timeout would make a
 ; client retry a non-idempotent /end and see 404 after the first commit.
-(define (live:push-async! pool tenant call)
-  (try (fiber:spawn (lambda () (db:with-tenant tenant (lambda () (live:push! pool tenant call))))) (catch (e) #f))
-  #t)
+(define (live:push-async! pool tenant call . stage)
+  (let ((st (if (pair? stage) (car stage) #f)))
+    (try (fiber:spawn (lambda () (db:with-tenant tenant (lambda () (live:push! pool tenant call st)))))
+         (catch (e) #f))
+    #t))

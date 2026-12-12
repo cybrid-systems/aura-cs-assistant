@@ -12,7 +12,13 @@
         "llm_failures_total" "llm_fallbacks_total" "evo_adopted_total"
         "evo_rolled_back_total" "rules_installs_total" "rules_version"
         "kafka_consumed_total" "kafka_consume_errors_total" "kafka_duplicates_total" "hub_send_ok_total" "hub_send_fail_total" "ws_snapshot_ok_total" "ws_snapshot_fail_total" "kb_bad_hit_total"
-        "kafka_produced_total" "kafka_produce_errors_total" "kafka_ready"))
+        "kafka_produced_total" "kafka_produce_errors_total" "kafka_ready"
+        "pipeline_enqueued_total" "pipeline_queue_dropped_total" "pipeline_queue_depth"
+        "kb_queue_dropped_total" "llm_queue_dropped_total"
+        "kb_stale_dropped_total" "llm_stale_dropped_total"
+        "pipeline_rules_ms_count" "pipeline_rules_ms_sum"
+        "pipeline_kb_ms_count" "pipeline_kb_ms_sum"
+        "pipeline_llm_ms_count" "pipeline_llm_ms_sum"))
 
 (define *cells*
   (let loop ((ns metric-names) (h (hash)))
