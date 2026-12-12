@@ -4,6 +4,7 @@
 (require "lib/db")
 (require "lib/util")
 (require "lib/kb/recommend")
+(require "lib/kb/import")
 (require "lib/live/push")
 
 (define *kb-pool* #f)
@@ -95,7 +96,8 @@
                                          (string-trim title)
                                          (if (string? category) (string-trim category) "")
                                          content
-                                         tags)))
+                                         tags
+                                         (hash-ref req "agent" ""))))
                    (if (= (car result) 200)
                        (json-out 200 (cdr result))
                        (json-out (car result) (hash "error" (cdr result)))))))))))
@@ -108,6 +110,95 @@
           (if body
               (json-out 200 body)
               (json-out 404 (hash "error" "没有这篇文档")))))))
+
+(define (clean-doc-id v)
+  (cond ((not (string? v)) "")
+        ((string=? (string-trim v) "") "")
+        ((valid-id? (string-trim v) 64) (string-trim v))
+        (else #f)))
+
+(define (h-import req)
+  (let ((obj (kb-read-json req)))
+    (if (not (hash? obj))
+        (json-out 400 (hash "error" "invalid json"))
+        (let* ((format (hash-ref obj "format" ""))
+               (filename (let ((v (hash-ref obj "filename" ""))) (if (string? v) v "")))
+               (content (hash-ref obj "content" ""))
+               (title (let ((v (hash-ref obj "title" ""))) (if (string? v) v "")))
+               (category (let ((v (hash-ref obj "category" ""))) (if (string? v) v "")))
+               (tags (clean-tags (hash-ref obj "tags" 'missing)))
+               (doc-id (clean-doc-id (hash-ref obj "doc_id" "")))
+               (dry (jbool obj "dry_run" #f)))
+          (cond
+            ((not (or (string=? format "md") (string=? format "txt") (string=? format "faq")))
+             (json-out 400 (hash "error" "format 只能是 md、txt 或 faq")))
+            ((not (plain? filename 200)) (json-out 400 (hash "error" "filename 不合法")))
+            ((not (plain? content 200000)) (json-out 400 (hash "error" "content 为空或超过 200000 字")))
+            ((string=? (string-trim content) "") (json-out 400 (hash "error" "内容为空")))
+            ((not (plain? title 120)) (json-out 400 (hash "error" "title 不合法")))
+            ((not (plain? category 32)) (json-out 400 (hash "error" "category 不合法")))
+            ((eq? tags #f) (json-out 400 (hash "error" "tags 不合法")))
+            ((eq? doc-id #f) (json-out 400 (hash "error" "doc_id 不合法")))
+            (else
+             (let ((parsed (kb-import:parse format content filename title category tags)))
+               (if (car parsed)
+                   (json-out 400 (hash "error" (car parsed)))
+                   (let* ((docs (cdr parsed))
+                          (pv (kb-import:preview docs))
+                          (preview (car pv))
+                          (total (cadr pv)))
+                     (cond
+                       ((> total 2000) (json-out 400 (hash "error" "分块超过 2000，请拆分文件后导入")))
+                       ((and (not (string=? doc-id "")) (> (length docs) 1))
+                        (json-out 400 (hash "error" "FAQ 会生成多篇文档，不能指定 doc_id")))
+                       (dry
+                        (json-out 200 (hash "format" format "dry_run" #t
+                                            "chunks" total
+                                            "preview" (json-array preview))))
+                       (else
+                        (let loop ((ds docs) (saved (list)))
+                          (if (null? ds)
+                              (json-out 200 (hash "format" format "dry_run" #f
+                                                  "chunks" total
+                                                  "preview" (json-array preview)
+                                                  "docs" (json-array (reverse saved))))
+                              (let* ((d (car ds))
+                                     (r (kb:save-chunks! *kb-pool* (hash-ref req "tenant")
+                                                         (if (string=? doc-id "") "" doc-id)
+                                                         (hash-ref d "title")
+                                                         (hash-ref d "category" "")
+                                                         (hash-ref d "content")
+                                                         (hash-ref d "tags" (list))
+                                                         (hash-ref d "chunks" (list))
+                                                         (hash-ref req "agent" ""))))
+                                (if (= (car r) 200)
+                                    (loop (cdr ds) (cons (cdr r) saved))
+                                    (json-out (car r) (hash "error" (cdr r))))))))))))))))))
+
+(define (h-versions req)
+  (let ((doc (param-of req "doc_id")))
+    (if (not (valid-id? doc 64))
+        (json-out 400 (hash "error" "缺少 doc_id"))
+        (let ((detail (kb:doc-detail *kb-pool* (hash-ref req "tenant") doc)))
+          (if (not detail)
+              (json-out 404 (hash "error" "没有这篇文档"))
+              (json-out 200 (hash "doc_id" doc
+                                  "versions" (json-array (kb:versions *kb-pool* (hash-ref req "tenant") doc)))))))))
+
+(define (h-rollback req)
+  (let ((doc (param-of req "doc_id"))
+        (obj (kb-read-json req)))
+    (cond
+      ((not (valid-id? doc 64)) (json-out 400 (hash "error" "缺少 doc_id")))
+      ((not (hash? obj)) (json-out 400 (hash "error" "invalid json")))
+      (else
+       (let ((v (hash-ref obj "version" #f)))
+         (if (not (and (number? v) (> v 0)))
+             (json-out 400 (hash "error" "缺少 version"))
+             (let ((r (kb:rollback! *kb-pool* (hash-ref req "tenant") doc (as-int v) (hash-ref req "agent" ""))))
+               (if (= (car r) 200)
+                   (json-out 200 (cdr r))
+                   (json-out (car r) (hash "error" (cdr r)))))))))))
 
 (define (h-docs-delete req)
   (let ((doc (param-of req "doc_id")))
@@ -162,6 +253,9 @@
 (define (kb:install-routes! server api-guard)
   (webhook:route! server "/api/v1/kb/docs" (list "GET") (api-guard h-docs-get))
   (webhook:route! server "/api/v1/kb/docs" (list "POST") (api-guard h-docs-post))
+  (webhook:route! server "/api/v1/kb/import" (list "POST") (api-guard h-import))
+  (webhook:route! server "/api/v1/kb/docs/:doc_id/versions" (list "GET") (api-guard h-versions))
+  (webhook:route! server "/api/v1/kb/docs/:doc_id/rollback" (list "POST") (api-guard h-rollback))
   (webhook:route! server "/api/v1/kb/docs/:doc_id" (list "GET") (api-guard h-doc-get))
   (webhook:route! server "/api/v1/kb/docs/:doc_id" (list "DELETE") (api-guard h-docs-delete))
   (webhook:route! server "/api/v1/kb/search" (list "POST") (api-guard h-search))

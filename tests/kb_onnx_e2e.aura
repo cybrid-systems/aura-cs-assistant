@@ -98,6 +98,33 @@
               #t)
           (db:with-tenant "demo" (lambda () (kb:save! pool "demo" "install-doc" "安装说明" "安装"
                     "预约安装师傅上门安装空调。安装前确认地址。" (list))))
+          (let ((v2 (db:with-tenant "demo"
+                      (lambda () (kb:save! pool "demo" "refund-doc" title "售后"
+                                           "退款加急必须先由主管审批。" (list "退款"))))))
+            (if (not (and (pair? v2) (= (car v2) 200) (= (hash-ref (cdr v2) "version" 0) 2)))
+                (error (string-append "第二次保存没有生成版本 2: " (json-encode v2)))
+                #t))
+          (let ((rolled (db:with-tenant "demo"
+                          (lambda () (kb:rollback! pool "demo" "refund-doc" 1 "onnx-test")))))
+            (if (not (and (pair? rolled) (= (car rolled) 200)
+                          (= (hash-ref (cdr rolled) "restored_version") 1)
+                          (= (hash-ref (cdr rolled) "version") 3)))
+                (error "ONNX 模式下回滚失败")
+                #t)
+            (show "rollback-version" (number->string (hash-ref (cdr rolled) "version"))))
+          (let ((dims (db:with-tenant "demo"
+                        (lambda ()
+                          (db:with pool
+                            (lambda (c)
+                              (db:all c "SELECT vector_dims(embedding) FROM kb_chunks WHERE tenant_id = 'demo' AND doc_id = 'refund-doc' ORDER BY chunk_index" (list))))))))
+            (if (not (and (pair? dims) (= (car (car dims)) 4)))
+                (error "回滚后的向量维度不是 ONNX 的 4 维")
+                #t))
+          (let ((hits (db:with-tenant "demo" (lambda () (kb:search pool "demo" query 3)))))
+            (if (not (and (pair? hits)
+                          (string=? (hash-ref (car hits) "snippet" "") body)))
+                (error "回滚后检索没有恢复 v1 正文")
+                #t))
         (db:with-tenant "demo" (lambda ()
         (db:with pool
           (lambda (c)

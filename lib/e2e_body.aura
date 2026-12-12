@@ -30,7 +30,7 @@
         "pg-user" (env-str "PGUSER" "aura")
         "pg-password" (env-str "PGPASSWORD" "aura")
         "pg-database" (env-str "PGDATABASE" "cs")
-        "tokens" (parse-tokens "demo:agent:admin:demo-token,other:agent:admin:other-token")
+        "tokens" (parse-tokens "demo:agent:admin:demo-token,demo:agent:agent:agent-token,other:agent:admin:other-token")
         "http-host" "127.0.0.1"
         "http-port" 0
         "reset" #t))
@@ -104,6 +104,12 @@
 
 (define (doc-titled? rows title)
   (titled? rows title))
+
+(define (any-path? rows needle)
+  (let loop ((xs rows))
+    (and (pair? xs)
+         (or (string-contains? (hash-ref (car xs) "section_path" "") needle)
+             (loop (cdr xs))))))
 
 (define (run-kb)
   (let ((made (demo "POST" "/api/v1/kb/docs"
@@ -277,7 +283,81 @@
   (let ((left (demo "GET" "/api/v1/kb/docs" #f)))
     (expect "kb-gone" (if (doc-titled? (rows-of (cadr left) "docs") "退款说明") "1" "0") "0"))
   (let ((missing (demo "DELETE" "/api/v1/kb/docs/refund-doc" #f)))
-    (expect "kb-missing" (number->string (car missing)) "404")))
+    (expect "kb-missing" (number->string (car missing)) "404"))
+  (let* ((md (string-append "# 退款政策\n\n客户申请退款时先核对订单号。\n\n"
+                            "## 到账时间\n\n审核通过后银行卡 1-3 个工作日到账。\n\n"
+                            "## 发票\n\n发票在订单页申请，电子发票当天开出。"))
+         (dry (demo "POST" "/api/v1/kb/import"
+                    (hash "format" "md" "filename" "policy.md" "content" md
+                          "category" "政策" "tags" (list "退款") "dry_run" #t)))
+         (dry-chunks (hash-ref (cadr dry) "chunks" 0)))
+    (expect "kb-import-dry" (number->string (car dry)) "200")
+    (expect "kb-import-preview" (if (> dry-chunks 2) "1" "0") "1")
+    (let* ((wet (demo "POST" "/api/v1/kb/import"
+                      (hash "format" "md" "filename" "policy.md" "content" md
+                            "doc_id" "policy-doc" "category" "政策"
+                            "tags" (list "退款") "dry_run" #f)))
+           (docs (rows-of (cadr wet) "docs")))
+      (expect "kb-import-save" (number->string (car wet)) "200")
+      (expect "kb-import-chunks"
+              (if (= dry-chunks (hash-ref (cadr wet) "chunks" 0)) "1" "0") "1")
+      (expect "kb-import-version" (number->string (hash-ref (car docs) "version" 0)) "1")
+      (let ((detail (demo "GET" "/api/v1/kb/docs/policy-doc" #f)))
+        (expect "kb-import-path"
+                (if (any-path? (rows-of (cadr detail) "chunks") "退款政策 > 到账时间") "1" "0")
+                "1")
+        (expect "kb-import-detail-version" (number->string (hash-ref (cadr detail) "version" 0)) "1"))
+      (let ((vers (demo "GET" "/api/v1/kb/docs/policy-doc/versions" #f)))
+        (expect "kb-versions-1" (number->string (length (rows-of (cadr vers) "versions"))) "1"))
+      (let ((edit (demo "POST" "/api/v1/kb/docs"
+                        (hash "doc_id" "policy-doc" "title" "退款政策" "category" "政策"
+                              "tags" (list "退款")
+                              "content" "退款加急必须由主管审批后处理。"))))
+        (expect "kb-edit-version" (number->string (hash-ref (cadr edit) "version" 2)) "2"))
+      (let ((found (demo "POST" "/api/v1/kb/search" (hash "query" "主管审批" "top_k" 3))))
+        (expect "kb-edit-search"
+                (if (titled? (rows-of (cadr found) "hits") "退款政策") "1" "0") "1"))
+      (let ((vers (demo "GET" "/api/v1/kb/docs/policy-doc/versions" #f)))
+        (expect "kb-versions-2" (number->string (length (rows-of (cadr vers) "versions"))) "2"))
+      (let ((rolled (demo "POST" "/api/v1/kb/docs/policy-doc/rollback" (hash "version" 1))))
+        (expect "kb-rollback-status" (number->string (car rolled)) "200")
+        (expect "kb-rollback-restored" (number->string (hash-ref (cadr rolled) "restored_version" 0)) "1")
+        (expect "kb-rollback-version" (number->string (hash-ref (cadr rolled) "version" 0)) "3"))
+      (let ((found (demo "POST" "/api/v1/kb/search" (hash "query" "银行卡 1-3 个工作日到账" "top_k" 3))))
+        (expect "kb-rollback-search"
+                (if (titled? (rows-of (cadr found) "hits") "退款政策") "1" "0") "1"))
+      (let ((vers (demo "GET" "/api/v1/kb/docs/policy-doc/versions" #f)))
+        (expect "kb-versions-3" (number->string (length (rows-of (cadr vers) "versions"))) "3"))
+      (let ((agent-import (invoke "agent-token" "POST" "/api/v1/kb/import"
+                                  (hash "format" "txt" "content" "坐席不能导入") 3000)))
+        (expect "kb-import-agent" (number->string (car agent-import)) "403"))
+      (let ((agent-rollback (invoke "agent-token" "POST" "/api/v1/kb/docs/policy-doc/rollback"
+                                    (hash "version" 1) 3000)))
+        (expect "kb-rollback-agent" (number->string (car agent-rollback)) "403"))))
+  (let* ((faq (string-append "Q: 退款多久到账？\nA: 1-3 个工作日。\n\n"
+                             "问：发票怎么开？\n答：在订单页申请。\n"))
+         (imported (demo "POST" "/api/v1/kb/import"
+                         (hash "format" "faq" "filename" "faq.txt" "content" faq "dry_run" #f)))
+         (docs (rows-of (cadr imported) "docs")))
+    (expect "kb-faq-status" (number->string (car imported)) "200")
+    (expect "kb-faq-docs" (number->string (length docs)) "2")
+    (expect "kb-faq-blocks"
+            (if (and (pair? docs)
+                     (= (hash-ref (car docs) "chunks" 0) 1)
+                     (= (hash-ref (cadr docs) "chunks" 0) 1)) "1" "0")
+            "1")
+    (expect "kb-faq-title" (hash-ref (car docs) "title" "") "退款多久到账？"))
+  (let ((bad (demo "POST" "/api/v1/kb/import" (hash "format" "txt" "content" "   "))))
+    (expect "kb-import-empty" (number->string (car bad)) "400"))
+  (let ((bad (demo "POST" "/api/v1/kb/import" (hash "format" "pdf" "content" "正文"))))
+    (expect "kb-import-format" (number->string (car bad)) "400"))
+  (let ((other-doc (invoke "other-token" "GET" "/api/v1/kb/docs/policy-doc" #f 3000)))
+    (expect "kb-ops-iso-doc" (number->string (car other-doc)) "404"))
+  (let ((other-vers (invoke "other-token" "GET" "/api/v1/kb/docs/policy-doc/versions" #f 3000)))
+    (expect "kb-ops-iso-versions" (number->string (car other-vers)) "404"))
+  (let ((other-rollback (invoke "other-token" "POST" "/api/v1/kb/docs/policy-doc/rollback"
+                                (hash "version" 1) 3000)))
+    (expect "kb-ops-iso-rollback" (number->string (car other-rollback)) "404")))
 
 (define (run-e2e)
   (let ((health (invoke "" "GET" "/api/v1/health" #f 3000)))

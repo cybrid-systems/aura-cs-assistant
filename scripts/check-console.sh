@@ -29,7 +29,7 @@ trap cleanup EXIT
 for _ in $(seq 1 120); do curl -fsS "http://127.0.0.1:$PORT/api/v1/readyz" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "http://127.0.0.1:$PORT/api/v1/healthz" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/" > /tmp/console-page.html
-for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer; do
+for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer kb-manager kb-ingest kb-doc-list; do
   grep -q "id=\"$id\"" /tmp/console-page.html || { echo "FAIL: missing $id" >&2; exit 1; }
 done
 if grep -Eq '<script[^>]+src=|<link[^>]+href="https?://' /tmp/console-page.html; then echo "FAIL: external asset" >&2; exit 1; fi
@@ -57,6 +57,20 @@ doc='{"doc_id":"console-doc-1","title":"退款到账","category":"退款","conte
 [ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/kb/search" -H 'Content-Type: application/json' -d '{"query":"退款多久到账","top_k":3}' -o /dev/null -w '%{http_code}')" = 200 ]
 tok "$AGENT" "http://127.0.0.1:$PORT/api/v1/kb/docs/console-doc-1" | jq -e '.chunks | length >= 1' >/dev/null
 [ "$(tok "$AGENT" "http://127.0.0.1:$PORT/api/v1/kb/docs/console-doc-1" | jq -r .title)" = 退款到账 ]
+MD=$'# 退款速查\n\n客户申请退款先核对订单。\n\n## 到账时间\n\n审核通过后银行卡 1-3 个工作日到账。'
+PAYLOAD=$(jq -n --arg c "$MD" '{format:"md",filename:"policy.md",content:$c,dry_run:true}')
+DRY=$(printf '%s' "$PAYLOAD" | tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/kb/import" -H 'Content-Type: application/json' -d @-)
+[ "$(printf '%s' "$DRY" | jq -r '.chunks > 1')" = true ]
+[ "$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/kb/docs/import-doc" -o /dev/null -w '%{http_code}')" = 404 ]
+WET=$(printf '%s' "$PAYLOAD" | jq '.dry_run=false | .doc_id="import-doc"' | tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/kb/import" -H 'Content-Type: application/json' -d @-)
+[ "$(printf '%s' "$WET" | jq -r '.docs[0].version')" = 1 ]
+[ "$(printf '%s' "$WET" | jq -r --argjson n "$(printf '%s' "$DRY" | jq '.chunks')" '.chunks == $n')" = true ]
+[ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/kb/import" -H 'Content-Type: application/json' -d "$PAYLOAD" -o /dev/null -w '%{http_code}')" = 403 ]
+[ "$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/kb/docs/import-doc/versions" | jq -r '.versions | length')" = 1 ]
+[ "$(tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/kb/docs" -H 'Content-Type: application/json' -d '{"doc_id":"import-doc","title":"退款速查","content":"退款加急需要主管审批。"}' | jq -r .version)" = 2 ]
+[ "$(tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/kb/docs/import-doc/rollback" -H 'Content-Type: application/json' -d '{"version":1}' | jq -r .restored_version)" = 1 ]
+[ "$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/kb/docs/import-doc" | jq -r '.version')" = 3 ]
+[ "$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/kb/docs/import-doc" | jq -r '.content')" = "$MD" ]
 # session, suggestion, summary and feedback
 CALL="call-console-$(date +%s)"
 tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions" -H 'Content-Type: application/json' -d "{\"call_id\":\"$CALL\",\"agent_id\":\"agent\",\"started_at_ms\":1000}" >/dev/null

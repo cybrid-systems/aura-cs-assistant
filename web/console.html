@@ -111,6 +111,14 @@
   table.evo th, table.evo td { border-bottom: 1px solid var(--line); padding: 4px 2px; text-align: left; }
   .evo-card { border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin: 8px 0; }
   .evo-card button { margin: 6px 6px 0 0; }
+  .doc-item { width: 100%; text-align: left; margin: 0 0 6px; padding: 8px 9px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); }
+  .doc-item.on { border-color: var(--navy); background: #f2f7fc; }
+  .doc-item b { display: block; font-size: 13px; }
+  .preview-item { border-left: 3px solid #a8c5df; padding: 5px 8px; margin: 5px 0; background: #f7fafc; border-radius: 0 7px 7px 0; font-size: 12px; white-space: pre-wrap; }
+  .preview-item .path { color: var(--navy-2); font-weight: 600; }
+  .version-row { display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--line); padding: 6px 0; font-size: 12px; }
+  .version-row .grow { flex: 1; }
+  .file-drop { border: 1px dashed #9fb6cc; border-radius: 8px; padding: 10px; text-align: center; color: var(--muted); font-size: 12px; margin: 6px 0; }
   [hidden] { display: none !important; }
   @media (max-width: 1100px) { main { grid-template-columns: 228px minmax(0, 1fr); } main > section.right { grid-column: 1 / -1; max-height: 42vh; } }
   @media (max-width: 960px) {
@@ -169,6 +177,7 @@
   </header>
   <div class="drawer-nav" id="drawer-nav">
     <button class="on" data-view="connection" type="button">连接与词库</button>
+    <button data-view="knowledge" type="button">知识库</button>
     <button data-view="search" type="button">检索测试</button>
     <button data-view="evo" type="button">演进</button>
   </div>
@@ -195,6 +204,51 @@
         <div class="row"><input id="word" placeholder="例如 加急"><button class="btn" id="add" type="button">加入</button></div>
         <div class="chips" id="rules"></div>
       </div>
+    </div>
+
+    <div class="drawer-view" id="kb-manager" data-view="knowledge" hidden>
+      <div class="group">
+        <h3>导入知识（Markdown / TXT / FAQ）</h3>
+        <label for="kb-format">格式</label>
+        <select id="kb-format">
+          <option value="md">Markdown（按标题层级分块）</option>
+          <option value="txt">纯文本（按段落/标点分块）</option>
+          <option value="faq">FAQ（Q/A 问答对）</option>
+        </select>
+        <div class="row" style="margin-top:6px;">
+          <input id="kb-import-title" placeholder="标题（可选）">
+          <input id="kb-import-category" placeholder="分类（可选）">
+        </div>
+        <div class="file-drop" id="kb-drop">拖入 .md / .txt 文件，或点击选择</div>
+        <input id="kb-file" type="file" accept=".md,.markdown,.txt,.faq,text/plain,text/markdown" hidden>
+        <textarea id="kb-import-text" rows="7" placeholder="# 退款政策&#10;&#10;正文… 或 Q: … A: …"></textarea>
+        <div class="ticket-bar" style="margin-top:8px;">
+          <button class="btn" id="kb-preview" type="button">预览分块</button>
+          <button class="btn ghost" id="kb-ingest" type="button" disabled>确认入库</button>
+          <span class="muted" id="kb-import-msg"></span>
+        </div>
+        <div id="kb-import-preview"></div>
+      </div>
+      <div class="group">
+        <h3>文档列表</h3>
+        <input id="kb-doc-filter" placeholder="搜索标题或分类">
+        <div id="kb-doc-list" style="margin-top:8px"></div>
+      </div>
+      <div class="group" id="kb-editor" hidden>
+        <h3>编辑文档 <span class="muted" id="kb-editor-id"></span></h3>
+        <label for="kb-edit-title">标题</label>
+        <input id="kb-edit-title">
+        <label for="kb-edit-category">分类</label>
+        <input id="kb-edit-category">
+        <label for="kb-edit-content">正文</label>
+        <textarea id="kb-edit-content" rows="10"></textarea>
+        <div class="ticket-bar" style="margin-top:8px;">
+          <button class="btn" id="kb-save" type="button">保存为新版本</button>
+          <button class="btn ghost" id="kb-versions" type="button">版本历史</button>
+        </div>
+        <div id="kb-version-list"></div>
+      </div>
+      <div class="muted" id="kb-msg"></div>
     </div>
 
     <div class="drawer-view" data-view="search" hidden>
@@ -269,6 +323,11 @@
     sessionStamp: "",
     suggestionStamp: "",
     refsCache: {},
+    kbDocs: [],
+    kbDoc: null,
+    kbFilename: "",
+    kbPreviewStamp: "",
+    kbTags: [],
     activeSuggestion: 0,
     editing: false,
     drawer: "",
@@ -355,6 +414,14 @@
     const evoGen = $("evo-gen");
     if (evoGen) evoGen.disabled = !admin;
     setText("evo-role", admin ? "" : "需 admin 角色");
+    const ingest = $("kb-ingest");
+    if (ingest && !admin) ingest.disabled = true;
+    const kbSave = $("kb-save");
+    if (kbSave) kbSave.disabled = !admin;
+    ["kb-edit-title", "kb-edit-category", "kb-edit-content"].forEach((id) => {
+      const n = $(id);
+      if (n) n.disabled = !admin;
+    });
   }
 
   async function loadMe() {
@@ -857,7 +924,167 @@
     document.querySelectorAll("#drawer-nav button").forEach((b) => b.classList.toggle("on", b.dataset.view === name));
     document.querySelectorAll(".drawer-view").forEach((v) => { v.hidden = v.dataset.view !== name; });
     if (name === "evo") loadEvo();
+    if (name === "knowledge") loadKnowledgeDocs();
   }
+
+  // ---------- 知识库运营 ----------
+  function kbImportPayload(dry) {
+    return {
+      format: $("kb-format").value,
+      filename: ui.kbFilename,
+      title: $("kb-import-title").value.trim(),
+      category: $("kb-import-category").value.trim(),
+      content: $("kb-import-text").value,
+      tags: ["console"],
+      dry_run: dry
+    };
+  }
+  function kbStamp(payload) {
+    return JSON.stringify([payload.format, payload.filename, payload.title, payload.category, payload.content]);
+  }
+  async function kbDoPreview() {
+    const payload = kbImportPayload(true);
+    if (!payload.content.trim()) { setText("kb-import-msg", "内容为空"); return; }
+    const res = await api("POST", "/api/v1/kb/import", payload);
+    const box = $("kb-import-preview");
+    box.textContent = "";
+    if (!res.ok) {
+      ui.kbPreviewStamp = "";
+      $("kb-ingest").disabled = true;
+      setText("kb-import-msg", (res.data && res.data.error) || "预览失败");
+      return;
+    }
+    ui.kbPreviewStamp = kbStamp(payload);
+    $("kb-ingest").disabled = ui.me.role !== "admin";
+    const preview = res.data.preview || [];
+    setText("kb-import-msg", "共 " + (res.data.chunks || 0) + " 块" + (ui.me.role === "admin" ? "" : "（只读角色）"));
+    preview.forEach((row) => {
+      const item = el("div", "preview-item");
+      item.appendChild(el("div", "path", (row.title || "") + (row.section_path ? " · " + row.section_path : "")));
+      item.appendChild(document.createTextNode(row.body || ""));
+      item.appendChild(el("div", "muted", (row.chars || 0) + " 字"));
+      box.appendChild(item);
+    });
+  }
+  async function kbIngest() {
+    if (ui.me.role !== "admin") { showToast("需要 admin 角色"); return; }
+    const payload = kbImportPayload(false);
+    if (ui.kbPreviewStamp !== kbStamp(payload)) { showToast("内容已变化，请先重新预览"); return; }
+    const res = await api("POST", "/api/v1/kb/import", payload);
+    if (!res.ok) { setText("kb-import-msg", (res.data && res.data.error) || "入库失败"); return; }
+    setText("kb-import-msg", "已入库 " + (res.data.docs || []).length + " 篇，共 " + res.data.chunks + " 块");
+    ui.kbPreviewStamp = "";
+    $("kb-ingest").disabled = true;
+    await loadKnowledgeDocs();
+    const first = (res.data.docs || [])[0];
+    if (first) openKnowledgeDoc(first.doc_id);
+  }
+  async function loadKnowledgeDocs() {
+    if (!$("kb-doc-list")) return;
+    const res = await api("GET", "/api/v1/kb/docs");
+    if (!res.ok) { setText("kb-msg", (res.data && res.data.error) || "文档读取失败"); return; }
+    ui.kbDocs = res.data.docs || [];
+    renderKnowledgeDocs();
+  }
+  function renderKnowledgeDocs() {
+    const box = $("kb-doc-list");
+    box.textContent = "";
+    const q = $("kb-doc-filter").value.trim().toLowerCase();
+    const rows = ui.kbDocs.filter((d) => !q || (d.title || "").toLowerCase().includes(q) || (d.category || "").toLowerCase().includes(q) || (d.doc_id || "").toLowerCase().includes(q));
+    if (!rows.length) { box.appendChild(el("div", "empty", "没有匹配的文档")); return; }
+    rows.forEach((d) => {
+      const b = el("button", "doc-item" + (ui.kbDoc && ui.kbDoc.doc_id === d.doc_id ? " on" : ""));
+      b.type = "button";
+      b.appendChild(el("b", "", d.title || d.doc_id));
+      const meta = el("div", "muted");
+      meta.textContent = [d.doc_id, d.category || "未分类", "v" + (d.version || 1), (d.chunks || 0) + " 块", fmtTime(d.updated_at_ms)].filter(Boolean).join(" · ");
+      b.appendChild(meta);
+      b.addEventListener("click", () => openKnowledgeDoc(d.doc_id));
+      box.appendChild(b);
+    });
+  }
+  async function openKnowledgeDoc(docId) {
+    const res = await api("GET", "/api/v1/kb/docs/" + encodeURIComponent(docId));
+    if (!res.ok) { setText("kb-msg", (res.data && res.data.error) || "文档读取失败"); return; }
+    ui.kbDoc = res.data;
+    ui.kbTags = res.data.tags || [];
+    $("kb-editor").hidden = false;
+    setText("kb-editor-id", res.data.doc_id + " · v" + (res.data.version || 1));
+    $("kb-edit-title").value = res.data.title || "";
+    $("kb-edit-category").value = res.data.category || "";
+    $("kb-edit-content").value = res.data.content || "";
+    renderKnowledgeDocs();
+    loadKbVersions(docId);
+    $("kb-editor").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+  async function saveKnowledgeDoc() {
+    if (ui.me.role !== "admin") { showToast("需要 admin 角色"); return; }
+    if (!ui.kbDoc) return;
+    const body = {
+      doc_id: ui.kbDoc.doc_id,
+      title: $("kb-edit-title").value.trim(),
+      category: $("kb-edit-category").value.trim(),
+      content: $("kb-edit-content").value,
+      tags: ui.kbTags
+    };
+    const res = await api("POST", "/api/v1/kb/docs", body);
+    if (!res.ok) { setText("kb-msg", (res.data && res.data.error) || "保存失败"); return; }
+    setText("kb-msg", "已保存 v" + (res.data.version || "") + "，共 " + (res.data.chunks || 0) + " 块");
+    await loadKnowledgeDocs();
+    await openKnowledgeDoc(ui.kbDoc.doc_id);
+  }
+  async function loadKbVersions(docId) {
+    const res = await api("GET", "/api/v1/kb/docs/" + encodeURIComponent(docId) + "/versions");
+    const box = $("kb-version-list");
+    box.textContent = "";
+    if (!res.ok) return;
+    (res.data.versions || []).forEach((v) => {
+      const row = el("div", "version-row");
+      row.appendChild(el("span", "grow", "v" + v.version + " · " + (v.created_by || "system") + " · " + fmtTime(v.created_at_ms) + " · " + v.chunks + " 块"));
+      const b = el("button", "btn ghost small", "回滚到此版");
+      b.type = "button";
+      b.disabled = ui.me.role !== "admin" || (ui.kbDoc && v.version === ui.kbDoc.version);
+      b.addEventListener("click", () => rollbackKnowledge(docId, v.version));
+      row.appendChild(b);
+      box.appendChild(row);
+    });
+  }
+  async function rollbackKnowledge(docId, version) {
+    if (ui.me.role !== "admin") { showToast("需要 admin 角色"); return; }
+    const res = await api("POST", "/api/v1/kb/docs/" + encodeURIComponent(docId) + "/rollback", { version });
+    if (!res.ok) { setText("kb-msg", (res.data && res.data.error) || "回滚失败"); return; }
+    setText("kb-msg", "已回滚到 v" + (res.data.restored_version || version) + "（当前 v" + (res.data.version || "") + "）");
+    await loadKnowledgeDocs();
+    await openKnowledgeDoc(docId);
+  }
+  function handleKnowledgeFile(file) {
+    if (!file) return;
+    const ext = (file.name.split(".").pop() || "").toLowerCase();
+    $("kb-format").value = ext === "faq" ? "faq" : (ext === "txt" ? "txt" : "md");
+    ui.kbFilename = file.name;
+    file.text().then((text) => {
+      $("kb-import-text").value = text;
+      ui.kbPreviewStamp = "";
+      $("kb-ingest").disabled = true;
+      $("kb-import-preview").textContent = "";
+      setText("kb-import-msg", "已读取 " + file.name + "，请先预览");
+      kbDoPreview();
+    }).catch(() => setText("kb-import-msg", "文件读取失败"));
+  }
+  function prefillKnowledge(title, content) {
+    openDrawer("knowledge");
+    $("kb-format").value = "faq";
+    $("kb-import-title").value = "";
+    $("kb-import-category").value = "";
+    $("kb-import-text").value = "Q: " + (title || "") + "\nA: " + (content || "");
+    ui.kbFilename = "";
+    ui.kbPreviewStamp = "";
+    $("kb-ingest").disabled = true;
+    $("kb-import-preview").textContent = "";
+    setText("kb-import-msg", "已带入缺口问题，补充答案后预览入库");
+    $("kb-import-text").focus();
+  }
+  window.csPrefillKnowledge = prefillKnowledge;
 
   async function loadRules() {
     const res = await api("GET", "/api/v1/rules");
@@ -1023,6 +1250,16 @@
   $("kb-search").addEventListener("click", kbSearch);
   $("kb-add").addEventListener("click", kbAdd);
   $("token").addEventListener("change", () => { saveToken(); loadMe(); ui.sessionStamp = ""; loadSessions(); });
+  $("kb-preview").addEventListener("click", kbDoPreview);
+  $("kb-ingest").addEventListener("click", kbIngest);
+  $("kb-save").addEventListener("click", saveKnowledgeDoc);
+  $("kb-versions").addEventListener("click", () => { if (ui.kbDoc) loadKbVersions(ui.kbDoc.doc_id); });
+  $("kb-doc-filter").addEventListener("input", renderKnowledgeDocs);
+  $("kb-format").addEventListener("change", () => { ui.kbPreviewStamp = ""; $("kb-ingest").disabled = true; });
+  $("kb-drop").addEventListener("click", () => $("kb-file").click());
+  $("kb-file").addEventListener("change", () => handleKnowledgeFile($("kb-file").files[0]));
+  $("kb-drop").addEventListener("dragover", (e) => { e.preventDefault(); });
+  $("kb-drop").addEventListener("drop", (e) => { e.preventDefault(); handleKnowledgeFile(e.dataTransfer.files[0]); });
   $("evo-gen").addEventListener("click", async () => {
     if (ui.me.role !== "admin") { showToast("需要 admin 角色"); return; }
     const word = $("evo-word").value.trim();

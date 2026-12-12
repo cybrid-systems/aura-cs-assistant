@@ -1,0 +1,188 @@
+; 知识导入：Markdown 多级标题、纯文本和 FAQ 问答对。
+; 纯函数，不连数据库；预览与实际入库共用同一份 chunks，保证块数一致。
+(require "std/string" all:)
+(require "lib/kb/text")
+
+(define (imp-lines text)
+  (string-split (string-replace (string-replace text "\r\n" "\n") "\r" "\n") "\n"))
+
+(define (imp-join-lines lines)
+  (let loop ((xs lines) (acc ""))
+    (cond ((null? xs) acc)
+          ((string=? acc "") (loop (cdr xs) (car xs)))
+          (else (loop (cdr xs) (string-append acc "\n" (car xs)))))))
+
+(define (imp-heading line)
+  (let ((n (string-length line)))
+    (let loop ((i 0) (level 0))
+      (if (and (< i n) (= (string-ref line i) 35))
+          (loop (+ i 1) (+ level 1))
+          (if (and (>= level 1) (<= level 6) (< i n)
+                   (= (string-ref line i) 32))
+              (list level (string-trim (substring line (+ i 1) n)))
+              #f)))))
+
+(define (imp-drop-deep stack level)
+  (cond ((null? stack) (list))
+        ((>= (car (car stack)) level) (list))
+        (else (cons (car stack) (imp-drop-deep (cdr stack) level)))))
+
+(define (imp-path stack)
+  (let loop ((xs stack) (acc ""))
+    (cond ((null? xs) acc)
+          ((string=? acc "") (loop (cdr xs) (cadr (car xs))))
+          (else (loop (cdr xs) (string-append acc " > " (cadr (car xs))))))))
+
+(define (imp-flush path lines acc)
+  (let ((body (string-trim (imp-join-lines (reverse lines)))))
+    (if (string=? body "")
+        acc
+        (cons (hash "section_path" path "body" body) acc))))
+
+(define (imp-md-sections text)
+  (let loop ((ls (imp-lines text)) (stack (list)) (buf (list)) (acc (list)))
+    (if (null? ls)
+        (reverse (imp-flush (imp-path stack) buf acc))
+        (let ((h (imp-heading (car ls))))
+          (if (not h)
+              (loop (cdr ls) stack (cons (car ls) buf) acc)
+              (let* ((level (car h))
+                     (title (cadr h))
+                     (next (append (imp-drop-deep stack level) (list (list level title)))))
+                (loop (cdr ls) next (list) (imp-flush (imp-path stack) buf acc))))))))
+
+(define (imp-chunk-section sec)
+  (let ((path (hash-ref sec "section_path" "")))
+    (map (lambda (body) (hash "body" body "section_path" path))
+         (kb:chunks (hash-ref sec "body" "")))))
+
+(define (imp-first-heading sections)
+  (let loop ((ss sections))
+    (cond ((null? ss) "")
+          ((not (string=? (hash-ref (car ss) "section_path" "") ""))
+           (let* ((path (hash-ref (car ss) "section_path" ""))
+                  (sep (string-index path ">" 0)))
+             (string-trim (if (> sep 0) (substring path 0 sep) path))))
+          (else (loop (cdr ss))))))
+
+(define (imp-chunks sections)
+  (let loop ((ss sections) (acc (list)))
+    (if (null? ss)
+        (reverse acc)
+        (loop (cdr ss) (append (reverse (imp-chunk-section (car ss))) acc)))))
+
+; FAQ 支持 Q:/问:/问： 与 A:/答:/答：。每个完整问答对是一篇文档、一个分块；
+; 问题同时进入标题、section_path 和内容，提升 BM25 对口语问题的命中。
+(define (imp-prefix-rest line prefixes)
+  (let loop ((ps prefixes))
+    (cond ((null? ps) #f)
+          ((string-prefix? line (car ps))
+           (string-trim (substring line (string-length (car ps)) (string-length line))))
+          (else (loop (cdr ps))))))
+
+(define (imp-faq-pair q a category tags)
+  (if (or (string=? q "") (string=? a ""))
+      #f
+      (let ((body (string-append "问：" q "\n答：" a))
+            (tag-list (if (<= (string-length q) 32) (cons q tags) tags)))
+        (hash "title" (if (> (string-length q) 120) (substring q 0 120) q)
+              "category" category
+              "tags" tag-list
+              "content" body
+              "chunks" (list (hash "body" body "section_path" q))))))
+
+(define (imp-faq-docs text category tags)
+  (let loop ((ls (imp-lines text)) (q "") (a "") (have-a #f) (acc (list)))
+    (cond
+      ((null? ls)
+       (let ((doc (imp-faq-pair q a category tags)))
+         (reverse (if doc (cons doc acc) acc))))
+      (else
+       (let* ((line (string-trim (car ls)))
+              (new-q (imp-prefix-rest line (list "Q:" "Q：" "问:" "问：")))
+              (new-a (imp-prefix-rest line (list "A:" "A：" "答:" "答："))))
+         (cond
+           ((and new-q (not (string=? new-q "")))
+            (let ((doc (if have-a (imp-faq-pair q a category tags) #f)))
+              (loop (cdr ls) new-q "" #f (if doc (cons doc acc) acc))))
+           ((and new-a (not (string=? new-a "")))
+            (loop (cdr ls) q (if (string=? a "") new-a (string-append a "\n" new-a)) #t acc))
+           ((string=? line "")
+            (loop (cdr ls) q a have-a acc))
+           (have-a
+            (loop (cdr ls) q (string-append a "\n" line) have-a acc))
+           ((not (string=? q ""))
+            (loop (cdr ls) (string-append q "\n" line) a have-a acc))
+           (else (loop (cdr ls) q a have-a acc))))))))
+
+(define (imp-filename-title filename)
+  (let* ((base (let loop ((i (- (string-length filename) 1)))
+                 (if (< i 0) filename
+                     (if (= (string-ref filename i) 47)
+                         (substring filename (+ i 1) (string-length filename))
+                         (loop (- i 1))))))
+         (dot (string-index base "." 0)))
+    (string-trim (if (> dot 0) (substring base 0 dot) base))))
+
+(define (imp-preview docs)
+  (let loop ((ds docs) (acc (list)) (n 0))
+    (if (null? ds)
+        (list acc n)
+        (let ((cs (hash-ref (car ds) "chunks" (list))))
+          (loop (cdr ds)
+                (append
+                  acc
+                  (map (lambda (c)
+                         (hash "title" (hash-ref (car ds) "title" "")
+                               "section_path" (hash-ref c "section_path" "")
+                               "chars" (string-length (hash-ref c "body" ""))
+                               "body" (hash-ref c "body" "")))
+                       cs))
+                (+ n (length cs)))))))
+
+; 返回 (cons 错误 docs)；成功时错误为 #f。
+(define (kb-import:parse format content filename title category tags)
+  (if (not (and (string? content) (> (string-length content) 0)))
+      (cons "内容为空" #f)
+      (let ((fmt (if (string? format) format ""))
+            (file-title (if (and (string? filename) (not (string=? filename "")))
+                            (imp-filename-title filename)
+                            ""))
+            (explicit (if (and (string? title) (not (string=? (string-trim title) "")))
+                          (string-trim title)
+                          ""))
+            (cat (if (string? category) category ""))
+            (tag-list (if (pair? tags) tags (list))))
+        (cond
+          ((not (or (string=? fmt "md") (string=? fmt "txt") (string=? fmt "faq")))
+           (cons "format 只能是 md、txt 或 faq" #f))
+          ((string=? fmt "faq")
+           (let ((docs (imp-faq-docs content (if (string=? cat "") "FAQ" cat) tag-list)))
+             (if (null? docs)
+                 (cons "没有识别到完整的 Q/A 问答对" #f)
+                 (cons #f docs))))
+          ((string=? fmt "md")
+           (let* ((sections (imp-md-sections content))
+                  (chunks (imp-chunks sections))
+                  (doc-title (cond ((not (string=? explicit "")) explicit)
+                                   ((not (string=? (imp-first-heading sections) ""))
+                                    (imp-first-heading sections))
+                                   ((not (string=? file-title "")) file-title)
+                                   (else "导入文档"))))
+             (if (null? chunks)
+                 (cons "Markdown 没有可入库的正文" #f)
+                 (cons #f (list (hash "title" doc-title
+                                      "category" cat "tags" tag-list
+                                      "content" content "chunks" chunks))))))
+          (else
+           (let ((chunks (map (lambda (body) (hash "body" body "section_path" ""))
+                              (kb:chunks content))))
+             (if (null? chunks)
+                 (cons "文本没有可入库的正文" #f)
+                 (cons #f (list (hash "title" (if (not (string=? explicit "")) explicit
+                                         (if (not (string=? file-title "")) file-title "导入文档"))
+                                "category" cat "tags" tag-list
+                                "content" content "chunks" chunks))))))))))
+
+(define (kb-import:preview docs)
+  (imp-preview docs))

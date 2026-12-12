@@ -203,9 +203,27 @@
        doc_id TEXT NOT NULL,
        chunk_index INT NOT NULL,
        body TEXT NOT NULL,
+       section_path TEXT NOT NULL DEFAULT '',
        embedding vector NOT NULL,
        PRIMARY KEY (tenant_id, doc_id, chunk_index),
        FOREIGN KEY (tenant_id, doc_id) REFERENCES kb_docs (tenant_id, doc_id) ON DELETE CASCADE)"
+    "ALTER TABLE kb_chunks ADD COLUMN IF NOT EXISTS section_path TEXT NOT NULL DEFAULT ''"
+    "ALTER TABLE kb_docs ADD COLUMN IF NOT EXISTS version INT NOT NULL DEFAULT 1"
+    "ALTER TABLE kb_docs ADD COLUMN IF NOT EXISTS updated_by TEXT NOT NULL DEFAULT ''"
+    "CREATE TABLE IF NOT EXISTS kb_doc_versions (
+       tenant_id TEXT NOT NULL,
+       doc_id TEXT NOT NULL,
+       version INT NOT NULL,
+       title TEXT NOT NULL,
+       category TEXT NOT NULL DEFAULT '',
+       content TEXT NOT NULL,
+       tags TEXT NOT NULL DEFAULT '',
+       chunks_json JSONB NOT NULL DEFAULT '[]',
+       created_by TEXT NOT NULL DEFAULT '',
+       created_at_ms BIGINT NOT NULL,
+       PRIMARY KEY (tenant_id, doc_id, version),
+       FOREIGN KEY (tenant_id, doc_id) REFERENCES kb_docs (tenant_id, doc_id) ON DELETE CASCADE)"
+    "CREATE INDEX IF NOT EXISTS idx_kb_versions_doc ON kb_doc_versions (tenant_id, doc_id, version DESC)"
     "DO $$ BEGIN IF to_regclass('public.kb_chunks') IS NOT NULL AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.kb_chunks'::regclass AND attname = 'embedding' AND NOT attisdropped AND atttypmod <> -1) THEN ALTER TABLE kb_chunks ALTER COLUMN embedding TYPE vector; END IF; END $$"
     "CREATE TABLE IF NOT EXISTS kb_recommendations (
        id BIGSERIAL PRIMARY KEY,
@@ -247,7 +265,7 @@
         "ticket_templates" "ticket_fields" "ticket_slots" "ticket_mappings"
         "ticket_drafts" "ticket_draft_fields" "ticket_audit"
         "evo_observations" "evo_proposals" "evo_audit"
-        "kb_docs" "kb_chunks" "kb_recommendations" "kb_feedback"))
+        "kb_docs" "kb_chunks" "kb_doc_versions" "kb_recommendations" "kb_feedback"))
 
 (define (rls-policy table)
   (string-append
@@ -400,7 +418,7 @@
   (db:with-admin pool
     (lambda (c)
       (db:exec c
-        "TRUNCATE llm_suggestions, evo_audit, evo_proposals, evo_observations, kb_feedback, kb_recommendations, kb_chunks, kb_docs, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
+        "TRUNCATE llm_suggestions, evo_audit, evo_proposals, evo_observations, kb_feedback, kb_recommendations, kb_chunks, kb_doc_versions, kb_docs, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
         (list))
       (db:exec c "ALTER SEQUENCE IF EXISTS kb_doc_seq RESTART WITH 1" (list)))))
 

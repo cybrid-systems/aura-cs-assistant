@@ -162,3 +162,48 @@
                (= (vector-length projected) embed:dim)
                (< (abs (- (embed:norm projected) 1.0)) 0.001))
           "1" "0"))
+
+; #43 导入解析：Markdown 标题层级、FAQ 问答对与错误输入。纯函数，不连数据库。
+(require "lib/kb/import")
+
+(define (path-in? chunks needle)
+  (let loop ((xs chunks))
+    (and (pair? xs)
+         (or (string-contains? (hash-ref (car xs) "section_path" "") needle)
+             (loop (cdr xs))))))
+
+(define md-text (string-append
+  "# 退款政策\n\n客户申请退款时先核对订单号。\n\n"
+  "## 到账时间\n\n审核通过后银行卡 1-3 个工作日到账。\n\n"
+  "## 发票\n\n发票在订单页申请，电子发票当天开出。"))
+(define md-parsed (kb-import:parse "md" md-text "policy.md" "" "政策" (list "退款")))
+(define md-docs (cdr md-parsed))
+(define md-chunks (if (pair? md-docs) (hash-ref (car md-docs) "chunks" (list)) (list)))
+(show "import-md-docs" (number->string (length md-docs)))
+(show "import-md-title" (if (pair? md-docs) (hash-ref (car md-docs) "title" "") ""))
+(show "import-md-chunks" (number->string (length md-chunks)))
+(show "import-md-path" (if (path-in? md-chunks "退款政策 > 到账时间") "1" "0"))
+(define md-preview (kb-import:preview md-docs))
+(show "import-md-preview" (if (= (cadr md-preview) (length md-chunks)) "1" "0"))
+
+(define faq-text (string-append
+  "Q: 退款多久到账？\nA: 1-3 个工作日。\n\n"
+  "问：发票怎么开？\n答：在订单页申请。\n"))
+(define faq-parsed (kb-import:parse "faq" faq-text "faq.txt" "" "" (list)))
+(define faq-docs (cdr faq-parsed))
+(show "import-faq-docs" (number->string (length faq-docs)))
+(show "import-faq-blocks"
+      (if (and (= (length faq-docs) 2)
+               (let loop ((ds faq-docs))
+                 (or (null? ds)
+                     (and (= (length (hash-ref (car ds) "chunks" (list))) 1)
+                          (loop (cdr ds))))))
+          "1" "0"))
+(show "import-faq-title" (if (pair? faq-docs) (hash-ref (car faq-docs) "title" "") ""))
+(show "import-faq-tags"
+      (if (and (pair? faq-docs)
+               (member? (hash-ref (car faq-docs) "title" "")
+                        (hash-ref (car faq-docs) "tags" (list))))
+          "1" "0"))
+(show "import-bad-format" (if (car (kb-import:parse "pdf" "正文" "" "" "" (list))) "1" "0"))
+(show "import-empty" (if (car (kb-import:parse "txt" "   " "" "" "" (list))) "1" "0"))
