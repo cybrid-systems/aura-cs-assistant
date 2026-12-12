@@ -1,0 +1,62 @@
+; Optional Kafka event bus. No native client is loaded unless CS_KAFKA_BROKERS
+; (or the test-only CS_KAFKA_MOCK) is set. Events carry no Token or key.
+(require "std/string" all:)
+(require "aura-kafka/kafka" all:)
+(require "lib/util")
+(require "lib/metrics")
+(require "lib/log")
+
+(define (kafka:brokers)
+  (let ((b (env-str "CS_KAFKA_BROKERS" "")))
+    (if (string? b) (string-trim b) "")))
+(define (kafka:mock?) (string=? (env-str "CS_KAFKA_MOCK" "0") "1"))
+(define (kafka:enabled?)
+  (or (kafka:mock?) (> (string-length (kafka:brokers)) 0)))
+(define (kafka:transcript-topic)
+  (env-str "CS_KAFKA_TRANSCRIPT_TOPIC" "cs.transcripts"))
+(define (kafka:events-topic)
+  (env-str "CS_KAFKA_EVENTS_TOPIC" "cs.events"))
+(define (kafka:group)
+  (env-str "CS_KAFKA_GROUP" "cs-assistant"))
+(define (kafka:client-id)
+  (env-str "CS_KAFKA_CLIENT_ID" "cs-assistant"))
+
+(define *producer* #f)
+(define *kafka-ready* #f)
+(define *sink* #f)
+(define (kafka:set-producer! p) (set! *producer* p) p)
+(define (kafka:producer-handle) *producer*)
+(define (kafka:ready?) (if (not (kafka:enabled?)) #t *kafka-ready*))
+(define (kafka:set-ready! v)
+  (set! *kafka-ready* (if v #t #f))
+  (metrics:set! "kafka_ready" (if (and (kafka:enabled?) *kafka-ready*) 1 0))
+  *kafka-ready*)
+(define (kafka:set-sink! proc) (set! *sink* proc) proc)
+(define (kafka:clear-sink!) (set! *sink* #f) #t)
+
+(define (kafka:event-json event-type tenant call payload)
+  (json-encode
+    (hash "event_type" event-type
+          "tenant_id" (if (string? tenant) tenant "")
+          "call_id" (if (string? call) call "")
+          "ts_ms" (as-int (current-time-ms))
+          "payload" (if (hash? payload) payload (hash)))))
+(define (kafka:emit! event-type tenant call payload)
+  (if (not (kafka:enabled?))
+      #f
+      (let ((body (kafka:event-json event-type tenant call payload))
+            (topic (kafka:events-topic)))
+        (try
+          (begin
+            (if (procedure? *sink*)
+                (*sink* topic body)
+                (if (not (procedure? *producer*))
+                    (error "kafka producer not ready")
+                    (kafka:send *producer* topic #f body)))
+            (metrics:inc! "kafka_produced_total")
+            #t)
+          (catch (e)
+            (metrics:inc! "kafka_produce_errors_total")
+            (log:json! "warn" "kafka_produce_failed"
+                       (hash "topic" topic "error" (if (string? e) e "publish failed")))
+            #f)))))

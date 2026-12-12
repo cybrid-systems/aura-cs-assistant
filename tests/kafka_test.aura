@@ -1,0 +1,83 @@
+; Offline Kafka contract test. No native library or broker is needed; the
+; transcript handler is fed directly, and a test sink records events.
+(require "std/string" all:)
+(require "std/list" all:)
+(require "lib/rules/engine")
+(define (sensitive-words) (rules:rows))
+(define (ticket-config) (list))
+(require "lib/db")
+(require "lib/intake")
+(require "lib/kafka")
+(require "lib/kafka/events")
+(require "lib/metrics")
+(require "lib/util")
+
+(define (check name ok)
+  (if ok #t (error (string-append "kafka test failed: " name))))
+
+(define (main)
+  (let* ((cfg (hash "pg-host" (env-str "PGHOST" "127.0.0.1")
+                    "pg-port" (env-num "PGPORT" 5432)
+                    "pg-user" (env-str "PGUSER" "aura")
+                    "pg-password" (env-str "PGPASSWORD" "aura")
+                    "pg-database" (env-str "PGDATABASE" "cs")))
+         (pool (db:open cfg))
+         (events (list))
+         (sink (lambda (topic body)
+                 (set! events (cons (json-parse body) events))
+                 body)))
+    (db:schema! pool)
+    (db:reset! pool)
+    (db:seed! pool (parse-tokens (env-str "CS_TOKENS" "bench:agent:admin:test")))
+    (rules:reload! pool)
+    (ticket:seed! pool)
+    (ticket:reload! pool)
+    (kafka:set-sink! sink)
+    (kafka:start! pool)
+    (check "ready" (kafka:ready?))
+    (check "tenant-start" (hash? (intake:start pool "bench" "call-kafka-001" "agent-k" 1000)))
+    (let* ((value (json-encode (hash "tenant_id" "bench" "call_id" "call-kafka-001"
+                                     "segment_index" 0 "speaker" "customer"
+                                     "text" "我要投诉,这个订单必须退款" "start_ms" 1000
+                                     "end_ms" 3000 "is_final" #t)))
+           (first (kafka:handle-value! pool value))
+           (second (kafka:handle-value! pool value)))
+      (check "first-ingest" (if first #t #f))
+      (check "duplicate" (not second))
+      (check "dedup-metric" (> (metrics:value "kafka_duplicates_total") 0))
+      (check "consume-metric" (> (metrics:value "kafka_consumed_total") 0))
+      (check "alert-event" (let loop ((es events))
+                             (if (null? es) #f
+                                 (if (string=? (hash-ref (car es) "event_type" "") "alert.hit")
+                                     #t (loop (cdr es))))))
+      (check "tenant-isolation"
+             (not (kafka:handle-value! pool
+                    (json-encode (hash "tenant_id" "other" "call_id" "call-kafka-001"
+                                       "segment_index" 1 "speaker" "customer"
+                                       "text" "越权" "start_ms" 4000 "end_ms" 5000
+                                       "is_final" #t)))))
+      (let ((ev (json-parse (kafka:event-json "contract" "bench" "call-kafka-001"
+                                             (hash "word" "退款")))))
+        (check "event-fields" (and (string=? (hash-ref ev "event_type" "") "contract")
+                                   (string=? (hash-ref ev "tenant_id" "") "bench")
+                                   (string=? (hash-ref ev "call_id" "") "call-kafka-001")
+                                   (number? (hash-ref ev "ts_ms" 0))
+                                   (hash? (hash-ref ev "payload" #f))))
+        (let ((raw (json-encode ev)))
+          (check "no-token" (not (or (string-contains? raw "token")
+                                     (string-contains? raw "api_key")
+                                     (string-contains? raw "secret"))))))
+      (kafka:set-sink! (lambda (topic body) (error "sink down")))
+      (check "degrade-no-throw" (not (kafka:emit! "contract" "bench" "call-kafka-001" (hash))))
+      (check "produce-error-metric" (> (metrics:value "kafka_produce_errors_total") 0))
+      (kafka:set-sink! sink)
+      (kafka:set-ready! #t))
+    (fiber:sleep 100)
+    (kafka:stop!)
+    (db:close pool)
+    (display "kafka-e2e ok\n")
+    #t))
+
+(if (string=? (env-str "CS_KAFKA_TEST" "") "1")
+    (main)
+    (begin (display "kafka test skipped\n") #t))

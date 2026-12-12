@@ -11,7 +11,10 @@ out = "out"
 aura = "nightly"
 aura-pg = { git = "https://github.com/cybrid-systems/aura-pg", version = "^0.1" }
 aura-onnx = { git = "https://github.com/cybrid-systems/aura-onnx", version = "^0.1" }
+# 可选 Kafka 事件总线；默认关闭。path 依赖随仓库 vendored，便于离线。
+aura-kafka = { path = "vendor/aura-kafka" }
 
 # 原生扩展默认不加载。只有 CS_EMBED_ENGINE=onnx 才会 dlopen。
 [allow-native]
 aura-onnx = true
+aura-kafka = true

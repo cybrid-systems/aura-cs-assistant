@@ -1,5 +1,6 @@
 ; 通话中的工单草稿。final 片段增量抽取，通话结束再生成一版，人工确认后不再覆盖。
 (require "lib/db")
+(require "lib/events")
 (require "lib/util")
 (require "lib/ticket/config")
 (require "lib/ticket/engine")
@@ -218,4 +219,6 @@
                        (list tenant call now))
                      (let ((done (ticket:present c tenant call)))
                        (evo:capture! c tenant call done)
+                       (event:emit! "ticket.confirmed" tenant call
+                                    (hash "template_key" (hash-ref done "template_key" "")))
                        (cons 200 done)))))))))))

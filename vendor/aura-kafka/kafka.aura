@@ -1,0 +1,274 @@
+; aura-kafka/kafka — Kafka client over librdkafka through aura_ext (#5706)
+;
+;   (kafka:load [path])           load the native part once; default path is
+;                                 $AURA_KAFKA_EXT or native/libaura_kafka_ext.so
+;   (kafka:consumer conf topics)  conf: alist of ("key" . "value") librdkafka
+;                                 properties (group.id, bootstrap.servers, ...);
+;                                 topics: list of strings. Offsets are committed
+;                                 by kafka:commit (enable.auto.commit defaults
+;                                 to false; set it in conf to change that).
+;   (kafka:poll c max timeout-ms) → list of messages, at most max. Waits on the
+;                                 consumer queue's fd with wait_fd: the fiber
+;                                 parks, the worker is free. A message is an
+;                                 alist: topic partition offset timestamp key
+;                                 value (key/value are bytes or #f); a
+;                                 consumer error comes as ((error . code)
+;                                 (message . text) ...).
+;                                 value is zero-copy: the bytes read
+;                                 librdkafka's buffer in place, and the
+;                                 message is destroyed (rd_kafka_message_destroy)
+;                                 once, when the value is no longer reachable.
+;                                 Keep the bytes (or a bytes-slice of them) as
+;                                 long as you need them; (bytes-append v) makes
+;                                 a copy that does not hold the message.
+;   (kafka:released)              messages destroyed by that release so far
+;   (kafka:zero-copy?)            #t when polls use the zero-copy path
+;                                 (#f on hosts without make_external_bytes:
+;                                 values are then copies)
+;   (kafka:commit c)              synchronous commit (BLOCKING: runs on the
+;                                 offload pool from a scheduler fiber)
+;   (kafka:producer conf)
+;   (kafka:send p topic key value) key/value: string, bytes or #f
+;   (kafka:flush p timeout-ms)    → messages still queued (BLOCKING)
+;   (kafka:delivered p) (kafka:failed p)  delivery report counts
+;   (kafka:close h)               close a consumer or producer
+;   (kafka:version)               librdkafka version
+;   (kafka:poll-raw c max ms)     the packed batch as bytes (one copy), not split
+;   (kafka:batch-count batch)     messages in a packed batch
+;   (kafka:unpack batch)          split a packed batch into message alists
+;
+; Admin (#12): (kafka:admin conf) → handle; admin-create-topic,
+; admin-delete-topic, admin-alter-config, admin-describe-config,
+; admin-groups, admin-describe-group (all BLOCKING).
+; Transactions (#12): conf needs transactional.id; tx-init, tx-begin,
+; tx-commit, tx-abort, tx-send-offsets (BLOCKING except tx-begin).
+;
+; Test helpers: (kafka:mock-cluster brokers) → mock, (kafka:mock-bootstraps m),
+; (kafka:mock-topic m topic partitions) — librdkafka's in-process mock cluster;
+; (kafka:mock-push-errors m api-key count error-code) fails the next requests
+; (Produce is 0).
+
+(require "std/bytes" all:)
+(require "std/ffi" all:)
+(require "std/string" all:)
+(require "std/crypto" all:)
+
+(export kafka:load kafka:consumer kafka:poll kafka:commit kafka:producer kafka:send
+        kafka:flush kafka:delivered kafka:failed kafka:close kafka:version kafka:unpack
+        kafka:mock-cluster kafka:mock-bootstraps kafka:mock-topic kafka:mock-push-errors
+        kafka:queue-fd
+        kafka:poll-raw kafka:batch-count kafka:released kafka:zero-copy?
+        kafka:admin kafka:admin-create-topic kafka:admin-delete-topic kafka:admin-alter-config
+        kafka:admin-describe-config kafka:admin-groups kafka:admin-describe-group
+        kafka:tx-init kafka:tx-begin kafka:tx-commit kafka:tx-abort kafka:tx-send-offsets)
+
+(define ext #f)    ; alist name → procedure once loaded
+
+(define ext-names
+  (list "version" "consumer_new" "poll" "commit" "producer_new" "send" "flush"
+        "delivered" "failed" "queue_fd" "mock_cluster" "mock_bootstraps" "mock_topic"
+        "mock_push_errors" "poll_msgs" "released" "zero_copy"
+        "admin_new" "admin_create_topic" "admin_delete_topic" "admin_alter_config"
+        "admin_describe_config" "admin_list_groups" "admin_describe_group"
+        "tx_init" "tx_begin" "tx_commit" "tx_abort" "tx_send_offsets"))
+
+(define (default-path)
+  (let ((p (getenv "AURA_KAFKA_EXT")))
+    (if (and p (not (string=? p ""))) p "native/libaura_kafka_ext.so")))
+
+(define (kafka:load . path)
+  (unless ext
+    (let ((img (ext:load (if (pair? path) (car path) (default-path)) "aura-kafka")))
+      (when (error? img) (error (string-append "aura-kafka: cannot load native part: " (error-message-of img))))
+      (set! ext (map (lambda (n) (cons n (ext:func img n))) ext-names))))
+  #t)
+
+(define (error-message-of e) (try (begin (display e) "") (catch (x) (if (string? x) x "load failed"))))
+
+(define (fn name)
+  (unless ext (kafka:load))
+  (cdr (assoc name ext)))
+
+(define (check v)
+  (if (error? v) (error (error-message-of v)) v))
+
+(define (conf->text conf)
+  (apply string-append
+         (map (lambda (kv) (string-append (car kv) "=" (cdr kv) "\n")) conf)))
+
+(define (join-topics ts)
+  (if (null? ts) ""
+      (let loop ((acc (car ts)) (rest (cdr ts)))
+        (if (null? rest) acc (loop (string-append acc "," (car rest)) (cdr rest))))))
+
+(define (kafka:version) (check ((fn "version"))))
+(define (kafka:consumer conf topics) (check ((fn "consumer_new") (conf->text conf) (join-topics topics))))
+(define (kafka:producer conf) (check ((fn "producer_new") (conf->text conf))))
+(define (kafka:commit c) (check ((fn "commit") c)) #t)
+(define (kafka:flush p ms) (check ((fn "flush") p ms)))
+(define (kafka:delivered p) (check ((fn "delivered") p)))
+(define (kafka:failed p) (check ((fn "failed") p)))
+(define (kafka:queue-fd c) (check ((fn "queue_fd") c)))
+(define (kafka:close h) (c-close! h))
+(define (kafka:mock-cluster n) (check ((fn "mock_cluster") n)))
+(define (kafka:mock-bootstraps m) (check ((fn "mock_bootstraps") m)))
+(define (kafka:mock-topic m topic parts) (check ((fn "mock_topic") m topic parts)))
+; test helper: the next count requests of api-key fail with error-code
+; (Produce is 0; NOT_LEADER_OR_FOLLOWER is 6)
+(define (kafka:mock-push-errors m api-key count error-code)
+  (check ((fn "mock_push_errors") m api-key count error-code)))
+
+; ── admin (#12) ──────────────────────────────────────────────────────
+(define (configs->text conf)
+  (if (null? conf) ""
+      (apply string-append
+             (map (lambda (kv) (string-append (car kv) "=" (cdr kv) "\n")) conf))))
+(define (timeout-opt args default)
+  (if (pair? args) (car args) default))
+(define (topic-result r)
+  (list (cons 'error (vector-ref r 0)) (cons 'topic (vector-ref r 1))
+        (cons 'message (vector-ref r 2))))
+(define (config-entry c)
+  (list (cons 'name (vector-ref c 0)) (cons 'value (vector-ref c 1))
+        (cons 'source (vector-ref c 2)) (cons 'default (equal? 1 (vector-ref c 3)))
+        (cons 'sensitive (equal? 1 (vector-ref c 4)))
+        (cons 'read-only (equal? 1 (vector-ref c 5)))))
+(define (described-resource r)
+  (list (cons 'error (vector-ref r 0)) (cons 'resource-type (vector-ref r 1))
+        (cons 'resource-name (vector-ref r 2))
+        (cons 'configs (map config-entry (vector-ref r 3)))
+        (cons 'message (vector-ref r 4))))
+(define (altered-resource r)
+  (list (cons 'error (vector-ref r 0)) (cons 'resource-type (vector-ref r 1))
+        (cons 'resource-name (vector-ref r 2)) (cons 'message (vector-ref r 4))))
+(define (group-row r)
+  (list (cons 'group (vector-ref r 0)) (cons 'state (vector-ref r 1))
+        (cons 'type (vector-ref r 2)) (cons 'simple (equal? 1 (vector-ref r 3)))
+        (cons 'error (vector-ref r 4)) (cons 'message (vector-ref r 5))))
+(define (member-row m)
+  (list (cons 'client-id (vector-ref m 0)) (cons 'consumer-id (vector-ref m 1))
+        (cons 'host (vector-ref m 2))))
+
+; (kafka:admin conf) → admin handle; close with kafka:close
+(define (kafka:admin conf) (check ((fn "admin_new") (conf->text conf))))
+; → list of ((error . code) (topic . name) (message . text))
+(define (kafka:admin-create-topic a topic parts replication . opts)
+  (let ((conf (if (pair? opts) (car opts) '()))
+        (timeout (if (and (pair? opts) (pair? (cdr opts))) (cadr opts) 30000)))
+    (map topic-result
+         (check ((fn "admin_create_topic") a topic parts replication (configs->text conf) timeout)))))
+(define (kafka:admin-delete-topic a topic . opts)
+  (map topic-result (check ((fn "admin_delete_topic") a topic (timeout-opt opts 30000)))))
+; configs: alist ("name" . "value"); → per-resource ((error . code) ...)
+(define (kafka:admin-alter-config a type name conf . opts)
+  (map altered-resource
+       (check ((fn "admin_alter_config") a type name (configs->text conf) (timeout-opt opts 30000)))))
+(define (kafka:admin-describe-config a type name . opts)
+  (map described-resource
+       (check ((fn "admin_describe_config") a type name (timeout-opt opts 30000)))))
+(define (kafka:admin-groups a . opts)
+  (map group-row (check ((fn "admin_list_groups") a (timeout-opt opts 30000)))))
+(define (kafka:admin-describe-group a group . opts)
+  (let ((r (check ((fn "admin_describe_group") a group (timeout-opt opts 30000)))))
+    (list (cons 'error (vector-ref r 0)) (cons 'group (vector-ref r 1))
+          (cons 'state (vector-ref r 2)) (cons 'assignor (vector-ref r 3))
+          (cons 'members (vector-ref r 4))
+          (cons 'member-list (map member-row (vector-ref r 5)))
+          (cons 'message (vector-ref r 6)))))
+
+; ── transactions (#12) ────────────────────────────────────────────────
+; producer conf must name transactional.id; read_committed consumers see
+; only committed records.
+(define (kafka:tx-init p . timeout)
+  (check ((fn "tx_init") p (timeout-opt timeout 60000))) #t)
+(define (kafka:tx-begin p) (check ((fn "tx_begin") p)) #t)
+(define (kafka:tx-commit p . timeout)
+  (check ((fn "tx_commit") p (timeout-opt timeout 60000))) #t)
+(define (kafka:tx-abort p . timeout)
+  (check ((fn "tx_abort") p (timeout-opt timeout 60000))) #t)
+; commit the consumer's current positions inside the transaction
+(define (kafka:tx-send-offsets p c . timeout)
+  (check ((fn "tx_send_offsets") p c (timeout-opt timeout 60000))) #t)
+
+; a key/value is a string (sent as is), bytes (hex on the way in, see
+; native/ext.c and aura#5842) or #f (null)
+(define (part x null-bit hex-bit)
+  (cond ((not x) (cons "" null-bit))
+        ((string? x) (cons x 0))
+        ((bytes? x) (cons (bytes->hex x) hex-bit))
+        (else (error "aura-kafka: key and value must be a string, bytes or #f"))))
+
+(define (kafka:send p topic key value)
+  (let ((k (part key 1 2)) (v (part value 4 8)))
+    (check ((fn "send") p topic (car k) (car v) (+ (cdr k) (cdr v))))))
+
+; packed batch as a byte string: the fallback for hosts before aura#5841
+(define (kafka:poll-raw c max timeout-ms)
+  (let ((raw (check ((fn "poll") c max timeout-ms))))
+    (if (string? raw) (string->bytes raw) raw)))
+
+; #(err partition offset timestamp topic key value) → message alist
+(define (msg->alist v)
+  (if (equal? (vector-ref v 0) 0)
+      (list (cons 'topic (vector-ref v 4)) (cons 'partition (vector-ref v 1))
+            (cons 'offset (vector-ref v 2)) (cons 'timestamp (vector-ref v 3))
+            (cons 'key (vector-ref v 5)) (cons 'value (vector-ref v 6)))
+      (list (cons 'error (vector-ref v 0)) (cons 'message (vector-ref v 6))
+            (cons 'topic (vector-ref v 4)) (cons 'partition (vector-ref v 1)))))
+
+; 'unknown until first asked; #t when the host has make_list /
+; make_external_bytes (aura >= 0.3.9), else polls use the packed batch
+(define zero-copy 'unknown)
+(define (zero-copy-now?)
+  (when (eq? zero-copy 'unknown)
+    (set! zero-copy (= 1 (check ((fn "zero_copy"))))))
+  zero-copy)
+
+(define (kafka:poll c max timeout-ms)
+  (if (zero-copy-now?)
+      (map msg->alist (check ((fn "poll_msgs") c max timeout-ms)))
+      (kafka:unpack (kafka:poll-raw c max timeout-ms))))
+
+(define (kafka:zero-copy?) (zero-copy-now?))
+(define (kafka:released)
+  (let ((f (fn "released"))) (if (error? f) 0 (check (f)))))
+(define (kafka:batch-count b) (u32 b 0))
+
+; ── batch layout (big-endian, see native/ext.c) ─────────────────────
+
+(define (u32 b i)
+  (+ (* 16777216 (bytes-ref b i)) (* 65536 (bytes-ref b (+ i 1)))
+     (* 256 (bytes-ref b (+ i 2))) (bytes-ref b (+ i 3))))
+(define (s32 b i) (let ((v (u32 b i))) (if (>= v 2147483648) (- v 4294967296) v)))
+(define (s64 b i)
+  (let ((hi (s32 b i)) (lo (u32 b (+ i 4))))
+    (if (and (>= hi -536870912) (< hi 536870912))
+        (+ (* hi 4294967296) lo)
+        (+ (* (exact->inexact hi) 4294967296.0) lo))))
+
+; → (blob-or-#f . next-offset)
+(define (blob b i)
+  (let ((n (s32 b i)))
+    (if (< n 0) (cons #f (+ i 4)) (cons (bytes-slice b (+ i 4) (+ i 4 n)) (+ i 4 n)))))
+
+(define (kafka:unpack b)
+  (let ((count (u32 b 0)))
+    (let loop ((k 0) (i 4) (acc (list)))
+      (if (= k count)
+          (reverse acc)
+          (let* ((err (s32 b i))
+                 (partition (s32 b (+ i 4)))
+                 (offset (s64 b (+ i 8)))
+                 (ts (s64 b (+ i 16)))
+                 (topic (blob b (+ i 24)))
+                 (key (blob b (cdr topic)))
+                 (value (blob b (cdr key)))
+                 (topic-text (bytes->string (car topic))))
+            (loop (+ k 1) (cdr value)
+                  (cons (if (= err 0)
+                            (list (cons 'topic topic-text) (cons 'partition partition)
+                                  (cons 'offset offset) (cons 'timestamp ts)
+                                  (cons 'key (car key)) (cons 'value (car value)))
+                            (list (cons 'error err) (cons 'message (bytes->string (car value)))
+                                  (cons 'topic topic-text) (cons 'partition partition)))
+                        acc)))))))

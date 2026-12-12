@@ -5,6 +5,7 @@
 (require "lib/util")
 (require "lib/metrics")
 (require "lib/evo/apply")
+(require "lib/events")
 (require "lib/evo/propose")
 
 (define *evo-pool* #f)
@@ -78,7 +79,12 @@
     (if (not id)
         (json-out 400 (hash "error" "缺少提案 id"))
         (let ((r (evo:approve! *evo-pool* (hash-ref req "tenant") id)))
-          (if (= (car r) 200) (metrics:inc! "evo_adopted_total") #f)
+          (if (= (car r) 200)
+               (begin
+                 (metrics:inc! "evo_adopted_total")
+                 (event:emit! "evo.approved" (hash-ref req "tenant") ""
+                              (hash "proposal_id" id)))
+               #f)
           (evo:emit r)))))
 
 (define (h-evo-reject req)
@@ -92,7 +98,12 @@
     (if (not id)
         (json-out 400 (hash "error" "缺少提案 id"))
         (let ((r (evo:rollback! *evo-pool* (hash-ref req "tenant") id)))
-          (if (= (car r) 200) (metrics:inc! "evo_rolled_back_total") #f)
+          (if (= (car r) 200)
+               (begin
+                 (metrics:inc! "evo_rolled_back_total")
+                 (event:emit! "evo.rolled_back" (hash-ref req "tenant") ""
+                              (hash "proposal_id" id)))
+               #f)
           (evo:emit r)))))
 
 (define (evo:install-routes! server api-guard)

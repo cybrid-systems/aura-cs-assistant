@@ -5,6 +5,7 @@
 (require "lib/ticket/draft")
 (require "lib/kb/recommend")
 (require "lib/llm/suggest")
+(require "lib/events")
 
 (define (seg->hash row)
   (hash "segment_index" (list-ref row 0)
@@ -56,6 +57,8 @@
               (let ((id (db:value c
                           "INSERT INTO alerts (tenant_id, call_id, segment_index, anchor_index, rule_id, word, level, speaker, at_ms) VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8) RETURNING id"
                           (list tenant call seg rule-id word level speaker at))))
+                (event:emit! "alert.hit" tenant call
+                             (hash "word" word "level" level "segment_index" seg "speaker" speaker))
                 (loop (cdr hs)
                       (cons (hash "id" id
                                   "segment_index" seg

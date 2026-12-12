@@ -8,6 +8,7 @@
 (require "lib/live/push")
 (require "lib/llm/evo")
 (require "lib/metrics_server")
+(require "lib/kafka/boot")
 
 (define (app:config-from-env)
   (hash "pg-host" (env-str "PGHOST" "127.0.0.1")
@@ -36,12 +37,18 @@
     (let ((http (http:serve pool cfg)))
       (live:start-listener! pool cfg)
       (metrics:start! (env-num "CS_METRICS_PORT" 0))
+      (if (kafka-boot:enabled?)
+          (begin
+            (require "lib/kafka")
+            (kafka-boot:start! pool))
+          #f)
       (hash "pool" pool
             "server" (hash-ref http "server")
             "ws" (hash-ref http "ws")
             "port" (hash-ref http "port")))))
 
 (define (app:stop app)
+  (try (kafka-boot:stop!) (catch (e) #f))
   (try (metrics:stop!) (catch (e) #f))
   (try (live:stop-listener!) (catch (e) #f))
   (try (http:stop! app) (catch (e) #f))
