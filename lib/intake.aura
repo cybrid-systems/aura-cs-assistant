@@ -72,19 +72,22 @@
 (define (intake:start pool tenant call agent t0)
   (db:with pool
     (lambda (c)
-      (db:transaction c
-        (lambda ()
-          (db:exec c
-            "INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) VALUES ($1, $2, $3, 'active', $4) ON CONFLICT (tenant_id, call_id) DO NOTHING"
-            (list tenant call agent t0))
-          (try (ticket:refresh! c tenant call) (catch (e) #f))
-          (let ((row (db:one c
-                       "SELECT agent_id, state, started_at_ms FROM call_sessions WHERE tenant_id = $1 AND call_id = $2"
-                       (list tenant call))))
-            (hash "call_id" call
-                  "agent_id" (list-ref row 0)
-                  "state" (list-ref row 1)
-                  "started_at_ms" (list-ref row 2))))))))
+      (let ((row (db:transaction c
+                   (lambda ()
+                     (db:exec c
+                       "INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) VALUES ($1, $2, $3, 'active', $4) ON CONFLICT (tenant_id, call_id) DO NOTHING"
+                       (list tenant call agent t0))
+                     (let ((row (db:one c
+                                  "SELECT agent_id, state, started_at_ms FROM call_sessions WHERE tenant_id = $1 AND call_id = $2"
+                                  (list tenant call))))
+                       (hash "call_id" call
+                             "agent_id" (list-ref row 0)
+                             "state" (list-ref row 1)
+                             "started_at_ms" (list-ref row 2)))))))
+        ; 工单草稿是派生数据：refresh 失败不能连同一条事务一起把会话插入回滚，
+        ; 也不该把已中止的事务留给连接池（25P02）。
+        (try (ticket:refresh! c tenant call) (catch (e) #f))
+        row))))
 
 (define (intake:end pool tenant call ended)
   (db:with pool

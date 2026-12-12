@@ -288,9 +288,18 @@
     (try (let ((v (thunk))) (set! *ctx-tenant* prev-t) (set! *ctx-admin* prev-a) v)
          (catch (e) (set! *ctx-tenant* prev-t) (set! *ctx-admin* prev-a) (raise e)))))
 
+; A swallowed error inside a transaction leaves the pooled connection in the
+; failed state ("E"); the next statement on it fails with 25P02. Roll it back
+; before any reuse.
+(define (db:ensure-clean! c)
+  (if (string=? (pg-status c) "E")
+      (try (db:exec c "ROLLBACK") (catch (e) #f))
+      #f))
+
 (define (db:with-tenant-fixed pool tenant proc)
   (pg-with-connection pool
     (lambda (c)
+      (db:ensure-clean! c)
       (db:transaction c
         (lambda ()
           (db:exec c
@@ -312,6 +321,7 @@
 (define (db:with pool proc)
   (pg-with-connection pool
     (lambda (c)
+      (db:ensure-clean! c)
       (if (or (db:current-admin)
               (not (string=? (string-append (db:current-tenant) "") "")))
           (db:transaction c
