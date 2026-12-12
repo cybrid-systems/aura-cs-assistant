@@ -1,13 +1,32 @@
 #!/usr/bin/env bash
-# Offline LLM degradation matrix. No network, no real key, no key logging.
+# Offline LLM degradation matrix by default. --live uses the real key from
+# ~/code/keys/deepseek (or DEEPSEEK_API_KEY) and never prints it.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 AURA_BIN="${AURA_BIN:-$(command -v aura || true)}"
 [ -n "$AURA_BIN" ] || { echo "set AURA_BIN" >&2; exit 1; }
+LIVE=0
+[ "${1:-}" = "--live" ] && LIVE=1
 . scripts/prepare-packages.sh >/dev/null
 . .local-packages/env
 export AURA_PATH="$ROOT/vendor" AURA_PKG_PROJECT="$ROOT"
+if [ "$LIVE" = 1 ]; then
+  if [ -z "${DEEPSEEK_API_KEY:-}" ] && [ -s "$HOME/code/keys/deepseek" ]; then
+    DEEPSEEK_API_KEY="$(tr -d '[:space:]' < "$HOME/code/keys/deepseek")"
+    export DEEPSEEK_API_KEY
+  fi
+  [ -n "${DEEPSEEK_API_KEY:-}" ] || { echo "no DeepSeek key" >&2; exit 2; }
+  export LLM_BASE_URL="${LLM_BASE_URL:-https://api.deepseek.com/v1}"
+  export LLM_MODEL="${LLM_MODEL:-deepseek-flash}"
+  "$AURA_BIN" --preset prod --grant network scripts/live_llm_probe.aura 2>&1
+  if curl -fsS "http://127.0.0.1:${LIVE_PORT:-18140}/api/v1/readyz" >/dev/null 2>&1; then
+    BENCH_TOKEN="${BENCH_TOKEN:-bench-token}" LIVE_PORT="${LIVE_PORT:-18140}" "$AURA_BIN" --preset prod --grant network scripts/live_flow_check.aura
+  else
+    echo "live probe ok; start the app with the real key to run all three flows" >&2
+  fi
+  exit 0
+fi
 LOG="$(mktemp)"
 python3 scripts/mock_llm.py --port 0 >"$LOG" 2>/dev/null &
 MOCK=$!

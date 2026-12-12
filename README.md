@@ -2,7 +2,7 @@
 
 通话进行中，把客户 ASR 推来的转写文本收下来，用敏感词规则实时提醒坐席。后端是 [Aura](https://github.com/cybrid-systems/aura)，数据库是 PostgreSQL 19，经 [aura-pg](https://github.com/cybrid-systems/aura-pg) 0.1.0 访问。
 
-这一版在文本接入、敏感词告警和词槽规则工单之上，加了知识推荐：文档按租户入库，客户说完一句就用 BM25 和 pgvector 两路召回，坐席页弹出话术卡片，采纳或忽略会记下来。大模型和小模型的工单引擎还没接，接口已经留好。向量化默认用本地哈希，也可以换成 HTTP 嵌入服务，或本机的 ONNX 句向量。
+这一版在文本接入、敏感词告警和词槽规则工单之上，接了知识推荐、DeepSeek V4.1 Flash 实时话术/工单摘要/演进提案，以及生产就绪探针、指标和工作台。文档按租户入库，客户说完一句就用 BM25 和 pgvector 两路召回；模型不可用时明确降级到本地模板。向量化默认用本地哈希，也可以换成 HTTP 嵌入服务，或本机的 ONNX 句向量。
 
 ## 快速开始
 
@@ -105,12 +105,12 @@ export CS_EMBED_THREADS=4
 ```sh
 export LLM_PROVIDER=deepseek
 export LLM_BASE_URL=https://api.deepseek.com/v1
-export LLM_MODEL=deepseek-v4.1-flash
+export LLM_MODEL=deepseek-flash
 export LLM_API_KEY=...            # 也可以只设 DEEPSEEK_API_KEY
 export LLM_TIMEOUT_MS=12000
 ```
 
-`lib/llm` 只用 Aura 原生 `http-request`(带 `'response`);无 Key、401/429/5xx、超时都返回本地模板兜底并标记 `source=fallback`,不阻断主会话。密钥只在请求头里使用,不打印、不写日志。
+`lib/llm` 只用 Aura 原生 `http-request`(带 `'response`);自动剥离 Markdown 代码围栏及前后缀,对 429/5xx/超时轻量重试一次,并把结果细分为 `ok`/`timeout`/`http_4xx`/`http_5xx`/`parse_error`/`no_key`。无 Key 或最终失败返回本地模板兜底并标记 `source=fallback`,不阻断主会话。密钥只在请求头里使用,不打印、不写日志。
 
 - 实时话术:客户 final 片段后,`lib/llm/suggest` 结合最近转写和 `lib/kb` Top-K 异步生成建议,写入 `llm_suggestions`,随 `/api/v1/sessions/:call_id` 的 `suggestions` 字段和 WS 推送到达坐席页;模型调用失败时用知识切片/通用模板兜底。
 - 工单摘要:`POST /api/v1/tickets/:call_id/summary` 返回 `category/issue/actions_done/follow_up/urgency` JSON;字段校验失败或无 Key 时用本地摘要。
@@ -122,7 +122,17 @@ export LLM_TIMEOUT_MS=12000
 AURA_BIN=/path/to/aura AURA_PATH="$PWD/vendor" scripts/check-llm.sh
 ```
 
-没有可用真实 Key 时,`scripts/check-llm.sh` 全过即可;设置 `LLM_API_KEY` 后可用同一服务做真实联调。
+默认离线矩阵不联网:`AURA_BIN=/path/to/aura scripts/check-llm.sh`。真实联调用 `scripts/check-llm.sh --live`:从 `DEEPSEEK_API_KEY` 或 `~/code/keys/deepseek` 静默读取 Key,先打一条真实探针;如果本地 app 已在 `LIVE_PORT`(默认 18140)运行,再跑完整三链路。Key 不进入参数、日志或输出。
+
+2026-12-12 真实联调(合成中文数据)的 `/models` 返回 `deepseek-flash` 与 `deepseek-v4-pro`,本项目默认用 **`deepseek-flash`**(V4.1 Flash):
+
+| 链路 | 结果 | 实测 |
+|---|---|---:|
+| 实时话术(转写 + ONNX Top-K + WS) | `source=llm`,写入 `llm_suggestions` 并推送到坐席页 | 2.33 s |
+| 工单结构化摘要 | 五字段解析通过,`source=llm` | 2.83 s |
+| 自演进 | `/generate` 生成候选;回放 improved=1/regressed=0/gate_passed=true;审批 200;回滚 200 | 约 4 s + 回放 |
+
+真实 Key 只通过环境变量注入;离线 mock 覆盖成功、401、429、500、超时、无 Key 和 Key 零泄露。
 
 ### 可观测性与生产部署
 

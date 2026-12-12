@@ -5,6 +5,12 @@
 (define (check name ok)
   (if ok #t (error (string-append "llm test failed: " name))))
 (define (main)
+  (check "fence-json"
+         (let ((h (try (json-parse (llm:json-text "说明\n```json\n{\"a\":1}\n```\n继续")) (catch (e) #f))))
+           (and (hash? h) (= (hash-ref h "a" 0) 1))))
+  (check "prose-array"
+         (let ((v (try (json-parse (llm:json-text "结果如下: [{\"x\":2}] 完毕")) (catch (e) #f))))
+           (and (pair? v) (hash? (car v)) (= (hash-ref (car v) "x" 0) 2))))
   (let* ((expect (env-str "LLM_EXPECT" "ok"))
          (r (llm:complete "system" "user" 32))
          (ok (hash-ref r "ok" #f))

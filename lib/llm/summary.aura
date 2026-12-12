@@ -17,14 +17,6 @@
           "urgency" "normal"
           "source" "fallback")))
 
-(define (llm:json-text s)
-  (let* ((t (string-trim (string-append s "")))
-         (start (string-index t "{" 0))
-         (end (string-index t "}" 0)))
-    (if (and (number? start) (number? end) (>= start 0) (>= end start))
-        (substring t start (+ end 1))
-        t)))
-
 (define (llm:summary-ok h)
   (and (hash? h)
        (string? (hash-ref h "category" #f))

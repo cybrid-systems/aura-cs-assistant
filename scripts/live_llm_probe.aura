@@ -1,0 +1,14 @@
+; Real DeepSeek probe. Key comes from the environment and is never printed.
+(require "lib/llm")
+(define (main)
+  (let ((r (llm:complete "你是中文客服助手。只回复ok" "只回复ok" 128))
+        (t (hash-ref r "text" "")))
+    (display (json-encode
+               (hash "ok" (hash-ref r "ok" #f)
+                     "model" (hash-ref r "model" "")
+                     "status" (hash-ref r "status" 0)
+                     "reason" (hash-ref r "reason" "")
+                     "ms" (hash-ref r "ms" 0)
+                     "text" (substring t 0 (min 80 (string-length t))))))
+    (newline)))
+(main)
