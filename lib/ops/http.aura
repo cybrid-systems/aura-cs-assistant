@@ -1,0 +1,18 @@
+; 租户运营看板入口（admin）。
+(require "std/webhook" all:)
+(require "std/string" all:)
+(require "lib/db")
+(require "lib/util")
+(require "lib/ops")
+
+(define *ops-pool* #f)
+(define (ops:http-bind! pool) (set! *ops-pool* pool))
+
+(define (h-ops-overview req)
+  (let* ((q (hash-ref req "query" ""))
+         (from (max 0 (query-num q "from" 0)))
+         (to (max from (query-num q "to" (as-int (current-time-ms))))))
+    (json-out 200 (ops:overview *ops-pool* (hash-ref req "tenant") from to))))
+
+(define (ops:install-routes! server api-guard)
+  (webhook:route! server "/api/v1/ops/overview" (list "GET") (api-guard h-ops-overview)))

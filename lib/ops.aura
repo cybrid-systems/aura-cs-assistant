@@ -1,0 +1,94 @@
+; 租户级运营看板聚合。数字直接来自业务表，按 from/to 毫秒过滤。
+(require "std/string" all:)
+(require "std/hash" all:)
+(require "std/list" all:)
+(require "lib/util")
+(require "lib/db")
+(require "lib/feedback")
+
+(define (ops:num v) (if (number? v) (as-int v) 0))
+(define (ops:rate n total)
+  (if (= total 0) 0 (as-int (+ 0.5 (* 100.0 (/ (exact->inexact n) total))))))
+(define (ops:list xs)
+  (cond ((null? xs) (list))
+        ((pair? xs) xs)
+        ((vector? xs) (vector->list xs))
+        (else (list))))
+
+(define (ops:source sources name)
+  (let loop ((xs sources))
+    (cond ((null? xs) #f)
+          ((string=? (hash-ref (car xs) "source" "") name) (car xs))
+          (else (loop (cdr xs))))))
+
+(define (ops:pct xs p)
+  (if (null? xs)
+      0
+      (let* ((s (sort xs <))
+             (n (length s))
+             (i (inexact->exact (min (- n 1) (max 0 (floor (* p (- n 1))))))))
+        (list-ref s i))))
+
+(define (ops:group rows)
+  (let ((h (hash)))
+    (for-each
+      (lambda (r)
+        (let ((k (if (string? (list-ref r 0)) (list-ref r 0) "")))
+          (hash-set! h k (ops:num (list-ref r 1)))))
+      rows)
+    h))
+
+(define (ops:overview pool tenant from to)
+  (let* ((summary (feedback:summary pool tenant from to))
+         (sources (ops:list (hash-ref summary "sources" (list))))
+         (llm (ops:source sources "llm"))
+         (fallback (ops:source sources "fallback"))
+         (kb-fb (ops:source sources "kb")))
+    (db:with pool
+      (lambda (c)
+        (let* ((calls (db:one c
+                        "SELECT count(*), count(*) FILTER (WHERE state = 'active'), count(*) FILTER (WHERE state = 'closed') FROM call_sessions WHERE tenant_id = $1 AND started_at_ms >= $2 AND started_at_ms <= $3"
+                        (list tenant from to)))
+               (total-calls (ops:num (list-ref calls 0)))
+               (recs (db:one c
+                       "SELECT count(*), count(DISTINCT call_id) FROM kb_recommendations WHERE tenant_id = $1 AND created_at_ms >= $2 AND created_at_ms <= $3"
+                       (list tenant from to)))
+               (rec-total (ops:num (list-ref recs 0)))
+               (rec-calls (ops:num (list-ref recs 1)))
+               (misses (ops:num (db:value c "SELECT count(*) FROM kb_miss_log WHERE tenant_id = $1 AND created_at_ms >= $2 AND created_at_ms <= $3" (list tenant from to))))
+               (alerts (db:one c "SELECT count(*), count(*) FILTER (WHERE level = 'urgent'), count(*) FILTER (WHERE level = 'important'), count(*) FILTER (WHERE level = 'hint') FROM alerts WHERE tenant_id = $1 AND at_ms >= $2 AND at_ms <= $3" (list tenant from to)))
+               (risk (db:one c "SELECT count(*) FILTER (WHERE status = 'open'), count(*) FILTER (WHERE status = 'handled'), count(*) FROM risk_events WHERE tenant_id = $1 AND created_at_ms >= $2 AND created_at_ms <= $3" (list tenant from to)))
+               (llm-calls (ops:num (db:value c "SELECT count(*) FROM llm_suggestions WHERE tenant_id = $1 AND created_at_ms >= $2 AND created_at_ms <= $3 AND source = 'llm'" (list tenant from to))))
+               (fallback-calls (ops:num (db:value c "SELECT count(*) FROM llm_suggestions WHERE tenant_id = $1 AND created_at_ms >= $2 AND created_at_ms <= $3 AND source = 'fallback'" (list tenant from to))))
+               (latencies (map (lambda (r) (ops:num (car r)))
+                               (db:all c "SELECT latency_ms FROM llm_suggestions WHERE tenant_id = $1 AND created_at_ms >= $2 AND created_at_ms <= $3 ORDER BY latency_ms" (list tenant from to))))
+               (price (try (getenv "LLM_PRICE_PER_CALL_CNY") (catch (e) #f)))
+               (cost (if (and (string? price) (> (string-length price) 0))
+                         (let ((p (string->number price)))
+                           (if (number? p) (* p llm-calls) #f))
+                         #f)))
+          (hash "from" from "to" to
+                "calls" (hash "total" total-calls
+                              "active" (ops:num (list-ref calls 1))
+                              "closed" (ops:num (list-ref calls 2)))
+                "kb" (hash "recommendations" rec-total
+                           "calls_with_hits" rec-calls
+                           "hit_rate" (ops:rate rec-calls total-calls)
+                           "misses" misses)
+                "feedback" (hash "sources" (json-array sources))
+                "alerts" (hash "total" (ops:num (list-ref alerts 0))
+                               "urgent" (ops:num (list-ref alerts 1))
+                               "important" (ops:num (list-ref alerts 2))
+                               "hint" (ops:num (list-ref alerts 3)))
+                "risk" (hash "open" (ops:num (list-ref risk 0))
+                             "handled" (ops:num (list-ref risk 1))
+                             "total" (ops:num (list-ref risk 2)))
+                "llm" (hash "suggestions" (+ llm-calls fallback-calls)
+                            "llm" llm-calls
+                            "fallback" fallback-calls
+                            "degrade_rate" (ops:rate fallback-calls (+ llm-calls fallback-calls))
+                            "p50_ms" (ops:pct latencies 0.50)
+                            "p95_ms" (ops:pct latencies 0.95))
+                "cost" (hash "estimated_cny" (if cost cost #f)
+                             "note" (if cost "按 LLM_PRICE_PER_CALL_CNY × llm 调用数估算"
+                                       "设置 LLM_PRICE_PER_CALL_CNY 后显示估算成本"))))))))

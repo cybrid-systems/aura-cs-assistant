@@ -184,6 +184,7 @@
     "ALTER TABLE llm_suggestions ADD COLUMN IF NOT EXISTS kb_refs JSONB NOT NULL DEFAULT '[]'"
     "ALTER TABLE llm_suggestions ADD COLUMN IF NOT EXISTS final_text TEXT NOT NULL DEFAULT ''"
     "ALTER TABLE llm_suggestions ADD COLUMN IF NOT EXISTS feedback_at_ms BIGINT NOT NULL DEFAULT 0"
+    "ALTER TABLE llm_suggestions ADD COLUMN IF NOT EXISTS latency_ms INT NOT NULL DEFAULT 0"
     "ALTER TABLE call_sessions ADD COLUMN IF NOT EXISTS last_activity_ms BIGINT NOT NULL DEFAULT 0"
     "CREATE INDEX IF NOT EXISTS idx_sessions_agent ON call_sessions (tenant_id, agent_id, state, started_at_ms DESC)"
     "CREATE INDEX IF NOT EXISTS idx_evo_proposals ON evo_proposals (tenant_id, id)"

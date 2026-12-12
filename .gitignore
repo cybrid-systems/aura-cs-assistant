@@ -5,3 +5,4 @@ native/*.so
 vendor/aura-onnx/native/*.so
 .local-packages/
 bench/out/
+.dev/

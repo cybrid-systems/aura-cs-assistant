@@ -197,6 +197,7 @@
     <button data-view="knowledge" type="button">知识库</button>
     <button data-view="feedback" type="button">反馈与缺口</button>
     <button data-view="supervisor" id="supervisor-nav" type="button" hidden>主管台</button>
+    <button data-view="ops" id="ops-nav" type="button" hidden>运营看板</button>
     <button data-view="search" type="button">检索测试</button>
     <button data-view="evo" type="button">演进</button>
   </div>
@@ -289,6 +290,30 @@
         <h3>知识缺口</h3>
         <div class="muted">空召回或最高融合分低于阈值时记录客户原句，按中文二字组聚类。</div>
         <div id="kb-gaps" style="margin-top:8px"></div>
+      </div>
+    </div>
+
+    <div class="drawer-view" data-view="ops" id="ops-view" hidden>
+      <div class="group">
+        <h3>运营看板</h3>
+        <div class="row">
+          <select id="ops-days" style="flex:1">
+            <option value="7">近 7 天</option>
+            <option value="30" selected>近 30 天</option>
+            <option value="90">近 90 天</option>
+          </select>
+          <button class="btn small" id="ops-refresh" type="button">刷新</button>
+        </div>
+        <div id="ops-cards" class="chips" style="margin-top:8px"></div>
+        <div class="muted" id="ops-msg"></div>
+      </div>
+      <div class="group">
+        <h3>告警 / 风险 / LLM 降级分布</h3>
+        <svg id="ops-chart" viewBox="0 0 520 180" role="img" aria-label="运营分布" style="width:100%;height:auto"></svg>
+      </div>
+      <div class="group">
+        <h3>反馈来源</h3>
+        <div id="ops-feedback"></div>
       </div>
     </div>
 
@@ -485,6 +510,8 @@
     if (fb) fb.disabled = !admin;
     const supNav = $("supervisor-nav");
     if (supNav) supNav.hidden = !isSupervisor();
+    const opsNav = $("ops-nav");
+    if (opsNav) opsNav.hidden = ui.me.role !== "admin";
     if (!isSupervisor() && ui.supervisorSocket) {
       try { ui.supervisorSocket.close(); } catch (err) { /* closed */ }
       ui.supervisorSocket = null;
@@ -996,6 +1023,7 @@
     if (name === "knowledge") loadKnowledgeDocs();
     if (name === "feedback") loadFeedback();
     if (name === "supervisor") { loadSupervisor(); connectSupervisor(); }
+    if (name === "ops") loadOps();
   }
 
   // ---------- 反馈与缺口 ----------
@@ -1066,6 +1094,82 @@
     }
     setText("feedback-msg", "统计范围 " + Math.round((to - from) / 86400000) + " 天");
     renderFeedback(sum.data, gaps.ok ? (gaps.data.gaps || []) : []);
+  }
+
+  // ---------- 运营看板 ----------
+  function opsSvg(tag, attrs, text) {
+    const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    Object.keys(attrs || {}).forEach((k) => n.setAttribute(k, String(attrs[k])));
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+  function renderOpsChart(d) {
+    const svg = $("ops-chart");
+    svg.textContent = "";
+    const groups = [
+      { name: "告警", items: [["紧急", d.alerts.urgent, "var(--urgent)"], ["重要", d.alerts.important, "var(--warn)"], ["提示", d.alerts.hint, "var(--ok)"]] },
+      { name: "风险", items: [["未处理", d.risk.open, "var(--urgent)"], ["已处理", d.risk.handled, "var(--ok)"]] },
+      { name: "LLM", items: [["在线", d.llm.llm, "var(--navy-2)"], ["降级", d.llm.fallback, "var(--muted)"]] }
+    ];
+    const max = Math.max(1, ...groups.flatMap((g) => g.items.map((x) => Number(x[1]) || 0)));
+    groups.forEach((g, gi) => {
+      const baseX = 20 + gi * 170;
+      svg.appendChild(opsSvg("text", { x: baseX, y: 16, "font-size": 12, fill: "var(--muted)" }, g.name));
+      g.items.forEach((item, i) => {
+        const h = Math.round(((Number(item[1]) || 0) / max) * 120);
+        const x = baseX + 8 + i * 48;
+        svg.appendChild(opsSvg("rect", { x: x, y: 150 - h, width: 32, height: Math.max(h, 2), rx: 4, fill: item[2] }));
+        svg.appendChild(opsSvg("text", { x: x + 16, y: 145 - h, "font-size": 11, fill: "var(--ink)", "text-anchor": "middle" }, String(item[1])));
+        svg.appendChild(opsSvg("text", { x: x + 16, y: 168, "font-size": 10, fill: "var(--muted)", "text-anchor": "middle" }, item[0]));
+      });
+    });
+  }
+  function renderOps(d) {
+    const cards = $("ops-cards");
+    cards.textContent = "";
+    const kbRate = d.kb.hit_rate + "%";
+    const adopt = (() => {
+      const kb = (d.feedback.sources || []).find((x) => x.source === "kb");
+      return kb ? kb.adopt_rate + "%" : "0%";
+    })();
+    [["通话量", d.calls.total + "（进行 " + d.calls.active + " / 结束 " + d.calls.closed + "）"],
+     ["知识命中率", kbRate + "（" + d.kb.calls_with_hits + " 通命中）"],
+     ["知识采纳率", adopt],
+     ["LLM 降级率", d.llm.degrade_rate + "%（" + d.llm.fallback + "/" + d.llm.suggestions + "）"],
+     ["建议延迟 P50/P95", d.llm.p50_ms + " / " + d.llm.p95_ms + " ms"],
+     ["缺口记录", String(d.kb.misses)],
+     ["风险事件", d.risk.open + " 未处理 / " + d.risk.total + " 总数"]].forEach(([k, v]) => {
+      const chip = el("span", "chip", k + "：" + v);
+      cards.appendChild(chip);
+    });
+    const fb = $("ops-feedback");
+    fb.textContent = "";
+    const table = el("table", "evo");
+    const head = document.createElement("tr");
+    ["来源", "总数", "采纳", "改写", "忽略", "未反馈", "采纳率"].forEach((x) => head.appendChild(el("th", "", x)));
+    table.appendChild(head);
+    (d.feedback.sources || []).forEach((row) => {
+      const tr = document.createElement("tr");
+      [feedbackSourceName(row.source), row.total, row.adopt, row.edit, row.dismiss, row.none, row.adopt_rate + "%"].forEach((v) => tr.appendChild(el("td", "", v)));
+      table.appendChild(tr);
+    });
+    fb.appendChild(table);
+    if (d.cost && typeof d.cost.estimated_cny === "number") {
+      fb.appendChild(el("div", "muted", "估算成本：" + d.cost.estimated_cny.toFixed(2) + " 元 · " + d.cost.note));
+    } else {
+      fb.appendChild(el("div", "muted", d.cost ? d.cost.note : ""));
+    }
+    renderOpsChart(d);
+  }
+  async function loadOps() {
+    if (ui.me.role !== "admin") return;
+    const days = Number($("ops-days").value || 30);
+    const to = Date.now();
+    const from = to - days * 86400000;
+    const res = await api("GET", "/api/v1/ops/overview?from=" + from + "&to=" + to);
+    if (!res.ok) { setText("ops-msg", (res.data && res.data.error) || "运营看板读取失败"); return; }
+    setText("ops-msg", "统计范围 " + days + " 天；数字来自数据库记录");
+    renderOps(res.data);
   }
 
   // ---------- 主管台与质检 ----------
@@ -1528,6 +1632,8 @@
   $("kb-doc-filter").addEventListener("input", renderKnowledgeDocs);
   $("feedback-refresh").addEventListener("click", loadFeedback);
   $("coach-close").addEventListener("click", () => { $("coach-banner").hidden = true; });
+  $("ops-refresh").addEventListener("click", loadOps);
+  $("ops-days").addEventListener("change", loadOps);
   $("feedback-days").addEventListener("change", loadFeedback);
   $("kb-format").addEventListener("change", () => { ui.kbPreviewStamp = ""; $("kb-ingest").disabled = true; });
   $("kb-drop").addEventListener("click", () => $("kb-file").click());
@@ -1586,7 +1692,8 @@
   setInterval(refreshReady, 8000);
   setInterval(() => {
     if (ui.drawer === "supervisor" && isSupervisor()) loadSupervisor();
-  }, 5000);
+    if (ui.drawer === "ops" && ui.me.role === "admin") loadOps();
+  }, 8000);
 </script>
 </body>
 </html>
