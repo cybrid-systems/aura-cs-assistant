@@ -49,6 +49,9 @@ services:
       CS_INSTANCE_ID: app1
       CS_METRICS_PORT: 9090
       CS_METRICS_HOST: 0.0.0.0
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
       CS_LOG_JSON: "1"
       GLIBC_TUNABLES: glibc.pthread.stack_cache_size=0
     ports:
@@ -76,6 +79,9 @@ services:
       CS_INSTANCE_ID: app2
       CS_METRICS_PORT: 9091
       CS_METRICS_HOST: 0.0.0.0
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
       CS_LOG_JSON: "1"
       GLIBC_TUNABLES: glibc.pthread.stack_cache_size=0
     ports:

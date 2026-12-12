@@ -19,6 +19,8 @@ ENV GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0 \
     AURA_PATH=/app/vendor \
     AURA_PKG_PROJECT=/app \
     CS_HTTP_PORT=8080 \
+    CS_METRICS_PORT=9090 \
+    LLM_MODEL=deepseek-flash \
     CS_LOG_JSON=1
 USER cs
 EXPOSE 8080

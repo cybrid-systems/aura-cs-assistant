@@ -54,7 +54,7 @@
                                                (max 1 (- deadline (monotonic-ms)))))
                 (loop)))))))
 
-(define (ws:client-open host port path token)
+(define (ws:client-open host port path token . proto)
   (let ((sock (tcp-connect host port)))
     (if (not (number? sock))
         #f
@@ -67,9 +67,11 @@
                       "Connection: Upgrade\r\n"
                       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
                       "Sec-WebSocket-Version: 13\r\n"
-                      (if (and (string? token) (> (string-length token) 0))
-                          (string-append "Authorization: Bearer " token "\r\n")
-                          "")
+                      (if (and (pair? proto) (string? token) (> (string-length token) 0))
+                          (string-append "Sec-WebSocket-Protocol: bearer." token "\r\n")
+                          (if (and (string? token) (> (string-length token) 0))
+                              (string-append "Authorization: Bearer " token "\r\n")
+                              ""))
                       "\r\n"))
           (let ((head (read-head sock 3000)))
             (if (and (string-contains? (car head) "101")

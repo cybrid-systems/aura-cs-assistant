@@ -35,6 +35,7 @@ def markdown(doc: dict) -> str:
         ("mixed", "rebind 下混合流量"),
         ("search", "BM25+pgvector+RRF"),
         ("rebind", "evo/规则 rebind/rollback"),
+        ("llm", "mock LLM 摘要"),
     ):
         x = w[name]
         lines.append(
