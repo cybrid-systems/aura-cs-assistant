@@ -228,6 +228,20 @@
                           (json-out 200 row))
                         (json-out 404 (hash "error" "没有这通通话"))))))))))
 
+(define (h-sessions req)
+  (let* ((q (hash-ref req "query" ""))
+         (state (query-get q "state"))
+         (mine (string=? (query-get q "mine") "1"))
+         (limit (query-num q "limit" 20))
+         (n (max 1 (min 50 (as-int limit)))))
+    (json-out 200
+      (hash "sessions"
+            (json-array
+              (map sess-row->hash
+                   (intake:sessions *pool* (hash-ref req "tenant")
+                                    (if (string? state) state "")
+                                    mine (hash-ref req "agent" "") n)))))))
+
 (define (h-snapshot req)
   (let ((call (call-param req)))
     (if (not call)
@@ -283,10 +297,11 @@
   (let* ((raw (hash-ref (hash-ref req "params" (hash)) "id" ""))
          (id (if (number? raw) raw (string->number (string-append raw ""))))
          (obj (read-json req))
-         (action (if (hash? obj) (hash-ref obj "action" "") "")))
+         (action (if (hash? obj) (hash-ref obj "action" "") ""))
+         (final-text (if (hash? obj) (hash-ref obj "final_text" "") "")))
     (if (or (not (number? id)) (<= id 0))
         (json-out 400 (hash "error" "缺少 suggestion id"))
-        (let ((result (llm:feedback! *pool* (hash-ref req "tenant") id action)))
+        (let ((result (llm:feedback! *pool* (hash-ref req "tenant") id action final-text)))
           (if (= (car result) 200)
               (begin (live:push! *pool* (hash-ref req "tenant") (hash-ref (cdr result) "call_id"))
                      (json-out 200 (cdr result)))
@@ -331,9 +346,31 @@
           ((not (string=? query "")) query)
           (else sub))))
 
+; 浏览器请求子协议时必须收到同名回显，否则 Chromium 会拒绝 101。
+; std/websocket 只回显 ws:make 的固定 protocol；这里在校验令牌后把它设为
+; 本次请求的 bearer.<token>，随后 ws-check-upgrade 用同一值回显。
+(define (ws-bearer-protocol req)
+  (let ((proto (header-of req "sec-websocket-protocol")))
+    (if (not (string? proto))
+        ""
+        (let loop ((parts (string-split proto ",")))
+          (if (null? parts)
+              ""
+              (let ((p (string-trim (car parts))))
+                (if (string-prefix? p "bearer.")
+                    p
+                    (loop (cdr parts)))))))))
+
 (define (ws-auth req)
-  (let ((entry (token-entry (ws-token req))))
-    (if entry (put-identity! req entry) #f)))
+  (let ((entry (token-entry (ws-token req)))
+        (proto (ws-bearer-protocol req)))
+    (if entry
+        (begin
+          (if (and (string? *ws*) (not (string=? proto "")))
+              (hash-set! *ws* "protocol" proto)
+              #f)
+          (put-identity! req entry))
+        #f)))
 
 (define (ws-on-open conn req)
   (metrics:inc! "ws_active" 1)
@@ -370,10 +407,14 @@
 
 (define (on-upgrade req sock)
   (let ((path (hash-ref req "path" ""))
-        (up (string-downcase (header-of req "upgrade"))))
+        (up (string-downcase (header-of req "upgrade")))
+        (proto (ws-bearer-protocol req)))
     (if (and (string=? up "websocket")
              (or (string=? path "/live") (string=? path "/api/v1/live")))
         (begin
+          (if (and (hash? *ws*) (not (string=? proto "")))
+              (hash-set! *ws* "protocol" proto)
+              #f)
           (if (not (ws-auth req))
               (begin (try (tcp-close sock) (catch (e) #f)) 'taken)
               (begin
@@ -415,6 +456,7 @@
       (webhook:route! server "/api/v1/metrics" (list "GET") h-metrics (hash "public" #t))
       (webhook:route! server "/api/v1/me" (list "GET") (api-guard h-me))
       (webhook:route! server "/api/v1/llm/suggestions/:id/feedback" (list "POST") (api-guard h-llm-feedback))
+      (webhook:route! server "/api/v1/sessions" (list "GET") (api-guard h-sessions))
       (webhook:route! server "/api/v1/sessions" (list "POST") (api-guard-roles (list "agent" "admin") h-start))
       (webhook:route! server "/api/v1/sessions/:call_id" (list "GET") (api-guard h-snapshot))
       (webhook:route! server "/api/v1/sessions/:call_id/segments" (list "POST") (api-guard-roles (list "agent" "admin") h-segment))

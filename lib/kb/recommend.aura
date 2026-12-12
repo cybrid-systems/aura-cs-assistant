@@ -237,6 +237,30 @@
                                         "tags" (json-array tags)
                                         "chunks" n))))))))))))
 
+(define (kb:doc-detail! c tenant doc-id)
+  (let ((row (db:one c
+               "SELECT doc_id, title, category, content, tags, updated_at_ms FROM kb_docs WHERE tenant_id = $1 AND doc_id = $2"
+               (list tenant doc-id))))
+    (if (not row)
+        #f
+        (hash "doc_id" (text-or (list-ref row 0))
+              "title" (text-or (list-ref row 1))
+              "category" (text-or (list-ref row 2))
+              "content" (text-or (list-ref row 3))
+              "tags" (json-array (split-tags (text-or (list-ref row 4))))
+              "updated_at_ms" (num-or (list-ref row 5))
+              "chunks"
+              (json-array
+                (map (lambda (r)
+                       (hash "chunk_index" (num-or (list-ref r 0))
+                             "body" (text-or (list-ref r 1))))
+                     (db:all c
+                       "SELECT chunk_index, body FROM kb_chunks WHERE tenant_id = $1 AND doc_id = $2 ORDER BY chunk_index"
+                       (list tenant doc-id))))))))
+
+(define (kb:doc-detail pool tenant doc-id)
+  (db:with pool (lambda (c) (kb:doc-detail! c tenant doc-id))))
+
 (define (kb:remove! pool tenant doc-id)
   (db:with pool
     (lambda (c)

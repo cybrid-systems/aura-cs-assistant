@@ -100,6 +100,15 @@
                        (json-out 200 (cdr result))
                        (json-out (car result) (hash "error" (cdr result)))))))))))
 
+(define (h-doc-get req)
+  (let ((doc (param-of req "doc_id")))
+    (if (not (valid-id? doc 64))
+        (json-out 400 (hash "error" "缺少 doc_id"))
+        (let ((body (kb:doc-detail *kb-pool* (hash-ref req "tenant") doc)))
+          (if body
+              (json-out 200 body)
+              (json-out 404 (hash "error" "没有这篇文档")))))))
+
 (define (h-docs-delete req)
   (let ((doc (param-of req "doc_id")))
     (if (not (valid-id? doc 64))
@@ -153,6 +162,7 @@
 (define (kb:install-routes! server api-guard)
   (webhook:route! server "/api/v1/kb/docs" (list "GET") (api-guard h-docs-get))
   (webhook:route! server "/api/v1/kb/docs" (list "POST") (api-guard h-docs-post))
+  (webhook:route! server "/api/v1/kb/docs/:doc_id" (list "GET") (api-guard h-doc-get))
   (webhook:route! server "/api/v1/kb/docs/:doc_id" (list "DELETE") (api-guard h-docs-delete))
   (webhook:route! server "/api/v1/kb/search" (list "POST") (api-guard h-search))
   (webhook:route! server "/api/v1/sessions/:call_id/recommendations" (list "GET") (api-guard h-recs))

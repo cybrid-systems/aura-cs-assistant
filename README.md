@@ -138,10 +138,12 @@ AURA_BIN=/path/to/aura AURA_PATH="$PWD/vendor" scripts/check-llm.sh
 
 `web/console.html` 是零外部 CDN 的静态页。令牌只放在输入框和请求头里;WebSocket 通过子协议 `bearer.<token>` 认证,不写进 URL、浏览器历史或 console 日志。顶栏显示 WS 连接状态(断线指数退避重连)和 `/api/v1/readyz` 就绪状态。
 
-- 实时话术:LLM / 知识库 / 本地兜底三种来源的卡片,支持复制、采纳、忽略;采纳/忽略写 `llm_suggestions.feedback` 并刷新 live。
+- 会话列表:`GET /api/v1/sessions?state=active|closed&mine=1&limit=` 按租户列出通话,`mine=1` 只显示本坐席;点一下即可进入,不必手输 `call_id`。列表每 4 秒刷新。
+- 三栏工作区:左会话、中实时转写(客户/坐席分色,告警句内联标红)、右「当前最该说的一句」+工单草稿。窄屏(≤960px)退化为单列。
+- 键盘流:`Enter` 采纳、`E` 改写后采纳、`X` 忽略、`Alt+↑/↓` 切换通话、`?` 查看帮助;会话列表内 `↑/↓` 移动、`Enter` 进入。
+- 依据:建议卡片的 `refs` 记录生成时的 Top-K 分块;点「依据」按需读取 `GET /api/v1/kb/docs/:doc_id`,展示文档标题、分类与命中分块原文。旧建议没有 `refs` 时不显示依据,不报错。
+- 设置抽屉:令牌、手动通话号、readyz 明细、敏感词热更、混合检索、Admin 录入与自演进都在这里,默认隐藏;admin 控件按 `GET /api/v1/me` 的角色启用。
 - 工单:一键调用 `POST /api/v1/tickets/:call_id/summary`,展示五字段,可一键回填 `issue/summary` 草稿字段。
-- 知识库:在线 BM25+pgvector 混合检索;admin 可录入/删除文档。
-- 自演进:列表展示 improved/regressed/回放门禁;admin 可生成、回放、审批、拒绝、回滚;非 admin 控件禁用。
 - 角色来自 `GET /api/v1/me`(`tenant/agent/role`),后端仍二次校验 KB/evo/rules 的 admin 权限。
 
 自动化契约检查:
@@ -150,7 +152,13 @@ AURA_BIN=/path/to/aura AURA_PATH="$PWD/vendor" scripts/check-llm.sh
 AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=... scripts/check-console.sh
 ```
 
-`check-console.sh` 校验静态页/无外部资源/Token 不进 URL、JS 语法、healthz/readyz、`/me` 角色、KB 检索与 admin 录入、工单摘要、LLM 建议反馈、evo admin 权限,以及带 `Sec-WebSocket-Protocol: bearer.<token>` 的 101 握手。
+当前 aura main 的 `aura test` 默认启用 Moving compaction;含 webhook + rebind 的 e2e 在受限预设下需要 `AURA_ARENA_MOVING_COMPACT=0`(`aura run` 已在上游 #5907 默认关闭)。本地全量测试命令:
+
+```sh
+AURA_ARENA_MOVING_COMPACT=0 aura test --preset prod --grant mutate:rebind,network,ffi
+```
+
+`check-console.sh` 校验静态页/无外部资源/Token 不进 URL、JS 语法、healthz/readyz、`/me` 角色、会话列表与 `mine=1`、建议 `refs`、KB 原文、KB 检索与 admin 录入、工单摘要、LLM 建议的 adopt/edit/dismiss 反馈、evo admin 权限,以及带 `Sec-WebSocket-Protocol: bearer.<token>` 的 101 握手与子协议回显。
 
 ### 可选 Kafka 事件总线
 
