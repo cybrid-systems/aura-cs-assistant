@@ -73,26 +73,28 @@ cp vendor/aura-onnx/native/libaura_onnx_ext.so native/
 rm vendor/aura-onnx/native/libaura_onnx_ext.so
 ```
 
-`BAAI/bge-small-zh-v1.5` 用 CLS 池化，向量是 512 维：
+`BAAI/bge-small-zh-v1.5` 的 ONNX 版本用 CLS 池化,向量是 512 维。权重不提交进仓库,由脚本下载到缓存:
 
 ```sh
-# 得到 model.onnx 和 vocab.txt。本仓库不下载、也不存放这个模型。
-optimum-cli export onnx --model BAAI/bge-small-zh-v1.5 models/bge
-
+export AURA_BIN=/path/to/aura-nightly
+export CS_ONNX_PYTHON=/path/to/onnxruntime-python
+eval "$(scripts/fetch-onnx-model.sh)"   # 输出 CS_EMBED_MODEL_PATH / CS_EMBED_VOCAB_PATH / CS_EMBED_DIM
 export CS_EMBED_ENGINE=onnx
-export CS_EMBED_MODEL_PATH="$PWD/models/bge/model.onnx"
-export CS_EMBED_VOCAB_PATH="$PWD/models/bge/vocab.txt"
-export CS_EMBED_POOLING=cls          # 默认就是 cls
-export CS_EMBED_MAX_LEN=512          # 默认 512
-export CS_EMBED_THREADS=4            # 传给 ONNX Runtime 的 intra_threads
-# 不设 AURA_ONNX_EXT；aura-onnx 自动找到上面的 native/。
-# 需要固定到别处时再显式覆盖：
-# export AURA_ONNX_EXT="$PWD/native/libaura_onnx_ext.so"
-# 可选。设了就必须和模型输出维度一致，否则写入前会拒绝。
-# export CS_EMBED_DIM=512
-
-aura run --preset prod --grant mutate:rebind,network,ffi
+export CS_EMBED_POOLING=cls
+export CS_EMBED_MAX_LEN=512
+export CS_EMBED_THREADS=4
 ```
+
+`fetch-onnx-model.sh` 默认从 `Xenova/bge-small-zh-v1.5` 下载 ONNX 导出,校验 model/vocab 的 sha256 和输出维度 512;可用 `CS_ONNX_MIRROR_BASE`/`CS_ONNX_CACHE` 指镜像和缓存。ONNX Runtime 的 `libonnxruntime.so.1` 必须在扩展的 RPATH 或 Aura 运行时的库路径里;本仓库脚本用 `CS_ONNX_PYTHON` 找到 capi 目录并把它加到加载路径。
+
+批量入库走 `onnx:embed-batch`:一次文档保存只开一次会话,逐块 `embed` 会慢很多。`scripts/eval-kb-onnx.sh` 用 60 条合成中文切片和 40 条口语/同义查询对比 local-hash 与真实 ONNX:
+
+| 引擎 | 维度 | Recall@1 | Recall@3 | Recall@5 | MRR@5 | 空召回 | embed P50/P95 | search P50/P95 | ingest | 并发查询 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| local-hash | 128 | 0.750 | 0.875 | 0.975 | 0.831 | 0 | 1/1 ms | 41/43 ms | 609 ms | 40/40 · 2931 ms |
+| onnx(bge-small-zh-v1.5) | 512 | **0.925** | **0.975** | 0.975 | **0.950** | 0 | 9/10 ms | 74/76 ms | 2254 ms | 40/40 · 5054 ms |
+
+数据由 `scripts/eval-kb-onnx.sh` 在本地 PG 19 + pgvector 上实跑;并发查询和 128/384/512 维 `vector_dims` 过滤也在测试与评测里覆盖。
 
 `kb_chunks.embedding` 是不限维度的 `vector`。`local-hash` 写 128 维，上面的 bge 写 512 维，aura-onnx 自带的 `tests/fixtures/mini.onnx` 写 4 维。检索只用 `vector_dims` 和查询相同的行做 `<=>`，所以换引擎不会把别的维度卷进同一次近邻。换过引擎之后把文档重新保存一遍，旧维度的分块不会再被召回。进程在 `app:stop` 里调用 `onnx:close-embedder`；重复关闭是安全的。没有走 `app:stop` 的退出，由 aura-onnx 的终结器把还活着的会话关掉。
 

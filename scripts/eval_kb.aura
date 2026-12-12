@@ -1,0 +1,130 @@
+; Pure-synthetic Chinese KB retrieval evaluation. No customer data.
+; Emits one JSON object on stdout. Engine is selected by CS_EMBED_ENGINE.
+(require "std/string" all:)
+(require "std/list" all:)
+(require "lib/util")
+(require "lib/db")
+(require "lib/kb/recommend")
+(require "lib/kb/embed")
+
+(define (env-name n d)
+  (let ((v (try (getenv n) (catch (e) #f))))
+    (if (and (string? v) (> (string-length v) 0)) v d)))
+
+(define tenant "eval")
+(define (pct xs p)
+  (if (null? xs)
+      0
+      (let* ((s (sort xs <))
+             (n (length s))
+             (i (min (- n 1) (max 0 (exact (floor (* p (- n 1))))))))
+        (list-ref s i))))
+
+(define (doc-of h) (hash-ref h "id" ""))
+(define (tags-of h)
+  (let ((t (hash-ref h "tags" (list))))
+    (if (list? t) t (if (vector? t) (vector->list t) (list)))))
+
+(define (rank-of hits target)
+  (let loop ((hs hits) (i 1))
+    (cond ((null? hs) #f)
+          ((string=? (hash-ref (car hs) "doc_id" "") target) i)
+          (else (loop (cdr hs) (+ i 1))))))
+
+(define cfg (hash "pg-host" (env-name "PGHOST" "127.0.0.1")
+                  "pg-port" (env-num "PGPORT" 5432)
+                  "pg-user" (env-name "PGUSER" "aura")
+                  "pg-password" (env-name "PGPASSWORD" "aura")
+                  "pg-database" (env-name "PGDATABASE" "cs_eval")))
+(define cases (json-parse (read-file "scripts/kb_eval_cases.json")))
+(define docs (hash-ref cases "docs" (list)))
+(define queries (hash-ref cases "queries" (list)))
+(define pool (db:open cfg))
+
+(db:schema! pool)
+(db:reset! pool)
+(db:with-admin pool (lambda (c) (db:seed-tenant! c tenant)))
+
+; Warm the engine outside the measured window (ONNX loads its session here).
+(let ((_ (embed:text "预热文本"))) #t)
+
+(define t-ingest (current-time-ms))
+(for-each
+ (lambda (d)
+   (let ((r (db:with-tenant tenant
+              (lambda ()
+                (kb:save! pool tenant (doc-of d)
+                          (hash-ref d "title" "") (hash-ref d "category" "")
+                          (hash-ref d "body" "") (tags-of d))))))
+     (if (not (and (pair? r) (= (car r) 200)))
+         (error (string-append "save failed: " (doc-of d))))))
+ docs)
+(define ingest-ms (- (current-time-ms) t-ingest))
+
+(define emb-ms '())
+(define srch-ms '())
+(define r1 0)
+(define r3 0)
+(define r5 0)
+(define mrr 0.0)
+(define empty 0)
+(for-each
+ (lambda (q)
+   (let* ((text (hash-ref q "text" ""))
+          (target (hash-ref q "target" ""))
+          (e0 (current-time-ms))
+          (qv (embed:text text))
+          (e1 (current-time-ms))
+          (t0 (current-time-ms))
+          (hits (db:with-tenant tenant (lambda () (kb:search pool tenant text 5))))
+          (t1 (current-time-ms)))
+     (if (vector? qv) #t (error "embedding is not a vector"))
+     (set! emb-ms (cons (- e1 e0) emb-ms))
+     (set! srch-ms (cons (- t1 t0) srch-ms))
+     (if (null? hits) (set! empty (+ empty 1)) #f)
+     (let ((rk (rank-of hits target)))
+       (if (and rk (= rk 1)) (set! r1 (+ r1 1)) #f)
+       (if (and rk (<= rk 3)) (set! r3 (+ r3 1)) #f)
+       (if (and rk (<= rk 5)) (begin (set! r5 (+ r5 1))
+                                     (set! mrr (+ mrr (/ 1.0 rk)))) #f))))
+ queries)
+
+; Concurrent query pass: finite fibers share the pool and the ONNX session.
+(define conc-start (current-time-ms))
+(define conc-fids
+  (map (lambda (w)
+         (fiber:spawn
+          (lambda ()
+            (let loop ((i 0) (ok 0))
+              (if (>= i 5)
+                  ok
+                  (let* ((q (list-ref queries (modulo (+ w i) (length queries))))
+                         (hits (kb:search pool tenant (hash-ref q "text" "") 5)))
+                    (loop (+ i 1) (if (pair? hits) (+ ok 1) ok))))))))
+       (list 0 1 2 3 4 5 6 7)))
+(define conc-ok
+  (let loop ((fs conc-fids) (n 0))
+    (if (null? fs) n (loop (cdr fs) (+ n (fiber:join (car fs)))))))
+(define conc-ms (- (current-time-ms) conc-start))
+
+(define n (length queries))
+(define out (hash "engine" (env-name "CS_EMBED_ENGINE" "local-hash")
+                  "dim" (embed:active-dim)
+                  "docs" (length docs)
+                  "queries" n
+                  "recall_at_1" (/ (exact->inexact r1) (if (= n 0) 1 n))
+                  "recall_at_3" (/ (exact->inexact r3) (if (= n 0) 1 n))
+                  "recall_at_5" (/ (exact->inexact r5) (if (= n 0) 1 n))
+                  "mrr_at_5" (/ mrr (if (= n 0) 1 n))
+                  "empty" empty
+                  "ingest_ms" ingest-ms
+                  "embed_p50_ms" (pct emb-ms 0.50)
+                  "embed_p95_ms" (pct emb-ms 0.95)
+                  "search_p50_ms" (pct srch-ms 0.50)
+                  "search_p95_ms" (pct srch-ms 0.95)
+                  "concurrent_ok" conc-ok
+                  "concurrent_total" (* 8 5)
+                  "concurrent_ms" conc-ms))
+(display (json-encode out))
+(newline)
+(begin (embed:close!) (newline))
