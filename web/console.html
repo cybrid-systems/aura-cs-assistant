@@ -52,6 +52,19 @@
     .kb-card .actions { display: flex; gap: 8px; }
     .kb-card .actions button { margin-top: 8px; }
     .kb-empty { color: var(--muted); font-size: 13px; }
+    .conn-badges { display: flex; gap: 6px; margin-top: 6px; }
+    .conn-badges span { font-size: 12px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+    .conn-badges span.ok { color: var(--hint); border-color: var(--hint); }
+    .conn-badges span.bad { color: #b33; border-color: #b33; }
+    .llm-card { margin: 0 0 10px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+    .llm-card .source { font-size: 12px; color: var(--muted); }
+    .llm-card .body { margin: 6px 0; white-space: pre-wrap; }
+    .kb-tools { margin-bottom: 12px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+    .kb-tools input, .kb-tools textarea { width: 100%; margin: 4px 0; }
+    .kb-tools .row { display: flex; gap: 6px; }
+    .kb-tools .row input { flex: 1; }
+    .kb-hit { border-bottom: 1px solid var(--line); padding: 6px 0; font-size: 13px; }
+    .kb-hit b { display: block; }
     #evo { overflow: auto; }
     table.evo { width: 100%; border-collapse: collapse; font-size: 12px; margin: 8px 0; }
     table.evo th, table.evo td { border-bottom: 1px solid var(--line); padding: 4px 2px; text-align: left; }
@@ -66,13 +79,15 @@
       <h1>坐席助手</h1>
       <p>实时转写、敏感词提醒、知识推荐、工单预填与演进</p>
     </div>
-    <div id="call-state">未连接</div>
+    <div><div id="call-state">未连接</div>
+      <div class="conn-badges"><span id="ws-state">WS 未连接</span><span id="ready-state">readyz ?</span><span id="me-role"></span></div>
+    </div>
   </header>
   <main>
     <section>
       <h2>连接</h2>
       <label for="token">租户令牌</label>
-      <input id="token" value="demo-token" autocomplete="off">
+      <input id="token" type="password" value="demo-token" autocomplete="off">
       <label for="call">通话编号</label>
       <input id="call" value="call-demo-001" autocomplete="off">
       <button id="start" type="button">开始监听</button>
@@ -96,14 +111,32 @@
         <button id="tab-evo" type="button">演进</button>
       </div>
       <div id="alerts"></div>
+      <div id="kb-tools" hidden>
+        <div class="kb-tools">
+          <label for="kb-q">混合检索测试</label>
+          <div class="row"><input id="kb-q" placeholder="例如：退款多久到账"><button id="kb-search" type="button">检索</button></div>
+          <div id="kb-results"></div>
+          <details id="kb-admin">
+            <summary>Admin 录入文档</summary>
+            <input id="kb-doc-id" placeholder="doc_id（可选）">
+            <input id="kb-title" placeholder="标题">
+            <input id="kb-category" placeholder="分类（退款/发货/发票/账号/故障）">
+            <textarea id="kb-content" rows="3" placeholder="正文"></textarea>
+            <button id="kb-add" type="button">保存文档</button>
+          </details>
+        </div>
+      </div>
+      <div id="llm-suggestions" hidden></div>
       <div id="kb" hidden></div>
       <div id="ticket" hidden></div>
+      <div id="ticket-summary" hidden></div>
       <div id="evo" hidden>
         <div id="evo-metrics"></div>
         <label for="evo-word">敏感词提案</label>
         <input id="evo-word" placeholder="可选，例如 爆料">
         <div class="ticket-bar">
           <button id="evo-gen" type="button">生成提案</button>
+          <span id="evo-role" class="ticket-note"></span>
         </div>
         <div id="evo-list"></div>
       </div>
@@ -120,6 +153,8 @@
     let afterAlert = 0;
     let generation = 0;
     let activeCall = "";
+    let me = { tenant: "", role: "agent" };
+    let wsRetry = 1000;
 
     function token() { return document.getElementById("token").value.trim(); }
     function callId() { return document.getElementById("call").value.trim(); }
@@ -168,6 +203,9 @@
       document.getElementById("kb").hidden = name !== "kb";
       document.getElementById("ticket").hidden = name !== "ticket";
       document.getElementById("evo").hidden = name !== "evo";
+      document.getElementById("kb-tools").hidden = name !== "kb";
+      document.getElementById("llm-suggestions").hidden = name !== "kb";
+      document.getElementById("ticket-summary").hidden = name !== "ticket";
       document.getElementById("tab-alerts").classList.toggle("on", name === "alerts");
       document.getElementById("tab-kb").classList.toggle("on", name === "kb");
       document.getElementById("tab-ticket").classList.toggle("on", name === "ticket");
@@ -361,8 +399,12 @@
       confirm.textContent = "确认工单";
       confirm.disabled = ticket.state !== "ready";
       confirm.addEventListener("click", confirmTicket);
+      const ai = document.createElement("button");
+      ai.type = "button"; ai.className = "ghost"; ai.textContent = "生成 AI 摘要";
+      ai.addEventListener("click", summarizeTicket);
       bar.appendChild(save);
       bar.appendChild(confirm);
+      bar.appendChild(ai);
       box.appendChild(bar);
       const missing = ticket.missing_required || [];
       if (missing.length && ticket.state !== "confirmed") {
@@ -429,6 +471,7 @@
         document.getElementById("alerts").textContent = "";
         kbStamp = "";
       }
+      renderSuggestions(data.suggestions || [], reset);
       renderKb(data.recommendations || [], reset);
       document.getElementById("call-state").textContent = stateNames[data.state] || data.state || "未连接";
       appendSegments(data.segments || []);
@@ -445,30 +488,187 @@
 
     function listen(gen) {
       if (!running || gen !== generation) return;
-      const url = "ws://" + location.host + "/live?call_id="
-        + encodeURIComponent(callId()) + "&token=" + encodeURIComponent(token());
+      const url = "ws://" + location.host + "/live?call_id=" + encodeURIComponent(callId());
       sawSnapshot = false;
-      socket = new WebSocket(url);
+      let protocol = "bearer." + token();
+      try { socket = new WebSocket(url, [protocol]); } catch (err) { setStatus("无法建立 WS 连接"); return; }
+      socket.addEventListener("open", () => { wsRetry = 1000; paintWs(true); });
       socket.addEventListener("message", (ev) => {
         if (gen !== generation) return;
         let data = {};
         try { data = JSON.parse(ev.data); } catch (err) { return; }
-        if (data.type === "error") {
-          setStatus(data.error || "监听失败");
-          return;
-        }
-        if (data.type === "snapshot") {
-          sawSnapshot = true;
-          applyView(data, true);
-        } else if (data.type === "update" && sawSnapshot) {
-          applyView(data, false);
-        }
+        if (data.type === "error") { setStatus(data.error || "监听失败"); return; }
+        if (data.type === "snapshot") { sawSnapshot = true; applyView(data, true); }
+        else if (data.type === "update" && sawSnapshot) { applyView(data, false); }
       });
       socket.addEventListener("close", () => {
+        paintWs(false);
         if (!running || gen !== generation) return;
         setStatus("连接中断，正在重试");
-        setTimeout(() => listen(gen), 1000);
+        const wait = wsRetry;
+        wsRetry = Math.min(15000, wsRetry * 1.7);
+        setTimeout(() => listen(gen), wait);
       });
+    }
+
+    function paintWs(ok) {
+      const el = document.getElementById("ws-state");
+      el.textContent = ok ? "WS 已连接" : "WS 未连接";
+      el.className = ok ? "ok" : "bad";
+    }
+
+    async function refreshReady() {
+      const el = document.getElementById("ready-state");
+      try {
+        const res = await fetch("/api/v1/readyz");
+        const data = await res.json().catch(() => ({}));
+        el.textContent = res.ok ? "readyz 就绪" : "readyz 未就绪";
+        el.className = res.ok ? "ok" : "bad";
+        el.title = JSON.stringify(data.checks || data);
+      } catch (err) {
+        el.textContent = "readyz 不可达"; el.className = "bad";
+      }
+    }
+
+    function isAdmin() { return me.role === "admin"; }
+
+    function setRoleUi() {
+      document.getElementById("me-role").textContent = me.tenant ? (me.tenant + " / " + me.role) : "";
+      const admin = isAdmin();
+      document.getElementById("kb-admin").hidden = !admin;
+      document.getElementById("kb-add").disabled = !admin;
+      document.getElementById("evo-gen").disabled = !admin;
+      document.getElementById("evo-role").textContent = admin ? "" : "需 admin 角色";
+    }
+
+    async function loadMe() {
+      try {
+        const res = await api("GET", "/api/v1/me");
+        if (res.ok) { me = res.data; setRoleUi(); } else { me = { tenant: "", role: "agent" }; setRoleUi(); }
+      } catch (err) { me = { tenant: "", role: "agent" }; setRoleUi(); }
+    }
+
+    let suggestionStamp = "";
+    function renderSuggestions(rows, reset) {
+      const box = document.getElementById("llm-suggestions");
+      const list = rows || [];
+      const stamp = JSON.stringify(list);
+      if (!reset && stamp === suggestionStamp) return;
+      suggestionStamp = stamp;
+      box.textContent = "";
+      if (!list.length) return;
+      list.forEach((row) => {
+        const card = document.createElement("div");
+        card.className = "llm-card";
+        const head = document.createElement("div");
+        head.className = "source";
+        head.textContent = (row.source === "llm" ? "LLM 建议" : "本地兜底") + (row.model ? " · " + row.model : "");
+        const body = document.createElement("div");
+        body.className = "body";
+        body.textContent = row.text || "";
+        const actions = document.createElement("div");
+        actions.className = "actions";
+        const copy = document.createElement("button");
+        copy.type = "button"; copy.className = "ghost"; copy.textContent = "复制";
+        copy.addEventListener("click", () => { if (navigator.clipboard) navigator.clipboard.writeText(row.text || ""); setStatus("建议已复制"); });
+        const adopt = document.createElement("button");
+        adopt.type = "button"; adopt.textContent = row.feedback === "adopt" ? "已采纳" : "采纳";
+        adopt.disabled = row.feedback === "adopt";
+        adopt.addEventListener("click", () => sendSuggestion(row.id, "adopt", card));
+        const dismiss = document.createElement("button");
+        dismiss.type = "button"; dismiss.className = "ghost";
+        dismiss.textContent = row.feedback === "dismiss" ? "已忽略" : "忽略";
+        dismiss.disabled = row.feedback === "dismiss";
+        dismiss.addEventListener("click", () => sendSuggestion(row.id, "dismiss", card));
+        actions.appendChild(copy); actions.appendChild(adopt); actions.appendChild(dismiss);
+        card.appendChild(head); card.appendChild(body); card.appendChild(actions);
+        box.appendChild(card);
+      });
+    }
+
+    async function sendSuggestion(id, action, card) {
+      const res = await api("POST", "/api/v1/llm/suggestions/" + encodeURIComponent(id) + "/feedback", { action });
+      if (!res.ok) { setStatus((res.data && res.data.error) || "建议反馈失败"); return; }
+      card.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+      setStatus(action === "adopt" ? "已采纳 AI 建议" : "已忽略 AI 建议");
+    }
+
+    async function summarizeTicket() {
+      const call = activeCall || callId();
+      setStatus("正在生成 AI 摘要");
+      const res = await api("POST", "/api/v1/tickets/" + encodeURIComponent(call) + "/summary", {});
+      if (!res.ok) { setStatus((res.data && res.data.error) || "摘要失败"); return; }
+      renderSummary(res.data || {});
+      document.getElementById("ticket-summary").hidden = false;
+      setStatus(res.data && res.data.source === "llm" ? "AI 摘要已生成" : "AI 摘要已降级");
+    }
+
+    function renderSummary(data) {
+      const box = document.getElementById("ticket-summary");
+      box.textContent = "";
+      const title = document.createElement("h3");
+      title.textContent = "AI 工单摘要" + (data.model ? " · " + data.model : "");
+      box.appendChild(title);
+      const grid = document.createElement("div");
+      grid.className = "kb-tools";
+      [["分类", data.category], ["诉求", data.issue], ["已做动作", data.actions_done],
+       ["待跟进", data.follow_up], ["紧急度", data.urgency]].forEach(([k, v]) => {
+        const row = document.createElement("div");
+        row.className = "ticket-note";
+        row.textContent = k + "：" + (v || "");
+        grid.appendChild(row);
+      });
+      box.appendChild(grid);
+      const fill = document.createElement("button");
+      fill.type = "button";
+      fill.textContent = "回填草稿";
+      fill.addEventListener("click", () => fillSummary(data));
+      box.appendChild(fill);
+    }
+
+    async function fillSummary(data) {
+      const call = activeCall || callId();
+      const fields = [["issue", data.issue], ["summary", [data.category, data.issue, data.actions_done, data.follow_up, data.urgency].filter(Boolean).join("；")]];
+      for (const [key, value] of fields) {
+        if (!value) continue;
+        await api("POST", "/api/v1/tickets/" + encodeURIComponent(call) + "/fields", { field_key: key, value });
+      }
+      const ticket = await api("GET", "/api/v1/tickets/" + encodeURIComponent(call));
+      if (ticket.ok) renderTicket(ticket.data);
+      setStatus("AI 摘要已回填草稿");
+    }
+
+    async function kbSearch() {
+      const q = document.getElementById("kb-q").value.trim();
+      if (!q) return;
+      const res = await api("POST", "/api/v1/kb/search", { query: q, top_k: 5 });
+      const box = document.getElementById("kb-results");
+      box.textContent = "";
+      if (!res.ok) { setStatus((res.data && res.data.error) || "检索失败"); return; }
+      (res.data.hits || []).forEach((hit) => {
+        const row = document.createElement("div");
+        row.className = "kb-hit";
+        const b = document.createElement("b");
+        b.textContent = hit.title || hit.doc_id || "";
+        row.appendChild(b);
+        row.appendChild(document.createTextNode(hit.snippet || ""));
+        box.appendChild(row);
+      });
+      if (!(res.data.hits || []).length) box.textContent = "没有命中";
+    }
+
+    async function kbAdd() {
+      if (!isAdmin()) { setStatus("需要 admin 角色"); return; }
+      const body = {
+        doc_id: document.getElementById("kb-doc-id").value.trim(),
+        title: document.getElementById("kb-title").value.trim(),
+        category: document.getElementById("kb-category").value.trim(),
+        content: document.getElementById("kb-content").value.trim(),
+        tags: ["console"]
+      };
+      const res = await api("POST", "/api/v1/kb/docs", body);
+      setStatus(res.ok ? "知识文档已保存" : ((res.data && res.data.error) || "保存失败"));
+      if (res.ok) { document.getElementById("kb-content").value = ""; kbSearch(); }
     }
 
     document.getElementById("start").addEventListener("click", () => {
@@ -484,6 +684,8 @@
       kbStamp = "";
       paintKbTab(0);
       setStatus("正在连接");
+      loadMe();
+      refreshReady();
       loadRules();
       if (socket) { try { socket.close(); } catch (err) { /* 旧连接 */ } }
       listen(generation);
@@ -567,19 +769,24 @@
         const approve = document.createElement("button");
         approve.type = "button";
         approve.textContent = "审批生效";
-        approve.disabled = !(row.status === "replayed" && row.gate_passed);
+        approve.disabled = !isAdmin() || !(row.status === "replayed" && row.gate_passed);
         approve.addEventListener("click", () => actProposal(row.id, "approve"));
         const reject = document.createElement("button");
         reject.type = "button";
         reject.className = "ghost";
         reject.textContent = "拒绝";
-        reject.disabled = !(row.status === "draft" || row.status === "replayed");
+        reject.disabled = !isAdmin() || !(row.status === "draft" || row.status === "replayed");
         reject.addEventListener("click", () => actProposal(row.id, "reject"));
         const rollback = document.createElement("button");
         rollback.type = "button";
         rollback.className = "ghost";
         rollback.textContent = "回滚";
-        rollback.disabled = row.status !== "approved";
+        rollback.disabled = !isAdmin() || row.status !== "approved";
+        const replay = document.createElement("button");
+        replay.type = "button"; replay.className = "ghost"; replay.textContent = "回放";
+        replay.disabled = !isAdmin() || !(row.status === "draft" || row.status === "replayed");
+        replay.addEventListener("click", () => actProposal(row.id, "replay"));
+        bar.appendChild(replay);
         rollback.addEventListener("click", () => actProposal(row.id, "rollback"));
         bar.appendChild(approve);
         bar.appendChild(reject);
@@ -607,6 +814,9 @@
     document.getElementById("tab-kb").addEventListener("click", () => showTab("kb"));
     document.getElementById("tab-ticket").addEventListener("click", () => showTab("ticket"));
     document.getElementById("tab-evo").addEventListener("click", () => showTab("evo"));
+    document.getElementById("kb-search").addEventListener("click", kbSearch);
+    document.getElementById("kb-add").addEventListener("click", kbAdd);
+    document.getElementById("token").addEventListener("change", loadMe);
     document.getElementById("evo-gen").addEventListener("click", async () => {
       const word = document.getElementById("evo-word").value.trim();
       const body = word ? { sensitive_word: word, sensitive_level: "important", sensitive_group: "sensitive" } : {};
@@ -616,7 +826,11 @@
       if (res.ok) document.getElementById("evo-word").value = "";
       loadEvo();
     });
+    loadMe();
+    refreshReady();
+    setInterval(refreshReady, 5000);
     document.getElementById("add").addEventListener("click", async () => {
+      if (!isAdmin()) { setStatus("需要 admin 角色"); return; }
       const word = document.getElementById("word").value.trim();
       if (!word) return;
       const res = await fetch("/api/v1/rules", {

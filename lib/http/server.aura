@@ -257,6 +257,24 @@
                 (rules:upsert! *pool* (hash-ref req "tenant") word level group enabled)
                 (json-out 200 (shape-rows (intake:rules *pool* (hash-ref req "tenant")) "rules"))))))))
 
+(define (h-me req)
+  (json-out 200 (hash "tenant" (hash-ref req "tenant" "")
+                      "agent" (hash-ref req "agent" "")
+                      "role" (role-of req))))
+
+(define (h-llm-feedback req)
+  (let* ((raw (hash-ref (hash-ref req "params" (hash)) "id" ""))
+         (id (if (number? raw) raw (string->number (string-append raw ""))))
+         (obj (read-json req))
+         (action (if (hash? obj) (hash-ref obj "action" "") "")))
+    (if (or (not (number? id)) (<= id 0))
+        (json-out 400 (hash "error" "缺少 suggestion id"))
+        (let ((result (llm:feedback! *pool* (hash-ref req "tenant") id action)))
+          (if (= (car result) 200)
+              (begin (live:push! *pool* (hash-ref req "tenant") (hash-ref (cdr result) "call_id"))
+                     (json-out 200 (cdr result)))
+              (json-out (car result) (hash "error" (cdr result))))))))
+
 (define (h-page req)
   (html-out *page*))
 
@@ -282,9 +300,18 @@
                         "Cache-Control" "no-store")))
 
 (define (ws-token req)
-  (let ((header (bearer-token (hash-ref (hash-ref req "headers" (hash)) "authorization" "")))
-        (query (query-get (hash-ref req "query" "") "token")))
-    (if (string=? header "") query header)))
+  (let* ((header (bearer-token (hash-ref (hash-ref req "headers" (hash)) "authorization" "")))
+         (query (query-get (hash-ref req "query" "") "token"))
+         (proto (header-of req "sec-websocket-protocol"))
+         (sub (let loop ((parts (if (string? proto) (string-split proto ",") (list))))
+                (if (null? parts) ""
+                    (let ((p (string-trim (car parts))))
+                      (if (string-prefix? p "bearer.")
+                          (substring p 7 (string-length p))
+                          (loop (cdr parts))))))))
+    (cond ((not (string=? header "")) header)
+          ((not (string=? query "")) query)
+          (else sub))))
 
 (define (ws-auth req)
   (let ((entry (token-entry (ws-token req))))
@@ -327,8 +354,11 @@
     (if (and (string=? up "websocket")
              (or (string=? path "/live") (string=? path "/api/v1/live")))
         (begin
-          (ws:adopt! *ws* sock req (hash-ref req "unread" ""))
-          'taken)
+          (if (not (ws-auth req))
+              (begin (try (tcp-close sock) (catch (e) #f)) 'taken)
+              (begin
+                (ws:adopt! *ws* sock req (hash-ref req "unread" ""))
+                'taken)))
         #f)))
 
 (define (http:serve pool cfg)
@@ -363,6 +393,8 @@
       (webhook:route! server "/api/v1/healthz" (list "GET") (api-guard h-health) (hash "public" #t))
       (webhook:route! server "/api/v1/readyz" (list "GET") (api-guard h-readyz) (hash "public" #t))
       (webhook:route! server "/api/v1/metrics" (list "GET") h-metrics (hash "public" #t))
+      (webhook:route! server "/api/v1/me" (list "GET") (api-guard h-me))
+      (webhook:route! server "/api/v1/llm/suggestions/:id/feedback" (list "POST") (api-guard h-llm-feedback))
       (webhook:route! server "/api/v1/sessions" (list "POST") (api-guard-roles (list "agent" "admin") h-start))
       (webhook:route! server "/api/v1/sessions/:call_id" (list "GET") (api-guard h-snapshot))
       (webhook:route! server "/api/v1/sessions/:call_id/segments" (list "POST") (api-guard-roles (list "agent" "admin") h-segment))

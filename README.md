@@ -134,6 +134,24 @@ AURA_BIN=/path/to/aura AURA_PATH="$PWD/vendor" scripts/check-llm.sh
 
 真实 Key 只通过环境变量注入;离线 mock 覆盖成功、401、429、500、超时、无 Key 和 Key 零泄露。
 
+### 坐席工作台
+
+`web/console.html` 是零外部 CDN 的静态页。令牌只放在输入框和请求头里;WebSocket 通过子协议 `bearer.<token>` 认证,不写进 URL、浏览器历史或 console 日志。顶栏显示 WS 连接状态(断线指数退避重连)和 `/api/v1/readyz` 就绪状态。
+
+- 实时话术:LLM / 知识库 / 本地兜底三种来源的卡片,支持复制、采纳、忽略;采纳/忽略写 `llm_suggestions.feedback` 并刷新 live。
+- 工单:一键调用 `POST /api/v1/tickets/:call_id/summary`,展示五字段,可一键回填 `issue/summary` 草稿字段。
+- 知识库:在线 BM25+pgvector 混合检索;admin 可录入/删除文档。
+- 自演进:列表展示 improved/regressed/回放门禁;admin 可生成、回放、审批、拒绝、回滚;非 admin 控件禁用。
+- 角色来自 `GET /api/v1/me`(`tenant/agent/role`),后端仍二次校验 KB/evo/rules 的 admin 权限。
+
+自动化契约检查:
+
+```sh
+AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=... scripts/check-console.sh
+```
+
+`check-console.sh` 校验静态页/无外部资源/Token 不进 URL、JS 语法、healthz/readyz、`/me` 角色、KB 检索与 admin 录入、工单摘要、LLM 建议反馈、evo admin 权限,以及带 `Sec-WebSocket-Protocol: bearer.<token>` 的 101 握手。
+
 ### 可观测性与生产部署
 
 - `GET /api/v1/healthz`:进程在监听;`GET /api/v1/health` 保留兼容。

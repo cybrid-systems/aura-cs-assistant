@@ -180,6 +180,7 @@
        created_at_ms BIGINT NOT NULL,
        FOREIGN KEY (tenant_id, call_id) REFERENCES call_sessions (tenant_id, call_id))"
     "CREATE INDEX IF NOT EXISTS idx_llm_suggestions_call ON llm_suggestions (tenant_id, call_id, id)"
+    "ALTER TABLE llm_suggestions ADD COLUMN IF NOT EXISTS feedback TEXT NOT NULL DEFAULT ''"
     "CREATE INDEX IF NOT EXISTS idx_evo_proposals ON evo_proposals (tenant_id, id)"
     "DO $$ BEGIN IF to_regclass('public.kb_entries') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'kb_entries' AND column_name = 'tenant_id') THEN DROP TABLE kb_entries; END IF; END $$"
     "CREATE SEQUENCE IF NOT EXISTS kb_doc_seq"
