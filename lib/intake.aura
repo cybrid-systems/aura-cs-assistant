@@ -158,6 +158,35 @@
               (hash-set! view "suggestions" (llm:list-call c tenant call))
               view))))))
 
+(define (sess-row->hash row)
+  (hash "call_id" (list-ref row 0)
+        "agent_id" (list-ref row 1)
+        "state" (list-ref row 2)
+        "started_at_ms" (if (number? (list-ref row 3)) (list-ref row 3) 0)
+        "ended_at_ms" (if (number? (list-ref row 4)) (list-ref row 4) 0)
+        "last_text" (if (string? (list-ref row 5)) (list-ref row 5) "")
+        "alert_count" (if (number? (list-ref row 6)) (list-ref row 6) 0)))
+
+; 会话列表按租户由 RLS + 显式 tenant_id 双重限制；mine=1 再按 token 的 agent 过滤。
+(define (intake:sessions pool tenant state mine agent limit)
+  (let ((by-state (or (string=? state "active") (string=? state "closed"))))
+    (db:with pool
+      (lambda (c)
+        (db:all c
+          (string-append
+            "SELECT s.call_id, s.agent_id, s.state, s.started_at_ms, s.ended_at_ms,"
+            " (SELECT t.body FROM transcript_segments t WHERE t.tenant_id = s.tenant_id AND t.call_id = s.call_id ORDER BY t.segment_index DESC LIMIT 1),"
+            " (SELECT count(*) FROM alerts a WHERE a.tenant_id = s.tenant_id AND a.call_id = s.call_id)"
+            " FROM call_sessions s WHERE s.tenant_id = $1"
+            (if by-state " AND s.state = $2" "")
+            (if mine (if by-state " AND s.agent_id = $3" " AND s.agent_id = $2") "")
+            " ORDER BY (s.state = 'active') DESC, s.started_at_ms DESC LIMIT "
+            (number->string (as-int limit)))
+          (cond ((and mine by-state) (list tenant state agent))
+                (mine (list tenant agent))
+                (by-state (list tenant state))
+                (else (list tenant))))))))
+
 (define (intake:rules pool tenant)
   (db:with pool
     (lambda (c)

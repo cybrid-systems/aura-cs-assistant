@@ -29,7 +29,7 @@ trap cleanup EXIT
 for _ in $(seq 1 120); do curl -fsS "http://127.0.0.1:$PORT/api/v1/readyz" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "http://127.0.0.1:$PORT/api/v1/healthz" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/" > /tmp/console-page.html
-for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role; do
+for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer; do
   grep -q "id=\"$id\"" /tmp/console-page.html || { echo "FAIL: missing $id" >&2; exit 1; }
 done
 if grep -Eq '<script[^>]+src=|<link[^>]+href="https?://' /tmp/console-page.html; then echo "FAIL: external asset" >&2; exit 1; fi
@@ -55,13 +55,24 @@ doc='{"doc_id":"console-doc-1","title":"退款到账","category":"退款","conte
 [ "$(tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/kb/docs" -H 'Content-Type: application/json' -d "$doc" -o /dev/null -w '%{http_code}')" = 200 ]
 [ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/kb/docs" -H 'Content-Type: application/json' -d "$doc" -o /dev/null -w '%{http_code}')" = 403 ]
 [ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/kb/search" -H 'Content-Type: application/json' -d '{"query":"退款多久到账","top_k":3}' -o /dev/null -w '%{http_code}')" = 200 ]
+tok "$AGENT" "http://127.0.0.1:$PORT/api/v1/kb/docs/console-doc-1" | jq -e '.chunks | length >= 1' >/dev/null
+[ "$(tok "$AGENT" "http://127.0.0.1:$PORT/api/v1/kb/docs/console-doc-1" | jq -r .title)" = 退款到账 ]
 # session, suggestion, summary and feedback
 CALL="call-console-$(date +%s)"
-tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions" -H 'Content-Type: application/json' -d "{\"call_id\":\"$CALL\",\"agent_id\":\"agent-console\",\"started_at_ms\":1000}" >/dev/null
+tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions" -H 'Content-Type: application/json' -d "{\"call_id\":\"$CALL\",\"agent_id\":\"agent\",\"started_at_ms\":1000}" >/dev/null
 tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions/$CALL/segments" -H 'Content-Type: application/json' -d '{"segment_index":0,"speaker":"customer","text":"退款一直没到账，怎么办？","start_ms":1001,"end_ms":2500,"is_final":true}' >/dev/null
-SID=$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/sessions/$CALL" | jq -r '.suggestions[0].id // empty')
+SNAP=$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/sessions/$CALL")
+SID=$(printf '%s' "$SNAP" | jq -r '.suggestions[0].id // empty')
 [ -n "$SID" ]
+printf '%s' "$SNAP" | jq -e '.suggestions[0].refs | length >= 1' >/dev/null
+ACTIVE=$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/sessions?state=active&mine=1&limit=20")
+printf '%s' "$ACTIVE" | jq -e --arg c "$CALL" '[.sessions[].call_id] | index($c)' >/dev/null
+[ "$(tok "$AGENT" "http://127.0.0.1:$PORT/api/v1/sessions?state=active&limit=20" | jq -r '.sessions | length > 0')" = true ]
 [ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/llm/suggestions/$SID/feedback" -H 'Content-Type: application/json' -d '{"action":"adopt"}' -o /dev/null -w '%{http_code}')" = 200 ]
+EDIT=$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/llm/suggestions/$SID/feedback" -H 'Content-Type: application/json' -d '{"action":"edit","final_text":"先核对订单，再承诺 1-3 个工作日到账。"}')
+[ "$(printf '%s' "$EDIT" | jq -r .feedback)" = edit ]
+[ "$(printf '%s' "$EDIT" | jq -r .final_text)" = '先核对订单，再承诺 1-3 个工作日到账。' ]
+[ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/llm/suggestions/$SID/feedback" -H 'Content-Type: application/json' -d '{"action":"edit"}' -o /dev/null -w '%{http_code}')" = 400 ]
 [ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/tickets/$CALL/summary" -H 'Content-Type: application/json' -d '{}' -o /dev/null -w '%{http_code}')" = 200 ]
 # evo admin vs agent
 [ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/evo/proposals/generate" -H 'Content-Type: application/json' -d '{}' -o /dev/null -w '%{http_code}')" = 403 ]
@@ -79,5 +90,6 @@ s.sendall(req.encode())
 head=s.recv(4096).decode('latin1')
 s.close()
 assert head.startswith("HTTP/1.1 101"), head.split("\r\n")[0]
+assert ("Sec-WebSocket-Protocol: bearer." + token).lower() in head.lower(), head
 PY
 echo "console contract ok"

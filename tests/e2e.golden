@@ -17,6 +17,9 @@ kb-gen doc-1
 kb-save 200
 kb-chunks 1
 kb-tags 2
+kb-doc-get 200
+kb-doc-get-title 退款说明
+kb-doc-get-chunks 1
 kb-list 3
 kb-search 退款说明
 kb-both 1
@@ -24,10 +27,14 @@ kb-source 售后
 kb-noise 0
 kb-topk 1
 kb-dense-512 1
+sessions-active 1
+sessions-mine 0
+sessions-iso 0
 kb-partial 0
 kb-agent 0
 kb-ws 1
 kb-snap 1
+suggest-refs 1
 kb-sse 1
 kb-dedup 1
 kb-second 安装说明
@@ -44,8 +51,10 @@ kb-delete 200
 kb-gone 0
 kb-missing 404
 state closed
+sessions-closed 1
 unauth 401
 isolation 404
+kb-doc-iso 404
 ws-isolation 1
 ticket-start 200
 ticket-mid-phone 13800138000

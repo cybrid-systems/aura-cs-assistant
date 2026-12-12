@@ -15,6 +15,28 @@
              "SELECT speaker, body FROM transcript_segments WHERE tenant_id = $1 AND call_id = $2 AND is_final ORDER BY segment_index DESC LIMIT 8"
              (list tenant call))))))
 
+(define (chunk-refs chunks)
+  (map (lambda (c)
+         (hash "doc_id" (hash-ref c "doc_id" "")
+               "chunk_index" (hash-ref c "chunk_index" 0)
+               "title" (hash-ref c "title" "")
+               "score" (hash-ref c "score" 0)))
+       (if (pair? chunks) chunks (list))))
+
+(define (refs-of v)
+  (cond ((pair? v) v)
+        ((vector? v)
+         (let loop ((i 0) (acc (list)))
+           (if (>= i (vector-length v))
+               (reverse acc)
+               (loop (+ i 1) (cons (vector-ref v i) acc)))))
+        (else (list))))
+
+(define (parse-refs s)
+  (if (not (string? s))
+      (list)
+      (refs-of (try (json-parse s) (catch (e) (list))))))
+
 (define (llm:fallback-suggestion chunks)
   (let ((snippet (if (pair? chunks) (hash-ref (car chunks) "snippet" "") "")))
     (if (and (string? snippet) (> (string-length snippet) 0))
@@ -46,10 +68,12 @@
          (id (db:with-tenant-fixed pool tenant
                (lambda (c)
                  (db:value c
-                   "INSERT INTO llm_suggestions (tenant_id, call_id, segment_index, source, model, body, created_at_ms) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id"
-                   (list tenant call seg source model suggestion (as-int (current-time-ms))))))))
+                   "INSERT INTO llm_suggestions (tenant_id, call_id, segment_index, source, model, body, created_at_ms, kb_refs) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb) RETURNING id"
+                   (list tenant call seg source model suggestion (as-int (current-time-ms))
+                         (json-encode (json-array (chunk-refs chunks)))))))))
     (hash "id" id "segment_index" seg "text" suggestion "source" source
-          "model" model "degraded" degraded "status" (hash-ref r "status" 0))))
+          "model" model "degraded" degraded "status" (hash-ref r "status" 0)
+          "refs" (json-array (chunk-refs chunks)))))
 
 (define (llm:suggest! pool tenant call seg text)
   (let ((chunks (try (kb:search pool tenant text 3) (catch (e) (list))))
@@ -63,19 +87,31 @@
                "model" (list-ref r 2)
                "text" (list-ref r 3)
                "created_at_ms" (list-ref r 4)
-               "feedback" (list-ref r 5)))
+               "feedback" (list-ref r 5)
+               "refs" (json-array (parse-refs (list-ref r 6)))
+               "final_text" (if (string? (list-ref r 7)) (list-ref r 7) "")))
        (db:all c
-         "SELECT id, source, model, body, created_at_ms, feedback FROM llm_suggestions WHERE tenant_id = $1 AND call_id = $2 ORDER BY id DESC LIMIT 5"
+         "SELECT id, source, model, body, created_at_ms, feedback, kb_refs::text, final_text FROM llm_suggestions WHERE tenant_id = $1 AND call_id = $2 ORDER BY id DESC LIMIT 5"
          (list tenant call))))
 
-(define (llm:feedback! pool tenant id action)
-  (if (not (or (string=? action "adopt") (string=? action "dismiss")))
+(define (llm:feedback! pool tenant id action final-text)
+  (if (not (or (string=? action "adopt") (string=? action "edit") (string=? action "dismiss")))
       (cons 400 "invalid action")
-      (db:with pool
-        (lambda (c)
-          (let ((call (db:value c "SELECT call_id FROM llm_suggestions WHERE tenant_id=$1 AND id=$2" (list tenant id))))
-            (if (not (string? call))
-                (cons 404 "没有这条建议")
-                (begin
-                  (db:exec c "UPDATE llm_suggestions SET feedback=$3 WHERE tenant_id=$1 AND id=$2" (list tenant id action))
-                  (cons 200 (hash "id" id "call_id" call "feedback" action)))))))))
+      (if (and (string=? action "edit")
+               (or (not (string? final-text))
+                   (string=? (string-trim final-text) "")
+                   (> (string-length final-text) 4000)))
+          (cons 400 "edit 需要 final_text")
+          (db:with pool
+            (lambda (c)
+              (let ((call (db:value c "SELECT call_id FROM llm_suggestions WHERE tenant_id=$1 AND id=$2" (list tenant id))))
+                (if (not (string? call))
+                    (cons 404 "没有这条建议")
+                    (begin
+                      (db:exec c
+                        "UPDATE llm_suggestions SET feedback=$3, final_text=$4, feedback_at_ms=$5 WHERE tenant_id=$1 AND id=$2"
+                        (list tenant id action
+                              (if (string=? action "edit") (string-trim final-text) "")
+                              (as-int (current-time-ms))))
+                      (cons 200 (hash "id" id "call_id" call "feedback" action
+                                      "final_text" (if (string=? action "edit") (string-trim final-text) "")))))))))))
