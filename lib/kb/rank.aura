@@ -1,6 +1,7 @@
 ; BM25 与 RRF。稀疏路在进程里算，稠密路的名次由调用方传入。
 (require "lib/kb/text")
 (require "lib/util")
+(require "lib/metrics")
 
 (define kb:rrf-k 60)
 (define kb:vec-min 0.20)
@@ -131,19 +132,35 @@
 (define (blank-row key)
   (hash "key" key "bm25_score" 0 "vec_score" 0 "score" 0))
 
+(define *bad-hit-logged* #f)
+
+; 融合输入必须带 "key"（bm25-hit / vec-hit 都会写）。遇到异常 hit 时记指标并
+; 跳过，不让一次检索 500；首例写服务端日志便于定位 producer（#39）。
 (define (add-ranks! table keys hits field)
   (let loop ((hs hits) (rank 1) (ks keys))
     (if (null? hs)
         ks
         (let* ((hit (car hs))
-               (key (hash-ref hit "key"))
-               (known (hash-ref table key #f))
-               (row (if (hash? known) known (blank-row key))))
-          (copy-meta! row hit)
-          (hash-set! row field (hash-ref hit field 0))
-          (hash-set! row "score" (+ (hash-ref row "score" 0) (/ 1.0 (+ kb:rrf-k rank))))
-          (hash-set! table key row)
-          (loop (cdr hs) (+ rank 1) (if (hash? known) ks (cons key ks)))))))
+               (key (hash-ref hit "key" #f)))
+          (if (not (string? key))
+              (begin
+                (metrics:inc! "kb_bad_hit_total")
+                (if (not *bad-hit-logged*)
+                    (begin
+                      (set! *bad-hit-logged* #t)
+                      (display "kb: drop fused hit without key field=") (display field)
+                      (display " hit=")
+                      (display (try (json-encode hit) (catch (e) "<unencodable>")))
+                      (newline))
+                    #f)
+                (loop (cdr hs) (+ rank 1) ks))
+              (let* ((known (hash-ref table key #f))
+                     (row (if (hash? known) known (blank-row key))))
+                (copy-meta! row hit)
+                (hash-set! row field (hash-ref hit field 0))
+                (hash-set! row "score" (+ (hash-ref row "score" 0) (/ 1.0 (+ kb:rrf-k rank))))
+                (hash-set! table key row)
+                (loop (cdr hs) (+ rank 1) (if (hash? known) ks (cons key ks)))))))))
 
 (define (rows-of-keys table keys)
   (let loop ((ks keys) (acc (list)))

@@ -115,6 +115,7 @@
 
 (define (api-guard proc)
   (lambda (req)
+    (try
     (db:with-tenant (hash-ref req "tenant" "")
       (lambda ()
       (let* ((roles (route-roles req))
@@ -134,7 +135,13 @@
         (metrics:inc! (if (and (>= st 200) (< st 300)) "http_status_2xx_total"
                           (if (and (>= st 400) (< st 500)) "http_status_4xx_total" "http_status_5xx_total")))
         (metrics:observe! "http_request_duration_ms" (- (current-time-ms) t0))
-        resp)))))
+        resp)))
+     (catch (e)
+       ; webhook 层只回 "handler failed"，这里把真正抛出的位置/内容记到服务端日志。
+       (display "api-guard uncaught ") (display (method-of req))
+       (display " ") (display (path-of req)) (display ": ")
+       (display (if (string? e) e "<non-string>")) (newline)
+       (json-out 500 (hash "error" (if (string? e) e "internal")))))))
 
 (define (api-guard-roles roles proc)
   (api-guard (lambda (req)

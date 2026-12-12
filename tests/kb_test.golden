@@ -9,6 +9,10 @@ bm25-top refund
 bm25-order 1
 rrf-order b a c
 rrf-noise a
+dense-fuse r
+dense-both 1
+kb: drop fused hit without key field=vec_score hit={"title":"BAD","vec_score":0.9}
+bad-hit-skip a c
 embed-closer 1
 embed-gap 1
 embed-norm 1

@@ -291,9 +291,25 @@
 ; A swallowed error inside a transaction leaves the pooled connection in the
 ; failed state ("E"); the next statement on it fails with 25P02. Roll it back
 ; before any reuse.
+; 事务里的 best-effort 子步骤（派生数据、可选刷新）不能吞掉 SQL 错误后继续：
+; 事务已中止会让后续语句 25P02，提交也会变成回滚。用 savepoint 隔离，失败只回滚
+; 子步骤。
+(define (db:savepoint-try c name thunk)
+  (if (string=? (pg-status c) "T")
+      (begin
+        (db:exec c (string-append "SAVEPOINT " name) (list))
+        (let ((r (try (thunk)
+                      (catch (e)
+                        (try (db:exec c (string-append "ROLLBACK TO SAVEPOINT " name) (list))
+                             (catch (e2) #f))
+                        'failed))))
+          (try (db:exec c (string-append "RELEASE SAVEPOINT " name) (list)) (catch (e3) #f))
+          r))
+      (try (thunk) (catch (e) 'failed))))
+
 (define (db:ensure-clean! c)
   (if (string=? (pg-status c) "E")
-      (try (db:exec c "ROLLBACK") (catch (e) #f))
+      (try (db:exec c "ROLLBACK" (list)) (catch (e) #f))
       #f))
 
 (define (db:with-tenant-fixed pool tenant proc)

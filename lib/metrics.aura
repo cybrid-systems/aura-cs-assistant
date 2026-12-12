@@ -11,7 +11,7 @@
         "kb_search_duration_ms_sum" "kb_empty_total" "llm_success_total"
         "llm_failures_total" "llm_fallbacks_total" "evo_adopted_total"
         "evo_rolled_back_total" "rules_installs_total" "rules_version"
-        "kafka_consumed_total" "kafka_consume_errors_total" "kafka_duplicates_total" "hub_send_ok_total" "hub_send_fail_total" "ws_snapshot_ok_total" "ws_snapshot_fail_total"
+        "kafka_consumed_total" "kafka_consume_errors_total" "kafka_duplicates_total" "hub_send_ok_total" "hub_send_fail_total" "ws_snapshot_ok_total" "ws_snapshot_fail_total" "kb_bad_hit_total"
         "kafka_produced_total" "kafka_produce_errors_total" "kafka_ready"))
 
 (define *cells*

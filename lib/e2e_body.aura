@@ -4,6 +4,8 @@
 (require "lib/app")
 (require "lib/http/client")
 (require "lib/http/wsclient")
+(require "lib/db")
+(require "lib/kb/recommend")
 (require "lib/sim")
 (require "lib/util")
 
@@ -133,6 +135,41 @@
     (expect "kb-noise" (number->string (length (rows-of (cadr noise) "hits"))) "0"))
   (let ((one (demo "POST" "/api/v1/kb/search" (hash "query" "我想申请退款，钱什么时候退回？" "top_k" 1))))
     (expect "kb-topk" (number->string (length (rows-of (cadr one) "hits"))) "1"))
+  ; #39 稠密命中回归：写入 512 维（ONNX 引擎维度）chunk，验证维度过滤、key
+  ; 字段与 vec_score；local-hash 压测覆盖不到这条路径。
+  (let* ((vec (list->vector (let loop ((i 0) (acc (list)))
+                              (if (>= i 512)
+                                  (reverse acc)
+                                  (loop (+ i 1) (cons 0.05 acc))))))
+         (lit (string-append "[" (let loop ((i 0) (acc ""))
+                                   (if (>= i 512)
+                                       acc
+                                       (loop (+ i 1)
+                                             (if (string=? acc "")
+                                                 "0.05"
+                                                 (string-append acc ",0.05"))))) "]")))
+    (db:with-tenant "demo"
+      (lambda ()
+        (db:with (hash-ref app "pool")
+          (lambda (c)
+            (db:exec c "INSERT INTO kb_docs (tenant_id, doc_id, title, category, content, tags, updated_at_ms) VALUES ('demo','dense-512','稠密回归','测试','稠密向量命中回归','',1) ON CONFLICT (tenant_id, doc_id) DO UPDATE SET title = EXCLUDED.title" (list))
+            (db:exec c (string-append "INSERT INTO kb_chunks (tenant_id, doc_id, chunk_index, body, embedding) VALUES ('demo','dense-512',0,'稠密向量命中回归','" lit "'::vector) ON CONFLICT (tenant_id, doc_id, chunk_index) DO UPDATE SET embedding = EXCLUDED.embedding") (list))))))
+    (let ((hits (db:with-tenant "demo"
+                  (lambda ()
+                    (db:with (hash-ref app "pool")
+                      (lambda (c) (vector-hits c "demo" vec 3)))))))
+      (expect "kb-dense-512"
+              (if (and (pair? hits)
+                       (string=? (hash-ref (car hits) "key" "") "dense-512#0")
+                       (> (hash-ref (car hits) "vec_score" 0) 0.99))
+                  "1" "0")
+              "1")
+      ; 清掉回归数据，后面的隔离/删除用例仍按 3 篇文档计数。
+      (db:with-tenant "demo"
+        (lambda ()
+          (db:with (hash-ref app "pool")
+            (lambda (c)
+              (db:exec c "DELETE FROM kb_docs WHERE tenant_id = 'demo' AND doc_id = 'dense-512'" (list))))))))
   (demo "POST" "/api/v1/sessions" (hash "call_id" "call-kb-001" "agent_id" "agent-7" "started_at_ms" 8000))
   (demo "POST" "/api/v1/sessions/call-kb-001/segments"
         (hash "segment_index" 0 "speaker" "customer" "text" "我想问一下安装" "start_ms" 8000 "end_ms" 8200 "is_final" #f))
