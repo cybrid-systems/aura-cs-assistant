@@ -119,6 +119,64 @@ try {
     await page.screenshot({ path: path.join(ART, 'stage.png'), fullPage: true });
   });
 
+  await step('活规则：提案 → 影子回放 → 热生效 → 回滚', async () => {
+    const pol = await api('GET', '/api/v1/policy');
+    assert.equal(pol.status, 200);
+    const cur = pol.data.active.version;
+    let sx = pol.data.active.sexpr.replace(/\(version \d+\)/, `(version ${cur + 1})`);
+    sx = sx.replace('  )\n  (risk', '    ("围堵" important auto #t)\n  )\n  (risk');
+    const saved = await api('POST', '/api/v1/policy', { sexpr: sx, source: 'browser-e2e' });
+    assert.equal(saved.status, 200, JSON.stringify(saved.data));
+    const v = saved.data.version;
+    const replay = await api('POST', `/api/v1/policy/versions/${v}/replay`, {});
+    assert.equal(replay.status, 200);
+    assert.equal(replay.data.writes, 0);
+    const apply = await api('POST', `/api/v1/policy/versions/${v}/apply`, {});
+    assert.equal(apply.status, 200);
+    assert.ok(apply.data.latency_ms >= 0);
+    const now = Date.now();
+    const seg = await api('POST', `/api/v1/sessions/${CALL}/segments`, {
+      segment_index: 30, speaker: 'customer', text: '他们准备围堵门店',
+      start_ms: now, end_ms: now + 1000, is_final: true
+    });
+    assert.ok((seg.data.alerts || []).some((a) => a.word === '围堵'));
+    const roll = await api('POST', `/api/v1/policy/versions/${cur}/rollback`, {});
+    assert.equal(roll.status, 200);
+    const seg2 = await api('POST', `/api/v1/sessions/${CALL}/segments`, {
+      segment_index: 31, speaker: 'customer', text: '继续围堵',
+      start_ms: now + 2000, end_ms: now + 3000, is_final: true
+    });
+    assert.ok(!(seg2.data.alerts || []).some((a) => a.word === '围堵'));
+    await page.click('#open-drawer');
+    await page.click('#drawer-nav button[data-view="compare"]');
+    await page.waitForSelector('#compare-policy table');
+    await page.screenshot({ path: path.join(ART, 'policy.png'), fullPage: true });
+    await page.click('#close-drawer');
+  });
+
+  await step('同会话连发 3 句只保留最新 AI 建议', async () => {
+    const call = 'call-debounce-' + Date.now();
+    await api('POST', '/api/v1/sessions', { call_id: call, agent_id: 'agent', started_at_ms: Date.now() });
+    const base = Date.now();
+    for (let i = 0; i < 3; i += 1) {
+      await api('POST', `/api/v1/sessions/${call}/segments`, {
+        segment_index: i, speaker: 'customer', text: `第 ${i} 句：退款安装投诉`,
+        start_ms: base + i * 1000, end_ms: base + i * 1000 + 800, is_final: true
+      });
+    }
+    let last = -1;
+    for (let i = 0; i < 50; i += 1) {
+      const snap = await api('GET', `/api/v1/sessions/${call}`);
+      const sugs = snap.data.suggestions || [];
+      last = sugs.length ? sugs[0].segment_index : -1;
+      if (last === 2) break;
+      await page.waitForTimeout(200);
+    }
+    assert.equal(last, 2, 'latest suggestion should be segment 2');
+    const snap = await api('GET', `/api/v1/sessions/${call}`);
+    assert.equal((snap.data.suggestions || []).filter((x) => x.segment_index === 1).length, 0);
+  });
+
   await step('主管台：风险事件、提示、升级与质检', async () => {
     await api('POST', '/api/v1/risk/rules', {
       rule_key: 'agent_timeout', kind: 'agent_timeout', threshold: 0, level: 'important', enabled: true
