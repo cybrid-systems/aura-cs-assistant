@@ -108,6 +108,28 @@
     5))
 (show "rrf-noise" (keys-of noisy))
 
+; #39 稠密路融合：两路都命中的 key 必须保留，vec 侧独有 key 也要进结果。
+(define dense
+  (kb:fuse
+    (list (hash "key" "r" "bm25_score" 3 "title" "R" "snippet" "s" "doc_id" "r" "chunk_index" 0))
+    (list (hash "key" "r" "vec_score" 0.9 "title" "R" "snippet" "s" "doc_id" "r" "chunk_index" 0)
+          (hash "key" "d" "vec_score" 0.7 "title" "D" "snippet" "s" "doc_id" "d" "chunk_index" 1))
+    5))
+(show "dense-fuse" (keys-of dense))
+(show "dense-both"
+      (if (and (= 0.9 (hash-ref (car dense) "vec_score" 0))
+               (> (hash-ref (car dense) "bm25_score" 0) 0))
+          "1" "0"))
+
+; #39 防御：缺 key 的 hit 只跳过并计数，不能让整次检索 500。
+(define bad
+  (kb:fuse
+    (list (hash "key" "a" "bm25_score" 2 "title" "A"))
+    (list (hash "vec_score" 0.9 "title" "BAD")
+          (hash "key" "c" "vec_score" 0.5 "title" "C"))
+    5))
+(show "bad-hit-skip" (keys-of bad))
+
 (define qv (embed:text "我想申请退款，钱什么时候退回"))
 (define refund-v (embed:text "客户申请退款后，订单款项会原路退回。"))
 (define install-v (embed:text "预约安装师傅上门安装空调。"))

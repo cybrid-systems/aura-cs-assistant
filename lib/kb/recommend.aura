@@ -78,7 +78,7 @@
       (list)
       (map vec-hit
            (db:all c
-             "WITH matched AS MATERIALIZED (SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category, c.embedding FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id WHERE c.tenant_id = $1 AND vector_dims(c.embedding) = $4) SELECT doc_id, chunk_index, body, title, category, (embedding <=> $2) FROM matched ORDER BY embedding <=> $2 LIMIT $3"
+             "SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category, (c.embedding <=> $2) FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id WHERE c.tenant_id = $1 AND vector_dims(c.embedding) = $4 ORDER BY c.embedding <=> $2 LIMIT $3"
              (list tenant vec top-k (vector-length vec))))))
 
 (define (public-hit hit)

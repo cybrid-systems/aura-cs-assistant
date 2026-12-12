@@ -23,6 +23,7 @@ kb-both 1
 kb-source 售后
 kb-noise 0
 kb-topk 1
+kb-dense-512 1
 kb-partial 0
 kb-agent 0
 kb-ws 1

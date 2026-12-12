@@ -85,8 +85,10 @@
                              "state" (list-ref row 1)
                              "started_at_ms" (list-ref row 2)))))))
         ; 工单草稿是派生数据：refresh 失败不能连同一条事务一起把会话插入回滚，
-        ; 也不该把已中止的事务留给连接池（25P02）。
-        (try (ticket:refresh! c tenant call) (catch (e) #f))
+        ; 也不该把已中止的事务留给连接池（25P02）。db:with 已按租户上下文开了
+        ; 事务，这里用 savepoint 隔离。
+        (db:savepoint-try c "ticket_refresh"
+                          (lambda () (ticket:refresh! c tenant call)))
         row))))
 
 (define (intake:end pool tenant call ended)
@@ -122,7 +124,10 @@
                                         (save-alerts c tenant call seg speaker end-ms
                                                      (intake:hits tenant text))
                                         (list))))
-                        (if final? (try (ticket:refresh! c tenant call) (catch (e) #f)) #f)
+                        (if final?
+                            (db:savepoint-try c "ticket_refresh"
+                                              (lambda () (ticket:refresh! c tenant call)))
+                            #f)
                         (hash "status" "stored" "alerts" (json-array alerts))))))))))))
 
 (define (intake:live pool tenant call after-seg after-alert)
