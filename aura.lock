@@ -1,6 +1,13 @@
 version = 1
 
 [[package]]
+name = "aura-kafka"
+version = "0.3.0"
+source = "path+vendor/aura-kafka"
+tree-hash = "sha256:1963853bf76afbbae9c0e823c90622e4811d6bd89a3e493af6a8bc1677ce1f13"
+capabilities = ["network", "ffi"]
+
+[[package]]
 name = "aura-onnx"
 version = "0.1.0"
 source = "git+https://github.com/cybrid-systems/aura-onnx"

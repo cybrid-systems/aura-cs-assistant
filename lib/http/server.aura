@@ -18,6 +18,7 @@
 (require "lib/llm")
 (require "lib/kb/embed")
 (require "lib/metrics")
+(require "lib/kafka/boot")
 
 (define *pool* #f)
 (define *page* "")
@@ -289,8 +290,9 @@
   (let* ((pg (db:ready? *pool*))
          (onnx (embed:ready?))
          (listen (live:listener-ready?))
-         (checks (hash "pg" pg "migrations" pg "onnx" onnx "listen" listen))
-         (ok (and pg onnx listen)))
+         (kafka (kafka-boot:ready?))
+         (checks (hash "pg" pg "migrations" pg "onnx" onnx "listen" listen "kafka" kafka))
+         (ok (and pg onnx listen kafka)))
     (json-out (if ok 200 503) (hash "ok" ok "checks" checks))))
 
 (define (h-metrics req)

@@ -1,0 +1,10 @@
+; Lightweight domain-event facade. The default build has no Kafka package in
+; its import graph; a handler is installed only when the optional Kafka module
+; is enabled. Callers never put Token/key material in payloads.
+(define *event-handler* #f)
+(define (event:set-handler! proc) (set! *event-handler* proc) proc)
+(define (event:clear-handler!) (set! *event-handler* #f) #t)
+(define (event:emit! event-type tenant call payload)
+  (if (procedure? *event-handler*)
+      (try (*event-handler* event-type tenant call payload) (catch (e) #f))
+      #f))

@@ -1,0 +1,25 @@
+; Optional real-broker smoke; requires AURA_KAFKA_EXT + librdkafka. Run only
+; when CS_KAFKA_SMOKE=1 and CS_KAFKA_BROKERS is a real bootstrap.
+(require "std/string" all:)
+(require "aura-kafka/kafka" all:)
+(require "lib/util")
+(define (main)
+  (let* ((brokers (env-str "CS_KAFKA_BROKERS" ""))
+         (topic (env-str "CS_KAFKA_TRANSCRIPT_TOPIC" "cs.transcripts"))
+         (group (string-append "cs-smoke-" (number->string (current-time-ms))))
+         (p (kafka:producer (list (cons "bootstrap.servers" brokers))))
+         (value (json-encode (hash "tenant_id" "smoke" "call_id" "call-smoke"
+                                   "segment_index" 0 "speaker" "customer"
+                                   "text" "smoke" "is_final" #t))))
+    (kafka:send p topic #f value)
+    (kafka:flush p 5000)
+    (let* ((c (kafka:consumer (list (cons "bootstrap.servers" brokers)
+                                    (cons "group.id" group)
+                                    (cons "auto.offset.reset" "latest"))
+                              (list topic)))
+           (msgs (kafka:poll c 10 10000)))
+      (kafka:close c)
+      (kafka:close p)
+      (display "kafka-real-smoke messages=") (display (length msgs)) (newline)
+      #t)))
+(main)

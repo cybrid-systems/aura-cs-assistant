@@ -152,6 +152,24 @@ AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=.
 
 `check-console.sh` 校验静态页/无外部资源/Token 不进 URL、JS 语法、healthz/readyz、`/me` 角色、KB 检索与 admin 录入、工单摘要、LLM 建议反馈、evo admin 权限,以及带 `Sec-WebSocket-Protocol: bearer.<token>` 的 101 握手。
 
+### 可选 Kafka 事件总线
+
+Kafka 默认完全关闭:未设置 `CS_KAFKA_BROKERS` 时不加载原生客户端,现有 HTTP + PG19 路径和全部离线测试不受影响。配置后:
+
+```sh
+export CS_KAFKA_BROKERS=127.0.0.1:9092
+export CS_KAFKA_TRANSCRIPT_TOPIC=cs.transcripts
+export CS_KAFKA_EVENTS_TOPIC=cs.events
+export CS_KAFKA_GROUP=cs-assistant
+export CS_KAFKA_CLIENT_ID=cs-assistant
+export AURA_KAFKA_EXT="$PWD/vendor/aura-kafka/native/libaura_kafka_ext.so"
+```
+
+- 转写 topic 的消息是 JSON:`tenant_id`、`call_id`、`segment_index`、`speaker`、`text`、`start_ms`、`end_ms`、`is_final`。consumer 按 `tenant_id` 隔离,复用 `lib/intake` 的 `(tenant_id, call_id, segment_index)` 唯一约束做幂等;stored 后触发 KB/LLM/WS 推送,重复消息只计 duplicate。
+- 领域事件 topic 发布 `event_type`、`tenant_id`、`call_id`、`ts_ms`、`payload`;覆盖 `alert.hit`、`ticket.confirmed`、`evo.approved`、`evo.rolled_back`。事件不含 Token/密钥。
+- Kafka 失败只记结构化告警并递增 `kafka_*` 指标,不阻断 HTTP/WS。启用时 `/api/v1/readyz` 的 `checks.kafka` 参与 200/503;`/metrics` 有 consumed/duplicates/produced/errors/ready。
+- 离线门禁:`scripts/check-kafka.sh`(测试用 `CS_KAFKA_MOCK=1` 的 sink,不启 native);真实 broker 冒烟设置 `CS_KAFKA_SMOKE=1` 和 `CS_KAFKA_BROKERS`。依赖和原生库由 `vendor/aura-kafka` 提供,默认不加载。
+
 ### 可观测性与生产部署
 
 - `GET /api/v1/healthz`:进程在监听;`GET /api/v1/health` 保留兼容。

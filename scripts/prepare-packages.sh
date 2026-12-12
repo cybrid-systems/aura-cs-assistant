@@ -8,6 +8,8 @@ OUT="$ROOT/.local-packages"
 rm -rf "$OUT"
 mkdir -p "$OUT/catalog" "$OUT/index"
 
+test -d "$ROOT/vendor/aura-kafka" || { echo "missing vendor/aura-kafka" >&2; exit 1; }
+
 python3 - "$ROOT" "$OUT" <<'PY'
 import pathlib, shutil, sys
 root = pathlib.Path(sys.argv[1]); out = pathlib.Path(sys.argv[2])
