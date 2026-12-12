@@ -62,7 +62,20 @@
                "source" (list-ref r 1)
                "model" (list-ref r 2)
                "text" (list-ref r 3)
-               "created_at_ms" (list-ref r 4)))
+               "created_at_ms" (list-ref r 4)
+               "feedback" (list-ref r 5)))
        (db:all c
-         "SELECT id, source, model, body, created_at_ms FROM llm_suggestions WHERE tenant_id = $1 AND call_id = $2 ORDER BY id DESC LIMIT 5"
+         "SELECT id, source, model, body, created_at_ms, feedback FROM llm_suggestions WHERE tenant_id = $1 AND call_id = $2 ORDER BY id DESC LIMIT 5"
          (list tenant call))))
+
+(define (llm:feedback! pool tenant id action)
+  (if (not (or (string=? action "adopt") (string=? action "dismiss")))
+      (cons 400 "invalid action")
+      (db:with pool
+        (lambda (c)
+          (let ((call (db:value c "SELECT call_id FROM llm_suggestions WHERE tenant_id=$1 AND id=$2" (list tenant id))))
+            (if (not (string? call))
+                (cons 404 "没有这条建议")
+                (begin
+                  (db:exec c "UPDATE llm_suggestions SET feedback=$3 WHERE tenant_id=$1 AND id=$2" (list tenant id action))
+                  (cons 200 (hash "id" id "call_id" call "feedback" action)))))))))

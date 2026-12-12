@@ -9,7 +9,7 @@
 (require "lib/log")
 
 (define llm-default-base "https://api.deepseek.com/v1")
-(define llm-default-model "deepseek-v4.1-flash")
+(define llm-default-model "deepseek-flash")
 
 (define (llm:key)
   (let ((k (env-str "LLM_API_KEY" "")))
@@ -20,7 +20,8 @@
         "base" (env-str "LLM_BASE_URL" llm-default-base)
         "model" (env-str "LLM_MODEL" llm-default-model)
         "timeout_ms" (env-num "LLM_TIMEOUT_MS" 12000)
-        "temperature" 0.2))
+        "max_tokens" (env-num "LLM_MAX_TOKENS" 512)
+        "temperature" (env-num "LLM_TEMPERATURE" 0.2)))
 
 (define (llm:available?)
   (> (string-length (llm:key)) 0))
@@ -45,6 +46,37 @@
         ((vector? v) (vector->list v))
         (else (list))))
 
+(define (llm:last-index s ch)
+  (let loop ((i 0) (last -1))
+    (if (>= i (string-length s))
+        last
+        (loop (+ i 1) (if (= (string-ref s i) ch) i last)))))
+
+(define (llm:strip-fence text)
+  (let* ((s (llm:trim (if (string? text) text "")))
+         (n (string-length s))
+         (start (if (and (>= n 3) (string=? (substring s 0 3) "```"))
+                    (let ((nl (string-index s "\n" 0)))
+                      (if (>= nl 0) (+ nl 1) 3))
+                    0))
+         (end (if (and (>= n 3) (string=? (substring s (- n 3) 3) "```"))
+                  (- n 3)
+                  n)))
+    (if (<= start end) (substring s start end) s)))
+
+; Extract the first JSON object/array from model text, tolerating Markdown
+; fences and prose around it. Returns the original trimmed text if no braces.
+(define (llm:json-text text)
+  (let* ((s (llm:strip-fence text))
+         (start (let ((a (string-index s "{" 0)) (b (string-index s "[" 0)))
+                  (cond ((and (>= a 0) (>= b 0)) (min a b))
+                        ((>= a 0) a) ((>= b 0) b) (else -1))))
+         (last (llm:last-index s #\})))
+    (if (< start 0)
+        s
+        (let ((end (max last (llm:last-index s #\]))))
+          (if (> end start) (substring s start (+ end 1)) s)))))
+
 (define (llm:parse-choice raw)
   (let ((v (try (json-parse (hash-ref raw "body" "")) (catch (e) #f))))
     (if (not (hash? v))
@@ -58,6 +90,53 @@
                       (hash-ref msg "content" #f)
                       #f))))))))
 
+(define (llm:status raw)
+  (if (and (hash? raw) (number? (hash-ref raw "status" 0))) (hash-ref raw "status" 0) 0))
+
+(define (llm:http-once body headers timeout)
+  (try (http-request "POST" (llm:url (hash-ref (llm:config) "base"))
+                     body headers timeout 'response)
+       (catch (e) (string-append "http-request: " (if (string? e) e "")))))
+
+(define (llm:transient? raw)
+  (if (string? raw)
+      #t
+      (let ((st (llm:status raw)))
+        (or (= st 429) (>= st 500) (< st 200)))))
+
+(define (llm:reason raw)
+  (if (string? raw)
+      (if (string-contains? raw "timeout") "timeout" "transport_error")
+      (let ((st (llm:status raw)))
+        (cond ((and (>= st 200) (< st 300)) "ok")
+              ((and (>= st 400) (< st 500)) "http_4xx")
+              ((>= st 500) "http_5xx")
+              (else "transport_error")))))
+
+(define (llm:finish raw model start)
+  (let* ((status (llm:status raw))
+         (reason (llm:reason raw))
+         (text (if (hash? raw) (llm:parse-choice raw) #f))
+         (ok (and (string=? reason "ok") (string? text) (> (string-length text) 0))))
+    (if ok
+        (begin
+          (metrics:inc! "llm_success_total")
+          (hash "ok" #t "fallback" #f "status" status "reason" "ok"
+                "error" "" "model" model "text" text
+                "ms" (- (current-time-ms) start)))
+        (let ((why (cond ((not (string=? reason "ok")) reason)
+                         ((not (string? text)) "parse_error")
+                         (else "parse_error"))))
+          (metrics:inc! "llm_failures_total")
+          (metrics:inc! "llm_fallbacks_total")
+          (log:json! "warn" "llm_fallback"
+                     (hash "provider" (hash-ref (llm:config) "provider")
+                           "model" model "status" status "reason" why))
+          (hash "ok" #f "fallback" #t "status" status "reason" why
+                "error" (if (string? raw) (llm:preview raw)
+                            (llm:preview (hash-ref raw "body" "")))
+                "model" model "text" "" "ms" (- (current-time-ms) start))))))
+
 (define (llm:chat messages opts)
   (let* ((cfg (llm:config))
          (key (llm:key))
@@ -65,44 +144,32 @@
          (timeout (hash-ref opts "timeout_ms" (hash-ref cfg "timeout_ms")))
          (start (current-time-ms)))
     (if (= (string-length key) 0)
-        (begin (metrics:inc! "llm_fallbacks_total")
-               (log:json! "warn" "llm_fallback" (hash "provider" (hash-ref cfg "provider") "model" model "status" 0 "reason" "no-key"))
-               (hash "ok" #f "fallback" #t "status" 0 "error" "no-key"
-                     "model" model "text" "" "ms" 0))
-        (let* ((body (json-encode
+        (begin
+          (metrics:inc! "llm_fallbacks_total")
+          (log:json! "warn" "llm_fallback" (hash "provider" (hash-ref cfg "provider") "model" model "status" 0 "reason" "no_key"))
+          (hash "ok" #f "fallback" #t "status" 0 "reason" "no_key"
+                "error" "no-key" "model" model "text" "" "ms" 0))
+        (let* ((max-tokens (hash-ref opts "max_tokens" (hash-ref cfg "max_tokens")))
+               (temp (hash-ref opts "temperature" (hash-ref cfg "temperature")))
+               (body (json-encode
                        (hash "model" model
                              "messages" (json-array messages)
-                             "temperature" (hash-ref cfg "temperature")
-                             "max_tokens" (hash-ref opts "max_tokens" 512))))
+                             "temperature" temp
+                             "max_tokens" max-tokens)))
                (headers (hash "Authorization" (string-append "Bearer " key)
                               "Content-Type" "application/json"
                               "Accept" "application/json"))
-               (raw (try (http-request "POST" (llm:url (hash-ref cfg "base"))
-                                       body headers (llm:timeout-sec timeout) 'response)
-                         (catch (e) (string-append "http-request: " (if (string? e) e ""))))))
-          (if (string? raw)
-              (begin (metrics:inc! "llm_failures_total")
-                     (metrics:inc! "llm_fallbacks_total")
-                     (log:json! "warn" "llm_fallback" (hash "provider" (hash-ref cfg "provider") "model" model "status" 0 "reason" "transport"))
-                     (hash "ok" #f "fallback" #t "status" 0 "error" (llm:preview raw)
-                           "model" model "text" "" "ms" (- (current-time-ms) start)))
-              (let ((status (if (number? (hash-ref raw "status" 0)) (hash-ref raw "status" 0) 0))
-                    (text (llm:parse-choice raw)))
-                (if (or (< status 200) (>= status 300) (not (string? text)))
-                    (begin (metrics:inc! "llm_failures_total")
-                           (metrics:inc! "llm_fallbacks_total")
-                           (log:json! "warn" "llm_fallback" (hash "provider" (hash-ref cfg "provider") "model" model "status" status "reason" "upstream"))
-                           (hash "ok" #f "fallback" #t "status" status
-                                 "error" (if (string? text) "bad-response"
-                                             (llm:preview (hash-ref raw "body" "")))
-                                 "model" model "text" "" "ms" (- (current-time-ms) start)))
-                    (begin (metrics:inc! "llm_success_total")
-                           (hash "ok" #t "fallback" #f "status" status "error" ""
-                                 "model" model "text" text "ms" (- (current-time-ms) start))))))))))
+               (raw (llm:http-once body headers (llm:timeout-sec timeout))))
+          (if (llm:transient? raw)
+              (begin
+                (fiber:sleep 250)
+                (llm:finish (llm:http-once body headers (llm:timeout-sec timeout))
+                            model start))
+              (llm:finish raw model start))))))
 
 (define (llm:complete system user . opts)
   (let* ((cfg (llm:config))
-         (max-tokens (if (pair? opts) (car opts) 512))
+         (max-tokens (if (pair? opts) (car opts) (hash-ref cfg "max_tokens")))
          (messages (list (hash "role" "system" "content" system)
                          (hash "role" "user" "content" user))))
     (llm:chat messages (hash "max_tokens" max-tokens "model" (hash-ref cfg "model")))))

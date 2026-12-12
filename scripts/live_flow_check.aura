@@ -1,0 +1,126 @@
+; Real DeepSeek end-to-end check. BENCH_TOKEN is a synthetic API token; the
+; DeepSeek key stays only in the server environment and is never printed.
+(require "std/string" all:)
+(require "std/list" all:)
+(require "lib/util")
+(require "lib/http/wsclient")
+
+(define port (env-num "LIVE_PORT" 18140))
+(define token (env-str "BENCH_TOKEN" "bench-token"))
+(define base (string-append "http://127.0.0.1:" (number->string port)))
+
+(define (http method path obj)
+  (let* ((body (if (hash? obj) (json-encode obj) ""))
+         (raw (http-request method (string-append base path) body
+                            (hash "Authorization" (string-append "Bearer " token)
+                                  "Content-Type" "application/json" "Accept" "application/json")
+                            60 'response))
+         (status (if (hash? raw) (hash-ref raw "status" 0) 0))
+         (text (if (hash? raw) (hash-ref raw "body" "") "")))
+    (list status text (if (and (string? text) (> (string-length text) 0))
+                          (try (json-parse text) (catch (e) #f)) #f))))
+
+(define (first-suggestion view)
+  (let ((xs (if (hash? view) (hash-ref view "suggestions" (list)) (list))))
+    (if (pair? xs)
+        (let ((x (car xs)) (t (hash-ref (car xs) "text" "")))
+          (hash "source" (hash-ref x "source" "")
+                "text" (substring t 0 (min 200 (string-length t)))))
+        (hash "source" "" "text" ""))))
+
+(define (wait-suggestion ws)
+  (let loop ((n 0) (last (hash)))
+    (if (or (>= n 40) (not ws))
+        last
+        (let ((m (ws:client-recv ws 2000)))
+          (if (not (string? m))
+              (loop (+ n 1) last)
+              (let ((v (try (json-parse m) (catch (e) #f))))
+                (if (and (hash? v) (pair? (hash-ref v "suggestions" (list))))
+                    v
+                    (loop (+ n 1) (if (hash? v) v last)))))))))
+
+(define (main)
+  (let ((docs (list
+                (hash "doc_id" "live-refund" "title" "退款到账时间" "category" "退款"
+                      "content" "退款审核通过后原路退回，银行卡通常1-3个工作日到账。" "tags" (json-array (list "退款")))
+                (hash "doc_id" "live-ship" "title" "物流跟踪" "category" "发货"
+                      "content" "发货后可在订单详情查看快递单号和物流轨迹。" "tags" (json-array (list "物流")))
+                (hash "doc_id" "live-fault" "title" "空调不制冷" "category" "故障"
+                      "content" "空调不制冷先检查模式和温度设置，再清洗滤网。" "tags" (json-array (list "空调"))))))
+    (for-each (lambda (d) (http "POST" "/api/v1/kb/docs" d)) docs)
+    (let* ((call (string-append "call-live-" (number->string (current-time-ms))))
+           (t0 (current-time-ms))
+           (ws (ws:client-open "127.0.0.1" port (string-append "/api/v1/live?call_id=" call) token))
+           (start (http "POST" "/api/v1/sessions"
+                        (hash "call_id" call "agent_id" "agent-live" "started_at_ms" t0)))
+           (seg-t0 (current-time-ms))
+           (seg (http "POST" (string-append "/api/v1/sessions/" call "/segments")
+                      (hash "segment_index" 0 "speaker" "customer"
+                            "text" "我买的空调不制冷，退款也一直没到账，怎么办？"
+                            "start_ms" 1 "end_ms" 2500 "is_final" #t))))
+      (let* ((suggestion (wait-suggestion ws))
+             (seg-done (current-time-ms)))
+        (if ws (ws:client-close ws) #f)
+        (let* ((sum-t0 (current-time-ms))
+               (summary (http "POST" (string-append "/api/v1/tickets/" call "/summary") (hash)))
+               (sum-ms (- (current-time-ms) sum-t0))
+               (ecall (string-append "call-evo-live-" (number->string (current-time-ms))))
+               (_ (http "POST" "/api/v1/sessions" (hash "call_id" ecall "agent_id" "agent-live" "started_at_ms" 300000)))
+               (_2 (http "POST" (string-append "/api/v1/sessions/" ecall "/segments")
+                         (hash "segment_index" 0 "speaker" "customer"
+                               "text" "我姓周，手机号是13911112222，订单号是OD202612120001，型号是KF-72LW，地址在杭州市西湖区文三路8号。你们再不退款，我就找媒体爆料，把这件事曝光到网上。"
+                               "start_ms" 300001 "end_ms" 303000 "is_final" #t)))
+               (_3 (http "POST" (string-append "/api/v1/sessions/" ecall "/end") (hash "ended_at_ms" 304000)))
+               (_4 (http "POST" (string-append "/api/v1/tickets/" ecall "/fields")
+                         (hash "field_key" "issue" "value" "制冷故障")))
+               (_5 (http "POST" (string-append "/api/v1/tickets/" ecall "/confirm") (hash)))
+               (gen (http "POST" "/api/v1/evo/proposals/generate" (hash)))
+               (gen-body (if (pair? gen) (list-ref gen 2) #f))
+               (props (if (hash? gen-body) (hash-ref gen-body "proposals" (list)) (list)))
+               (picked (let loop ((xs props) (first #f) (last #f))
+                         (if (null? xs)
+                             (if last last first)
+                             (let* ((p (car xs))
+                                    (id (hash-ref p "id" #f))
+                                    (r (if id (http "POST" (string-append "/api/v1/evo/proposals/" (number->string id) "/replay") (hash)) (list 0 "" #f)))
+                                    (b (if (pair? r) (list-ref r 2) #f))
+                                    (pass (and (hash? b) (hash-ref b "gate_passed" #f))))
+                               (loop (cdr xs)
+                                     (if first first (hash "id" id "p" p "replay" r))
+                                     (if pass (hash "id" id "p" p "replay" r) last))))))
+               (pid (if (hash? picked) (hash-ref picked "id" #f) #f))
+               (rep (if (hash? picked) (hash-ref picked "replay" (list 0 "" #f)) (list 0 "" #f)))
+               (app (if pid (http "POST" (string-append "/api/v1/evo/proposals/" (number->string pid) "/approve") (hash)) (list 0 "" #f)))
+               (rb (if pid (http "POST" (string-append "/api/v1/evo/proposals/" (number->string pid) "/rollback") (hash)) (list 0 "" #f)))
+               (sum-body (if (pair? summary) (list-ref summary 2) #f))
+               (rep-body (if (pair? rep) (list-ref rep 2) #f)))
+          (display (json-encode
+                     (hash "call" call
+                           "suggestion_ms" (- seg-done seg-t0)
+                           "suggestion" (first-suggestion suggestion)
+                           "summary_ms" sum-ms
+                           "summary_status" (if (pair? summary) (car summary) 0)
+                           "summary_fields" (if (hash? sum-body)
+                                                (hash "category" (hash-ref sum-body "category" "")
+                                                      "issue" (hash-ref sum-body "issue" "")
+                                                      "urgency" (hash-ref sum-body "urgency" "")
+                                                      "source" (hash-ref sum-body "source" ""))
+                                                (hash))
+                           "evo_status" (if (pair? gen) (car gen) 0)
+                           "evo_sample_status" (if (pair? _5) (car _5) 0)
+                           "evo_proposals" (length props)
+                           "evo_id" pid
+                           "evo_word" (if (hash? picked) (hash-ref (hash-ref picked "p") "pattern" (hash-ref (hash-ref picked "p") "word" "")) "")
+                           "replay" (if (hash? rep-body)
+                                        (hash "status" (car rep)
+                                              "gate_passed" (hash-ref rep-body "gate_passed" #f)
+                                              "improved" (hash-ref rep-body "improved" 0)
+                                              "regressed" (hash-ref rep-body "regressed" 0))
+                                        (hash))
+                           "approve_status" (if (pair? app) (car app) 0)
+                           "rollback_status" (if (pair? rb) (car rb) 0)))))
+        (newline))))
+  #t)
+
+(main)
