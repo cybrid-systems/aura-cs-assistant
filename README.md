@@ -194,6 +194,39 @@ aura test --preset prod --grant mutate:rebind,network,ffi
 
 主管提示写 `coach_messages` 并推送到对应通话；升级写 `ticket_escalations` 与工单审计，状态 `open → acknowledged → closed`。通话结束时在 `intake:end` 内用 savepoint 生成 `qa_reports`，四项各 25 分：及时回应、告警处理、工单完整、建议采纳，分数与明细都来自该通话的合成记录。
 
+### 活规则：策略 S-expr、影子回放与回滚
+
+敏感词、风险/SLA 阈值和工单词槽现在统一成一份纯数据策略集，存在 `policy_versions`（按租户启用 FORCE RLS），进程内只保留解析后的快照。策略只接受白名单形式：
+
+```lisp
+(policy-set
+  (version 7)
+  (sensitive ("投诉" important sensitive #t) ("315" urgent risk #t))
+  (risk (agent-timeout 20 important #t) (long-call 900 hint #t))
+  (slot (service "phone" regex "(1[3-9][0-9]{9})" #t))
+  (guide (kb-feedback-weight-milli 100)))
+```
+
+解析器（`lib/policy/sexpr.aura`）不调用 `eval`，只接受 `policy-set` 下的 `version/sensitive/risk/slot/guide`；符号/数字/布尔/带引号字符串之外的原子、未加引号的词和任何 `eval`/`mutate` 形式都会 400。接口（admin/supervisor）：
+
+- `GET /api/v1/policy`、`GET /api/v1/policy/versions`、`GET /api/v1/policy/versions/:version`、`GET /api/v1/policy/audit`。
+- `POST /api/v1/policy` 提交/编辑策略，生成待审版本。
+- `POST /api/v1/policy/versions/:version/replay` 影子回放：用最近 50 通合成会话在内存里分别跑旧/新快照，返回敏感词新增/消除命中、SLA/长通话触发差异、词槽字段变化和样例；只写 `policy_audit`，不写业务表。
+- `POST /api/v1/policy/versions/:version/apply` 热生效：把策略写回 `alert_rules`/`risk_rules`/`ticket_slots` 并原子替换进程内快照，返回实测 `latency_ms`。
+- `POST /api/v1/policy/versions/:version/rollback` 回滚到任意历史版本：复制目标 S-expr 生成新版本再热生效，不删除历史。
+- `POST /api/v1/policy/proposals/generate` 从 `llm_suggestions.feedback='edit'` 的改写文本和 `kb_miss_log` 缺口里提炼 2–6 字候选，生成待审版本（不自动生效）。
+
+匹配路径读同一份快照：`intake:hits` 用快照敏感词，`risk:rule-map` 用快照风险规则，`ticket/slot_rule` 用快照词槽覆盖。旧接口（`/api/v1/rules`、`/api/v1/risk/rules`、工单词槽保存）仍可用，写入后会同步生成一个 `api-sync` 版本，避免两套来源漂移。
+
+契约检查：
+
+```sh
+AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=... scripts/check-policy.sh
+PGUSER=cs_app PGPASSWORD=... PGDATABASE=cs_rls scripts/check-rls.sh
+```
+
+`check-policy.sh` 覆盖非法/可执行形式拒绝、自动提案、影子回放差异、热生效命中、回滚后不再命中、版本历史与审计；`check-rls.sh` 覆盖 `policy_versions`/`policy_audit` 的跨租户隔离。
+
 ### 运营看板与本地 DX
 
 `GET /api/v1/ops/overview?from=&to=`（admin，RLS 按租户）聚合：通话量（进行/结束）、知识推荐数与命中通话占比、`kb_miss_log` 缺口数、反馈来源、告警级别分布、风险事件状态、LLM 在线/降级次数与建议延迟 P50/P95。`llm_suggestions.latency_ms` 在生成建议时落库。数字全部来自业务表，不是进程级 `/metrics`。

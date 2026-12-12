@@ -1,0 +1,345 @@
+; 策略版本、热生效、回滚、审计与运行时快照。
+; 策略是纯数据；只有这里把快照写进 alert_rules/risk_rules/ticket_slots，
+; 再替换进程内快照。匹配路径只读快照，不重新解析 S-expr。
+(require "std/string" all:)
+(require "std/list" all:)
+(require "std/hash" all:)
+(require "lib/util")
+(require "lib/db")
+(require "lib/policy/sexpr")
+
+(define *policies* (hash))
+(define (policy:active tenant)
+  (hash-ref *policies* (string-append tenant "") #f))
+
+(define (policy:install! tenant snap source)
+  (hash-set! snap "source" source)
+  (hash-set! snap "applied_at_ms" (as-int (current-time-ms)))
+  (hash-set! *policies* (string-append tenant "") snap)
+  snap)
+
+(define (policy:sensitive-rows tenant)
+  (let ((snap (policy:active tenant)))
+    (if (not snap) #f
+        (map (lambda (r) (list tenant 0 (car r) (cadr r) (list-ref r 2)))
+             (filter-enabled (hash-ref snap "sensitive" (list)))))))
+
+(define (filter-enabled rows)
+  (let loop ((rs rows) (acc (list)))
+    (if (null? rs) (reverse acc)
+        (loop (cdr rs) (if (list-ref (car rs) (- (length (car rs)) 1))
+                           (cons (car rs) acc) acc)))))
+
+(define (policy:risk-map tenant)
+  (let ((snap (policy:active tenant)))
+    (if (not snap) #f
+        (let ((h (hash)))
+          (for-each
+            (lambda (r)
+              (hash-set! h (car r)
+                         (hash "rule_key" (car r) "threshold" (cadr r)
+                               "level" (list-ref r 2) "enabled" (list-ref r 3))))
+            (hash-ref snap "risk" (list)))
+          h))))
+
+(define (policy:slot-override tenant slot-key)
+  (policy:slot-override-snap (policy:active tenant) slot-key))
+
+(define (policy:slot-override-snap snap slot-key)
+  (if (not snap) #f
+      (let loop ((rs (hash-ref snap "slot" (list))))
+        (cond ((null? rs) #f)
+              ((and (string=? (cadr (car rs)) slot-key) (list-ref (car rs) 4))
+               (hash "extractor" (list-ref (car rs) 2) "pattern" (list-ref (car rs) 3)))
+              (else (loop (cdr rs)))))))
+
+(define (policy:guide-value tenant key default)
+  (let ((snap (policy:active tenant)))
+    (if (not snap) default
+        (let loop ((rs (hash-ref snap "guide" (list))))
+          (cond ((null? rs) default)
+                ((string=? (car (car rs)) key) (cadr (car rs)))
+                (else (loop (cdr rs))))))))
+
+(define (policy:from-db pool tenant)
+  (db:with-tenant-fixed pool tenant
+    (lambda (c)
+      (let ((words (db:all c "SELECT word, level, group_name, enabled FROM alert_rules WHERE tenant_id = $1 ORDER BY id" (list tenant)))
+            (rules (db:all c "SELECT rule_key, threshold, level, enabled FROM risk_rules WHERE tenant_id = $1 ORDER BY rule_key" (list tenant)))
+            (slots (db:all c "SELECT slot_key, extractor, pattern, enabled FROM ticket_slots WHERE tenant_id = $1 ORDER BY slot_key" (list tenant))))
+        (hash "version" 1
+              "sensitive" (map (lambda (r) (list (list-ref r 0) (list-ref r 1) (list-ref r 2) (list-ref r 3))) words)
+              "risk" (map (lambda (r) (list (list-ref r 0) (list-ref r 1) (list-ref r 2) (list-ref r 3))) rules)
+              "slot" (map (lambda (r) (list "*" (list-ref r 0) (list-ref r 1) (list-ref r 2) (list-ref r 3))) slots)
+              "guide" (list (list "kb-feedback-weight-milli" 100)))))))
+
+(define (policy:next-version c tenant)
+  (let ((n (db:value c "SELECT COALESCE(MAX(version), 0) FROM policy_versions WHERE tenant_id = $1" (list tenant))))
+    (if (number? n) (+ (as-int n) 1) 1)))
+
+(define (policy:audit! c tenant version action detail operator)
+  (db:exec c
+    "INSERT INTO policy_audit (tenant_id, version, action, detail, operator, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6)"
+    (list tenant version action detail operator (as-int (current-time-ms)))))
+
+(define (policy:save-text! pool tenant text source operator)
+  (let ((snap (policy:load-text text)))
+    (db:with-tenant-fixed pool tenant
+      (lambda (c)
+        (db:transaction c
+          (lambda ()
+            (let ((v (policy:next-version c tenant)))
+              (hash-set! snap "version" v)
+              (db:exec c
+                "INSERT INTO policy_versions (tenant_id, version, sexpr, source, operator, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6)"
+                (list tenant v (policy:render snap) source operator (as-int (current-time-ms))))
+              (policy:audit! c tenant v "save" (string-append "source=" source) operator)
+              (hash "version" v
+                    "sexpr" (policy:render snap)
+                    "source" source
+                    "sensitive" (length (hash-ref snap "sensitive" (list)))
+                    "risk" (length (hash-ref snap "risk" (list)))
+                    "slot" (length (hash-ref snap "slot" (list)))))))))))
+
+(define (policy:save-snapshot! pool tenant snap source operator)
+  (policy:save-text! pool tenant (policy:render snap) source operator))
+
+(define (policy:version-row c tenant v)
+  (db:one c
+    "SELECT version, sexpr, source, operator, created_at_ms FROM policy_versions WHERE tenant_id = $1 AND version = $2"
+    (list tenant v)))
+
+(define (policy:present-version row)
+  (if (not row) #f
+      (hash "version" (list-ref row 0)
+            "sexpr" (list-ref row 1)
+            "source" (list-ref row 2)
+            "operator" (list-ref row 3)
+            "created_at_ms" (list-ref row 4))))
+
+(define (policy:list pool tenant)
+  (db:with-tenant-fixed pool tenant
+    (lambda (c)
+      (map policy:present-version
+           (db:all c "SELECT version, sexpr, source, operator, created_at_ms FROM policy_versions WHERE tenant_id = $1 ORDER BY version DESC LIMIT 50" (list tenant))))))
+
+(define (policy:get pool tenant v)
+  (db:with-tenant-fixed pool tenant
+    (lambda (c) (policy:present-version (policy:version-row c tenant v)))))
+
+(define (policy:snapshot-version pool tenant v)
+  (let ((row (db:with-tenant-fixed pool tenant (lambda (c) (policy:version-row c tenant v)))))
+    (if (not row)
+        #f
+        (let ((snap (policy:load-text (list-ref row 1))))
+          (hash-set! snap "version" (list-ref row 0))
+          (hash-set! snap "source" (list-ref row 2))
+          snap))))
+
+(define (policy:apply-db! c tenant snap)
+  (db:exec c "DELETE FROM alert_rules WHERE tenant_id = $1" (list tenant))
+  (for-each
+    (lambda (r)
+      (db:exec c
+        "INSERT INTO alert_rules (tenant_id, word, level, group_name, enabled) VALUES ($1, $2, $3, $4, $5)"
+        (list tenant (car r) (cadr r) (list-ref r 2) (list-ref r 3))))
+    (hash-ref snap "sensitive" (list)))
+  (db:exec c "DELETE FROM risk_rules WHERE tenant_id = $1" (list tenant))
+  (for-each
+    (lambda (r)
+      (db:exec c
+        "INSERT INTO risk_rules (tenant_id, rule_key, kind, threshold, level, enabled, updated_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7)"
+        (list tenant (car r) (car r) (cadr r) (list-ref r 2) (list-ref r 3) (as-int (current-time-ms)))))
+    (hash-ref snap "risk" (list)))
+  (for-each
+    (lambda (r)
+      (db:exec c
+        "INSERT INTO ticket_slots (tenant_id, slot_key, label, extractor, pattern, enabled) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, slot_key) DO UPDATE SET extractor = EXCLUDED.extractor, pattern = EXCLUDED.pattern, enabled = EXCLUDED.enabled"
+        (list tenant (cadr r) (cadr r) (list-ref r 2) (list-ref r 3) (list-ref r 4))))
+    (hash-ref snap "slot" (list)))
+  #t)
+
+(define (policy:apply! pool tenant v operator)
+  (let ((t0 (current-time-ms)))
+    (let ((row (db:with-tenant-fixed pool tenant (lambda (c) (policy:version-row c tenant v)))))
+      (if (not row)
+          (cons 404 "没有这个策略版本")
+          (let ((snap (policy:load-text (list-ref row 1))))
+            (hash-set! snap "version" v)
+            (db:with-tenant-fixed pool tenant
+              (lambda (c)
+                (db:transaction c
+                  (lambda ()
+                    (policy:apply-db! c tenant snap)
+                    (policy:audit! c tenant v "apply" "hot install" operator)))))
+            (policy:install! tenant snap (list-ref row 2))
+            (cons 200 (hash "version" v
+                            "source" (list-ref row 2)
+                            "latency_ms" (- (current-time-ms) t0)
+                            "sensitive" (length (hash-ref snap "sensitive" (list)))
+                            "risk" (length (hash-ref snap "risk" (list)))
+                            "slot" (length (hash-ref snap "slot" (list))))))))))
+
+(define (policy:rollback! pool tenant target operator)
+  (let ((row (db:with-tenant-fixed pool tenant (lambda (c) (policy:version-row c tenant target)))))
+    (if (not row)
+        (cons 404 "没有这个策略版本")
+        (let* ((saved (policy:save-text! pool tenant (list-ref row 1)
+                                         (string-append "rollback:" (number->string target)) operator))
+               (v (hash-ref saved "version"))
+               (applied (policy:apply! pool tenant v operator)))
+          (if (not (= (car applied) 200))
+              applied
+              (cons 200 (hash "version" v
+                              "rolled_back_to" target
+                              "latency_ms" (hash-ref (cdr applied) "latency_ms")
+                              "source" (hash-ref saved "source"))))))))
+
+(define (policy:seed-tenant! pool tenant)
+  (let ((n (db:with-tenant-fixed pool tenant
+             (lambda (c) (db:value c "SELECT count(*) FROM policy_versions WHERE tenant_id = $1" (list tenant))))))
+    (if (and (number? n) (> n 0))
+        (let ((latest (db:with-tenant-fixed pool tenant
+                        (lambda (c)
+                          (policy:version-row c tenant
+                            (db:value c "SELECT MAX(version) FROM policy_versions WHERE tenant_id = $1" (list tenant)))))))
+          (if latest
+              (let ((snap (policy:load-text (list-ref latest 1))))
+                (hash-set! snap "version" (list-ref latest 0))
+                (policy:install! tenant snap (list-ref latest 2)))
+              #f))
+        (let ((snap (policy:from-db pool tenant)))
+          (hash-set! snap "version" 1)
+          (let ((saved (policy:save-text! pool tenant (policy:render snap) "bootstrap" "system")))
+            (hash-set! snap "version" (hash-ref saved "version"))
+            (policy:install! tenant snap "bootstrap"))))))
+
+(define (policy:bootstrap! pool)
+  (let ((tenants (db:with-admin-fixed pool
+                   (lambda (c) (map car (db:all c "SELECT id FROM tenants ORDER BY id" (list)))))))
+    (for-each (lambda (t) (policy:seed-tenant! pool t)) tenants)
+    (length tenants)))
+
+; 旧接口（规则/风险/工单词槽）改动后，把库里的事实同步成一个新策略版本。
+(define (policy:refresh-from-db! pool tenant operator)
+  (let ((snap (policy:from-db pool tenant)))
+    (let ((saved (policy:save-text! pool tenant (policy:render snap) "api-sync" operator)))
+      (hash-set! snap "version" (hash-ref saved "version"))
+      (policy:install! tenant snap "api-sync")
+      saved)))
+
+; ── 自动提案：从改写反馈与知识缺口提炼敏感词候选 ─────────────────────
+
+(define policy:stopwords
+  (list "客户" "我们" "可以" "这个" "问题" "什么" "怎么" "需要" "现在" "就是"
+        "一下" "没有" "不是" "还是" "然后" "因为" "所以" "但是" "如果" "已经"
+        "他们" "你们" "这边" "那个" "一个" "这样" "那样" "情况" "时候"
+        "门店" "处理" "怎么" "应急" "预案" "上报" "主管"))
+
+(define (policy:cjk? c) (and (>= c 19968) (<= c 40959)))
+
+(define (policy:runs text)
+  (let loop ((i 0) (start -1) (acc (list)))
+    (if (>= i (string-length text))
+        (if (>= start 0) (reverse (cons (substring text start i) acc)) (reverse acc))
+        (let ((c (string-ref text i)))
+          (if (policy:cjk? c)
+              (loop (+ i 1) (if (>= start 0) start i) acc)
+              (if (>= start 0)
+                  (loop (+ i 1) -1 (cons (substring text start i) acc))
+                  (loop (+ i 1) -1 acc)))))))
+
+(define (policy:substrings run)
+  (let loop ((i 0) (acc (list)))
+    (if (>= i (string-length run))
+        (reverse acc)
+        (let inner ((n 2) (acc acc))
+          (if (or (> n 6) (> (+ i n) (string-length run)))
+              (loop (+ i 1) acc)
+              (inner (+ n 1) (cons (substring run i (+ i n)) acc)))))))
+
+(define (policy:bump! counts k)
+  (if (or (< (string-length k) 2) (policy:member? k policy:stopwords))
+      #f
+      (hash-set! counts k (+ (hash-ref counts k 0) 1))))
+
+(define (policy:member? s xs)
+  (and (pair? xs) (or (string=? s (car xs)) (policy:member? s (cdr xs)))))
+
+(define (policy:collect-counts texts)
+  (let ((counts (hash)))
+    (for-each
+      (lambda (t)
+        (if (string? t)
+            (for-each (lambda (run)
+                        (for-each (lambda (k) (policy:bump! counts k)) (policy:substrings run)))
+                      (policy:runs t))
+            #f))
+      texts)
+    counts))
+
+(define (policy:has-word? words w)
+  (let loop ((xs words))
+    (cond ((null? xs) #f)
+          ((string=? (car (car xs)) w) #t)
+          (else (loop (cdr xs))))))
+
+(define (policy:in-kb? docs w)
+  (let loop ((ds docs))
+    (cond ((null? ds) #f)
+          ((or (string-contains? (car ds) w) (string-contains? (cadr ds) w)) #t)
+          (else (loop (cdr ds))))))
+
+(define (policy:insert-sorted cands c w)
+  (cond ((null? cands) (list (cons c w)))
+        ((> c (car (car cands))) (cons (cons c w) cands))
+        (else (cons (car cands) (policy:insert-sorted (cdr cands) c w)))))
+
+(define (policy:generate! pool tenant operator)
+  (let* ((edits (db:with-tenant-fixed pool tenant
+                  (lambda (c)
+                    (map car (db:all c "SELECT final_text FROM llm_suggestions WHERE tenant_id = $1 AND feedback = 'edit' AND final_text <> '' ORDER BY id DESC LIMIT 100" (list tenant))))))
+         (gaps (db:with-tenant-fixed pool tenant
+                 (lambda (c)
+                   (map car (db:all c "SELECT query_text FROM kb_miss_log WHERE tenant_id = $1 ORDER BY id DESC LIMIT 200" (list tenant))))))
+         (docs (db:with-tenant-fixed pool tenant
+                 (lambda (c)
+                   (db:all c "SELECT title, content FROM kb_docs WHERE tenant_id = $1" (list tenant)))))
+         (snap (or (policy:active tenant) (policy:from-db pool tenant)))
+         (counts (policy:collect-counts (append edits gaps)))
+         (sensitive (hash-ref snap "sensitive" (list)))
+         (cands (list)))
+    (hash-for-each
+      counts
+      (lambda (w c)
+        (if (and (>= c 2)
+                 (not (policy:has-word? sensitive w))
+                 (not (policy:in-kb? docs w)))
+            (set! cands (policy:insert-sorted cands c w))
+            #f)))
+    (let ((top (let loop ((xs cands) (n 0) (acc (list)))
+                 (if (or (null? xs) (>= n 3)) (reverse acc)
+                     (loop (cdr xs) (+ n 1) (cons (cdr (car xs)) acc))))))
+      (if (null? top)
+          (cons 200 (hash "created" #f "reason" "没有足够的新候选"))
+          (let ((next-snap (hash "version" (hash-ref snap "version" 0)
+                                 "sensitive" (append sensitive
+                                                      (map (lambda (w) (list w "important" "auto" #t)) top))
+                                 "risk" (hash-ref snap "risk" (list))
+                                 "slot" (hash-ref snap "slot" (list))
+                                 "guide" (hash-ref snap "guide" (list)))))
+            (let ((saved (policy:save-snapshot! pool tenant next-snap "feedback" operator)))
+              (cons 200 (hash "created" #t
+                              "version" (hash-ref saved "version")
+                              "candidates" (json-array top)
+                              "edits" (length edits)
+                              "gaps" (length gaps)))))))))
+
+(define (policy:audit-list pool tenant)
+  (db:with-tenant-fixed pool tenant
+    (lambda (c)
+      (map (lambda (r)
+             (hash "id" (list-ref r 0) "version" (list-ref r 1)
+                   "action" (list-ref r 2) "detail" (list-ref r 3)
+                   "operator" (list-ref r 4) "created_at_ms" (list-ref r 5)))
+           (db:all c "SELECT id, version, action, detail, operator, created_at_ms FROM policy_audit WHERE tenant_id = $1 ORDER BY id DESC LIMIT 100" (list tenant))))))

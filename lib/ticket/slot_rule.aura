@@ -5,6 +5,7 @@
 (require "lib/util")
 (require "lib/ticket/extract")
 (require "lib/ticket/engine")
+(require "lib/policy/store")
 
 (define (rule-member? s xs)
   (and (pair? xs)
@@ -71,11 +72,25 @@
                         (add (cdr fs) vals anchor)
                         (add (cdr fs) (cons v vals) (if (< anchor 0) idx anchor)))))))))))
 
-(define (field-hit field template segments)
+(define (policy-slot slot-key tenant policy)
+  (let ((ov (policy:slot-override-snap policy slot-key)))
+    (if (hash? ov)
+        ov
+        (policy:slot-override tenant slot-key))))
+
+; ctx 里的 policy 用于影子回放；在线路径传 #f，回落到进程内活动快照。
+(define (field-hit field template segments tenant policy)
   (let ((slot-key (hash-ref (hash-ref template "maps" (hash)) (hash-ref field "field_key") "")))
     (if (or (not (string? slot-key)) (string=? slot-key ""))
         #f
-        (let ((slot (hash-ref (hash-ref template "slots" (hash)) slot-key #f)))
+        (let* ((base (hash-ref (hash-ref template "slots" (hash)) slot-key #f))
+               (ov (policy-slot slot-key tenant policy))
+               (slot (if (and (hash? base) (hash? ov)
+                              (string? (hash-ref ov "extractor" ""))
+                              (string? (hash-ref ov "pattern" "")))
+                         (hash "extractor" (hash-ref ov "extractor")
+                               "pattern" (hash-ref ov "pattern"))
+                         base)))
           (if (not (hash? slot))
               #f
               (if (and (string=? (hash-ref field "field_type" "text") "multiselect")
@@ -83,13 +98,13 @@
                   (multi-hit field slot segments)
                   (single-hit field slot segments)))))))
 
-(define (index-hits fields template segments)
+(define (index-hits fields template segments tenant policy)
   (let ((h (hash)))
     (let loop ((fs fields))
       (if (null? fs)
           h
           (begin
-            (hash-set! h (hash-ref (car fs) "field_key") (field-hit (car fs) template segments))
+            (hash-set! h (hash-ref (car fs) "field_key") (field-hit (car fs) template segments tenant policy))
             (loop (cdr fs)))))))
 
 (define (hit-value hit)
@@ -206,7 +221,9 @@
          (segments (hash-ref ctx "segments" (list)))
          (alerts (hash-ref ctx "alerts" (list)))
          (prior (hash-ref ctx "prior" (hash)))
-         (hits (index-hits fields template segments))
+         (tenant (let ((v (hash-ref ctx "tenant" ""))) (if (string? v) v "")))
+         (policy (hash-ref ctx "policy" #f))
+         (hits (index-hits fields template segments tenant policy))
          (confidence (summary-confidence fields hits))
          (summary (fill-summary template fields hits segments alerts)))
     (map (lambda (field) (emit-field field hits summary prior confidence)) fields)))

@@ -1,0 +1,280 @@
+; 纯数据策略 S-expr：tokenize → 白名单解析 → 规范化渲染。
+; 这里不做任何求值。策略只接受 policy-set 下的 version/sensitive/risk/slot/guide，
+; 其它 head、未加引号的字符串、可执行形式一律拒绝。
+(require "std/string" all:)
+(require "std/list" all:)
+(require "lib/util")
+(require "lib/ticket/extract")
+
+(define policy:max-sensitive 200)
+(define policy:max-risk 20)
+(define policy:max-slot 100)
+(define policy:max-guide 20)
+
+(define (policy:ws? c)
+  (or (= c 32) (= c 10) (= c 13) (= c 9)))
+
+(define (policy:digit? c) (and (>= c 48) (<= c 57)))
+
+(define (policy:atom-char? c)
+  (or (and (>= c 65) (<= c 90))
+      (and (>= c 97) (<= c 122))
+      (policy:digit? c)
+      (= c 45) (= c 95) (= c 35) (= c 33) (= c 63) (= c 46) (= c 47)))
+
+(define (policy:skip-ws s i)
+  (if (and (< i (string-length s)) (policy:ws? (string-ref s i)))
+      (policy:skip-ws s (+ i 1))
+      i))
+
+(define (policy:tokenize s) (policy:tokenize-from s 0 (list)))
+
+(define (policy:tokenize-from s i acc)
+  (let loop ((i i) (acc acc))
+    (let ((i (policy:skip-ws s i)))
+      (if (>= i (string-length s))
+          (reverse acc)
+          (let ((c (string-ref s i)))
+            (cond
+              ((= c 40) (loop (+ i 1) (cons (list "open") acc)))
+              ((= c 41) (loop (+ i 1) (cons (list "close") acc)))
+              ((= c 34) (policy:tokenize-string s (+ i 1) acc))
+              ((policy:atom-char? c) (policy:tokenize-atom s i acc))
+              (else (error (string-append "策略含非法字符: " (number->string c))))))))))
+
+(define (policy:tokenize-atom s i acc)
+  (let loop ((j i))
+    (if (and (< j (string-length s)) (policy:atom-char? (string-ref s j)))
+        (loop (+ j 1))
+        (let ((text (substring s i j)))
+          (let ((t (if (or (string=? text "#t") (string=? text "#f")
+                           (number? (string->number text)))
+                       (list "sym" text)
+                       (list "sym" text))))
+            (policy:tokenize-from s j (cons t acc)))))))
+
+(define (policy:tokenize-string s i acc)
+  (let loop ((j i) (buf ""))
+    (if (>= j (string-length s))
+        (error "策略字符串没有结束引号")
+        (let ((c (string-ref s j)))
+          (cond
+            ((= c 34) (policy:tokenize-from s (+ j 1) (cons (list "str" buf) acc)))
+            ((= c 92)
+             (if (>= (+ j 1) (string-length s))
+                 (error "策略字符串转义不完整")
+                 (let ((n (string-ref s (+ j 1))))
+                   (cond ((= n 34) (loop (+ j 2) (string-append buf "\"")))
+                         ((= n 92) (loop (+ j 2) (string-append buf "\\")))
+                         ((= n 110) (loop (+ j 2) (string-append buf "\n")))
+                         ((= n 116) (loop (+ j 2) (string-append buf "\t")))
+                         (else (error "策略字符串含不支持的转义"))))))
+            (else (loop (+ j 1) (string-append buf (substring s j (+ j 1))))))))))
+
+; → (cons ast rest)；ast 是原子 (list "str"|"sym" value) 或嵌套列表。
+(define (policy:parse tokens)
+  (if (null? tokens)
+      (error "策略为空")
+      (let ((first (car tokens)))
+        (if (not (equal? first (list "open")))
+            (error "策略必须以左括号开始")
+            (policy:parse-list (cdr tokens))))))
+
+(define (policy:parse-list tokens)
+  (if (null? tokens)
+      (error "策略括号不闭合")
+      (let ((t (car tokens)))
+        (cond
+          ((equal? t (list "close")) (cons (list) (cdr tokens)))
+          (else
+           (let ((one (if (equal? t (list "open"))
+                          (policy:parse-list (cdr tokens))
+                          (cons t (cdr tokens)))))
+             (let ((more (policy:parse-list (cdr one))))
+               (cons (cons (car one) (car more)) (cdr more)))))))))
+
+(define (policy:atom? x)
+  (and (pair? x) (string? (car x))
+       (or (string=? (car x) "str") (string=? (car x) "sym"))))
+
+(define (policy:head x)
+  (if (and (pair? x) (policy:atom? (car x))
+           (string=? (car (car x)) "sym"))
+      (cadr (car x)) #f))
+
+; slot 的 template/slot 键既接受字符串也接受符号；渲染时统一加引号。
+(define (policy:text x)
+  (or (policy:str x) (policy:sym x)))
+
+(define (policy:str x)
+  (and (policy:atom? x) (string=? (car x) "str") (cadr x)))
+
+(define (policy:sym x)
+  (and (policy:atom? x) (string=? (car x) "sym") (cadr x)))
+
+(define (policy:bool x)
+  (let ((s (policy:sym x)))
+    (cond ((and s (string=? s "#t")) #t)
+          ((and s (string=? s "#f")) #f)
+          (else 'bad))))
+
+(define (policy:int x lo hi what)
+  (let ((s (policy:sym x)))
+    (let ((n (if s (string->number s) #f)))
+      (if (and (number? n) (>= n lo) (<= n hi))
+          (as-int n)
+          (error (string-append what " 不合法"))))))
+
+(define (policy:one-line? s)
+  (and (string? s) (> (string-length s) 0) (<= (string-length s) 200)
+       (not (string-contains? s "\n")) (not (string-contains? s "\r"))))
+
+(define (policy:member? s xs)
+  (and (pair? xs)
+       (or (string=? s (car xs)) (policy:member? s (cdr xs)))))
+
+(define (policy:valid-level? s)
+  (policy:member? s (list "urgent" "important" "hint")))
+
+(define (policy:valid-group? s)
+  (and (string? s) (> (string-length s) 0) (<= (string-length s) 32)
+       (not (string-contains? s "\n"))))
+
+(define (policy:dup? xs keyfn)
+  (let loop ((ys xs) (seen (list)))
+    (cond ((null? ys) #f)
+          ((policy:member? (keyfn (car ys)) seen) #t)
+          (else (loop (cdr ys) (cons (keyfn (car ys)) seen))))))
+
+(define (policy:expect-list x n what)
+  (if (not (and (pair? x) (= (length x) n)))
+      (error (string-append what " 需要 " (number->string n) " 个字段"))
+      x))
+
+(define (policy:parse-sensitive x)
+  (policy:expect-list x 4 "sensitive 条目")
+  (let ((word (policy:str (car x)))
+        (level (policy:sym (cadr x)))
+        (group (policy:sym (list-ref x 2)))
+        (enabled (policy:bool (list-ref x 3))))
+    (if (not (policy:one-line? word)) (error "敏感词不合法") #f)
+    (if (not (policy:valid-level? level)) (error "敏感词级别不合法") #f)
+    (if (not (policy:valid-group? group)) (error "敏感词分组不合法") #f)
+    (if (eq? enabled 'bad) (error "敏感词 enabled 不是布尔值") #f)
+    (list word level group enabled)))
+
+(define (policy:parse-risk x)
+  (policy:expect-list x 4 "risk 条目")
+  (let ((key (policy:sym (car x)))
+        (threshold (policy:int (cadr x) 0 86400 "risk 阈值"))
+        (level (policy:sym (list-ref x 2)))
+        (enabled (policy:bool (list-ref x 3))))
+    (if (not (and key (> (string-length key) 0) (<= (string-length key) 64)
+                  (not (string-contains? key "\n"))))
+        (error "risk key 不合法") #f)
+    (if (not (policy:valid-level? level)) (error "risk 级别不合法") #f)
+    (if (eq? enabled 'bad) (error "risk enabled 不是布尔值") #f)
+    (list key threshold level enabled)))
+
+(define (policy:parse-slot x)
+  (policy:expect-list x 5 "slot 条目")
+  (let ((template (policy:text (car x)))
+        (slot-key (policy:text (cadr x)))
+        (kind (policy:sym (list-ref x 2)))
+        (pattern (policy:str (list-ref x 3)))
+        (enabled (policy:bool (list-ref x 4))))
+    (if (not (policy:one-line? template)) (error "slot 模板键不合法") #f)
+    (if (not (policy:one-line? slot-key)) (error "slot 键不合法") #f)
+    (if (not (or (string=? kind "regex") (string=? kind "dictionary") (string=? kind "keyword")))
+        (error "slot 抽取器不合法") #f)
+    (if (not (string? pattern)) (error "slot pattern 不合法") #f)
+    (if (not (slot:pattern-ok? kind pattern)) (error "slot pattern 不合法") #f)
+    (if (eq? enabled 'bad) (error "slot enabled 不是布尔值") #f)
+    (list template slot-key kind pattern enabled)))
+
+(define (policy:parse-guide x)
+  (policy:expect-list x 2 "guide 条目")
+  (let ((key (policy:sym (car x)))
+        (value (policy:int (cadr x) 0 100 "guide 值")))
+    (if (not (and key (> (string-length key) 0) (<= (string-length key) 64)))
+        (error "guide key 不合法") #f)
+    (list key value)))
+
+(define (policy:section head body parse-one maxn)
+  (if (> (length body) maxn) (error (string-append head " 条目过多")) #f)
+  (map parse-one body))
+
+(define (policy:load-text text)
+  (let* ((parsed (policy:parse (policy:tokenize text)))
+         (ast (car parsed)))
+    (if (pair? (cdr parsed))
+        (error "策略根之后还有多余内容") #f)
+    (let ((root-head (policy:head ast)))
+    (if (not (and root-head (string=? root-head "policy-set")))
+        (error "策略根必须是 policy-set")
+        (let loop ((xs (cdr ast)) (version #f) (sens (list)) (risk (list)) (slot (list)) (guide (list)))
+          (if (null? xs)
+              (begin
+                (if (not (number? version)) (error "策略缺少 version") #f)
+                (if (policy:dup? sens car) (error "敏感词重复") #f)
+                (if (policy:dup? risk car) (error "risk key 重复") #f)
+                (if (policy:dup? slot (lambda (r) (string-append (car r) "#" (cadr r))))
+                    (error "slot 重复") #f)
+                (if (policy:dup? guide car) (error "guide key 重复") #f)
+                (hash "version" version
+                      "sensitive" sens
+                      "risk" risk
+                      "slot" slot
+                      "guide" guide))
+              (let* ((clause (car xs))
+                     (h (policy:head clause)))
+                (cond
+                  ((not h) (error "策略条目不是列表"))
+                  ((string=? h "version")
+                   (let ((v (policy:int (cadr clause) 1 1000000000 "version")))
+                     (loop (cdr xs) v sens risk slot guide)))
+                  ((string=? h "sensitive")
+                   (loop (cdr xs) version
+                         (append sens (policy:section h (cdr clause) policy:parse-sensitive policy:max-sensitive))
+                         risk slot guide))
+                  ((string=? h "risk")
+                   (loop (cdr xs) version sens
+                         (append risk (policy:section h (cdr clause) policy:parse-risk policy:max-risk))
+                         slot guide))
+                  ((string=? h "slot")
+                   (loop (cdr xs) version sens risk
+                         (append slot (policy:section h (cdr clause) policy:parse-slot policy:max-slot))
+                         guide))
+                  ((string=? h "guide")
+                   (loop (cdr xs) version sens risk slot
+                         (append guide (policy:section h (cdr clause) policy:parse-guide policy:max-guide))))
+                  (else (error (string-append "不允许的策略形式: " h)))))))))))
+
+(define (policy:q s) (string-append "\"" (string-replace (string-replace s "\\" "\\\\") "\"" "\\\"") "\""))
+(define (policy:b v) (if v "#t" "#f"))
+
+(define (policy:render snap)
+  (let ((sens (hash-ref snap "sensitive" (list)))
+        (risk (hash-ref snap "risk" (list)))
+        (slot (hash-ref snap "slot" (list)))
+        (guide (hash-ref snap "guide" (list))))
+    (string-append
+      "(policy-set\n"
+      "  (version " (number->string (hash-ref snap "version" 1)) ")\n"
+      "  (sensitive\n"
+      (foldl (lambda (acc r)
+                   (string-append acc "    (" (policy:q (car r)) " " (cadr r) " "
+                                  (list-ref r 2) " " (policy:b (list-ref r 3)) ")\n")) "" sens)
+      "  )\n  (risk\n"
+      (foldl (lambda (acc r)
+                   (string-append acc "    (" (car r) " " (number->string (cadr r)) " "
+                                  (list-ref r 2) " " (policy:b (list-ref r 3)) ")\n")) "" risk)
+      "  )\n  (slot\n"
+      (foldl (lambda (acc r)
+                   (string-append acc "    (" (policy:q (car r)) " " (policy:q (cadr r)) " "
+                                  (list-ref r 2) " " (policy:q (list-ref r 3)) " "
+                                  (policy:b (list-ref r 4)) ")\n")) "" slot)
+      "  )\n  (guide\n"
+      (foldl (lambda (acc r)
+                   (string-append acc "    (" (car r) " " (number->string (cadr r)) ")\n")) "" guide)
+      "  )\n)")))

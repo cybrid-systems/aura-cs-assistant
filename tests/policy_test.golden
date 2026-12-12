@@ -1,0 +1,16 @@
+version 3
+sensitive 2
+risk 2
+slot 1
+guide 1
+render-head 1
+render-version 1
+render-disabled 1
+reject-eval 1
+reject-mutate 1
+reject-unquoted-word 1
+reject-bad-level 1
+reject-dup 1
+reject-no-version 1
+reject-trailing 1
+reject-bad-slot 1

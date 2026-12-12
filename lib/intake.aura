@@ -7,6 +7,7 @@
 (require "lib/llm/suggest")
 (require "lib/events")
 (require "lib/qa")
+(require "lib/policy/store")
 
 (define (seg->hash row)
   (hash "segment_index" (list-ref row 0)
@@ -40,7 +41,8 @@
         "created_at_ms" (list-ref row 4)))
 
 (define (intake:hits tenant text)
-  (alert:hits-rows (alert:rows-for tenant (sensitive-words)) text))
+  (let ((rows (policy:sensitive-rows tenant)))
+    (alert:hits-rows (if rows rows (alert:rows-for tenant (sensitive-words))) text)))
 
 (define (save-alerts c tenant call seg speaker at hits)
   (let loop ((hs hits) (acc (list)))

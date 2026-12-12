@@ -7,6 +7,7 @@
 (require "lib/evo/replay")
 (require "lib/ticket/config")
 (require "lib/rules/engine")
+(require "lib/policy/store")
 
 (define (evo:payload proposal)
   (json-encode (hash "pattern" (hash-ref proposal "pattern" "")
@@ -412,6 +413,7 @@
                                         (evo:text (list-ref prior 1)))))))
             (let ((src (db:with pool (lambda (c) (ticket:source-from c)))))
               (ticket:install-raw! src)
+              (policy:refresh-from-db! pool tenant "evo-approve")
               (db:with pool
                 (lambda (c)
                   (evo:audit! c tenant (hash-ref proposal "id") "approve"
@@ -455,6 +457,7 @@
                 (evo:mark-approved! c tenant proposal old "" before)))))
         (let ((src (db:with pool (lambda (c) (rules:source-from c)))))
           (rules:reload! pool)
+          (policy:refresh-from-db! pool tenant "evo-approve")
           (db:with pool
             (lambda (c)
               (evo:audit! c tenant (hash-ref proposal "id") "approve" "rebind ok sensitive")))
@@ -472,6 +475,7 @@
                       (evo:reset-proposal! c tenant (hash-ref proposal "id") "replayed")))))
             (catch (e2) #f))
           (try (rules:reload! pool) (catch (e2) #f))
+          (try (policy:refresh-from-db! pool tenant "evo-rollback") (catch (e2) #f))
           (cons 500 (evo:err-text e "审批失败"))))))))
 
 (define (evo:approve! pool tenant id)
@@ -522,6 +526,7 @@
                     (evo:restore-slot! c tenant proposal)
                     (evo:mark-rolled! c tenant (hash-ref proposal "id"))))))
             (ticket:install-raw! snap)
+            (policy:refresh-from-db! pool tenant "evo-rollback")
             (db:with pool
               (lambda (c)
                 (evo:audit! c tenant (hash-ref proposal "id") "rollback"

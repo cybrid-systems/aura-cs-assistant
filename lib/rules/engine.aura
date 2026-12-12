@@ -3,6 +3,7 @@
 (require "lib/util")
 (require "lib/live/install")
 (require "lib/metrics")
+(require "lib/policy/store")
 (require "std/string" all:)
 
 (define *rule-src* "(define (sensitive-words)\n  (list))")
@@ -86,7 +87,8 @@
                     "INSERT INTO rule_audit (tenant_id, action, word, detail, created_at_ms) VALUES ($1, 'upsert', $2, $3, $4)"
                     (list tenant word
                           (string-append (live:how-text how) " level=" level " enabled=" (if enabled "true" "false"))
-                          (as-int (current-time-ms)))))))))
+                          (as-int (current-time-ms))))))))
+        (policy:refresh-from-db! pool tenant "rules-api"))
       (catch (e)
         (rules:revert-word! pool tenant word prior)
         (error (if (string? e) e "rule update failed"))))))

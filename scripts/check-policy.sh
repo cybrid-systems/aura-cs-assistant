@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# 活规则契约：纯数据 S-expr 校验、影子回放、热生效、回滚、审计与角色权限。
+# 纯合成数据；临时端口 18151，不占用 8080。
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
+AURA_BIN="${AURA_BIN:-$(command -v aura || true)}"
+[ -n "$AURA_BIN" ] || { echo "set AURA_BIN" >&2; exit 1; }
+PORT="${POLICY_PORT:-18151}"
+DB="${POLICY_PGDATABASE:-cs_policy_check}"
+ADMIN="dev-token"; SUP="sup-token"; AGENT="agent-token"
+. scripts/prepare-packages.sh >/dev/null
+. .local-packages/env
+export PGDATABASE="$DB" CS_TOKENS="dev:agent:admin:$ADMIN,dev:sup:supervisor:$SUP,dev:agent:agent:$AGENT"
+export CS_HTTP_PORT="$PORT" CS_METRICS_PORT=0 CS_RESET=1
+export AURA_PATH="$ROOT/vendor" AURA_PKG_PROJECT="$ROOT"
+unset AURA_SANDBOX AURA_ONNX_EXT DEEPSEEK_API_KEY LLM_API_KEY CS_EMBED_ENGINE
+LOG="$(mktemp)"
+psql -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$DB'" 2>/dev/null | grep -q 1 || createdb "$DB"
+psql -d "$DB" -c 'CREATE EXTENSION IF NOT EXISTS vector' >/dev/null 2>&1 || true
+"$AURA_BIN" run --preset prod --grant mutate:rebind,network,ffi >"$LOG" 2>&1 &
+APP=$!
+cleanup() { kill "$APP" 2>/dev/null || true; wait "$APP" 2>/dev/null || true; rm -f "$LOG"; }
+trap cleanup EXIT
+ready=0
+for _ in $(seq 1 120); do
+  if curl -fsS "http://127.0.0.1:$PORT/api/v1/readyz" >/dev/null 2>&1; then ready=1; break; fi
+  sleep 0.5
+done
+[ "$ready" = 1 ] || { echo "policy check: server not ready" >&2; tail -20 "$LOG" >&2; exit 1; }
+tok() { local t="$1"; shift; curl -sS -H "Authorization: Bearer $t" "$@"; }
+code() { curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $1" "${@:2}"; }
+
+BASE="http://127.0.0.1:$PORT"
+ACTIVE=$(tok "$ADMIN" "$BASE/api/v1/policy")
+[ "$(printf '%s' "$ACTIVE" | jq -r '.active.version >= 1')" = true ]
+[ "$(printf '%s' "$ACTIVE" | jq -r '.active.counts.sensitive >= 5')" = true ]
+[ "$(printf '%s' "$ACTIVE" | jq -r '.active.sexpr | contains("(policy-set")')" = true ]
+CUR=$(printf '%s' "$ACTIVE" | jq -r '.active.version')
+SEXPR=$(printf '%s' "$ACTIVE" | jq -r '.active.sexpr')
+
+# 可执行/非法形式被拒绝。
+[ "$(code "$ADMIN" -X POST "$BASE/api/v1/policy" -H 'Content-Type: application/json' \
+      -d '{"sexpr":"(policy-set (version 1) (eval (set! x 1)))"}')" = 400 ]
+[ "$(code "$ADMIN" -X POST "$BASE/api/v1/policy" -H 'Content-Type: application/json' \
+      -d '{"sexpr":"(policy-set (version 1) (sensitive (投诉 important sensitive #t)))"}')" = 400 ]
+# 主管可读，坐席不可读。
+[ "$(code "$SUP" "$BASE/api/v1/policy")" = 200 ]
+[ "$(code "$AGENT" "$BASE/api/v1/policy")" = 403 ]
+
+# 自动提案：合成一条改写反馈和两条知识缺口，生成待审版本（不生效）。
+psql -d "$DB" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+INSERT INTO call_sessions (tenant_id,call_id,agent_id,state,started_at_ms)
+  VALUES ('dev','call-policy-seed','agent-p','active',1) ON CONFLICT DO NOTHING;
+INSERT INTO llm_suggestions (tenant_id,call_id,segment_index,source,model,body,created_at_ms,feedback,final_text)
+  VALUES ('dev','call-policy-seed',0,'fallback','mock','先安抚客户',1,'edit','客户说要围堵门店，先上报主管');
+INSERT INTO kb_miss_log (tenant_id,call_id,segment_index,query_text,top_score,created_at_ms)
+  VALUES ('dev','call-policy-seed',0,'围堵门店怎么处理',0,1),
+         ('dev','call-policy-seed',1,'门店围堵应急预案',0,2);
+SQL
+GEN=$(tok "$ADMIN" -X POST "$BASE/api/v1/policy/proposals/generate" -H 'Content-Type: application/json' -d '{}')
+[ "$(printf '%s' "$GEN" | jq -r '.created')" = true ]
+[ "$(printf '%s' "$GEN" | jq -r '.candidates | length >= 1')" = true ]
+GENV=$(printf '%s' "$GEN" | jq -r '.version')
+[ "$GENV" -gt "$CUR" ]
+
+# 先造一条历史客户句，供影子回放展示新增命中。
+CALL="call-policy-$(date +%s)"
+tok "$ADMIN" -X POST "$BASE/api/v1/sessions" -H 'Content-Type: application/json' \
+  -d "{\"call_id\":\"$CALL\",\"agent_id\":\"agent-p\",\"started_at_ms\":1000}" >/dev/null
+tok "$ADMIN" -X POST "$BASE/api/v1/sessions/$CALL/segments" -H 'Content-Type: application/json' \
+  -d '{"segment_index":0,"speaker":"customer","text":"他们说要围堵门店","start_ms":1000,"end_ms":2000,"is_final":true}' >/dev/null
+
+NEW=$(python3 - "$SEXPR" "$CUR" <<'PY'
+import re, sys
+s, v = sys.argv[1], int(sys.argv[2])
+s = re.sub(r'\(version \d+\)', f'(version {v + 1})', s, count=1)
+s = s.replace('  )\n  (risk', '    ("围堵" important auto #t)\n  )\n  (risk', 1)
+print(s, end='')
+PY
+)
+SAVED=$(jq -n --arg s "$NEW" '{sexpr:$s,source:"manual"}' | tok "$ADMIN" -X POST "$BASE/api/v1/policy" -H 'Content-Type: application/json' -d @-)
+NEWV=$(printf '%s' "$SAVED" | jq -r '.version')
+[ "$NEWV" -gt "$CUR" ]
+
+REPLAY=$(tok "$ADMIN" -X POST "$BASE/api/v1/policy/versions/$NEWV/replay" -H 'Content-Type: application/json' -d '{}')
+[ "$(printf '%s' "$REPLAY" | jq -r '.writes')" = 0 ]
+[ "$(printf '%s' "$REPLAY" | jq -r '.sensitive.added >= 1')" = true ]
+[ "$(printf '%s' "$REPLAY" | jq -r '.sensitive.examples | type')" = array ]
+
+APPLY=$(tok "$ADMIN" -X POST "$BASE/api/v1/policy/versions/$NEWV/apply" -H 'Content-Type: application/json' -d '{}')
+[ "$(printf '%s' "$APPLY" | jq -r '.version')" = "$NEWV" ]
+[ "$(printf '%s' "$APPLY" | jq -r '.latency_ms >= 0')" = true ]
+echo "apply latency_ms=$(printf '%s' "$APPLY" | jq -r '.latency_ms')"
+
+# 热生效：下一条转写直接命中新词。
+SEG=$(tok "$ADMIN" -X POST "$BASE/api/v1/sessions/$CALL/segments" -H 'Content-Type: application/json' \
+  -d '{"segment_index":1,"speaker":"customer","text":"继续围堵","start_ms":2000,"end_ms":3000,"is_final":true}')
+[ "$(printf '%s' "$SEG" | jq -r '[.alerts[].word] | index("围堵") != null')" = true ]
+
+ROLL=$(tok "$ADMIN" -X POST "$BASE/api/v1/policy/versions/$CUR/rollback" -H 'Content-Type: application/json' -d '{}')
+ROLLV=$(printf '%s' "$ROLL" | jq -r '.version')
+[ "$ROLLV" -gt "$NEWV" ]
+[ "$(printf '%s' "$ROLL" | jq -r '.rolled_back_to')" = "$CUR" ]
+echo "rollback latency_ms=$(printf '%s' "$ROLL" | jq -r '.latency_ms')"
+SEG2=$(tok "$ADMIN" -X POST "$BASE/api/v1/sessions/$CALL/segments" -H 'Content-Type: application/json' \
+  -d '{"segment_index":2,"speaker":"customer","text":"还要围堵","start_ms":3000,"end_ms":4000,"is_final":true}')
+[ "$(printf '%s' "$SEG2" | jq -r '[.alerts[].word] | index("围堵") == null')" = true ]
+
+AUDIT=$(tok "$ADMIN" "$BASE/api/v1/policy/audit")
+[ "$(printf '%s' "$AUDIT" | jq -r '[.audit[].action] | index("replay") != null')" = true ]
+[ "$(printf '%s' "$AUDIT" | jq -r '[.audit[].action] | index("apply") != null')" = true ]
+[ "$(printf '%s' "$AUDIT" | jq -r '[.audit[].action] | index("save") != null')" = true ]
+# 版本历史不删除：回滚生成新版本。
+[ "$(tok "$ADMIN" "$BASE/api/v1/policy/versions" | jq -r --argjson n "$ROLLV" '[.versions[].version] | index($n) != null')" = true ]
+
+echo "policy ok (active=$CUR new=$NEWV rolled=$ROLLV)"

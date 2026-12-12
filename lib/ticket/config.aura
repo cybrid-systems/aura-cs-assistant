@@ -5,6 +5,7 @@
 (require "std/string" all:)
 (require "lib/ticket/extract")
 (require "lib/ticket/engine")
+(require "lib/policy/store")
 
 (define *ticket-src* "(define (ticket-config)\n  (list))")
 
@@ -385,25 +386,27 @@
 
 (define (ticket:commit! pool tenant action target write!)
   (let ((old *ticket-src*)
-        (snap (db:with pool (lambda (c) (ticket:table-snapshot c)))))
+        (snap (db:with-tenant-fixed pool tenant (lambda (c) (ticket:table-snapshot c)))))
     (try
-      (let ((detail (db:with pool
+      (let ((detail (db:with-tenant-fixed pool tenant
                       (lambda (c)
                         (db:transaction c (lambda () (write! c)))))))
-        (let ((src (db:with pool (lambda (c) (ticket:source-from c)))))
+        (let ((src (db:with-tenant-fixed pool tenant (lambda (c) (ticket:source-from c)))))
           (let ((how (ticket:install-raw! src)))
             (if (not how)
                 (error "工单配置热更新失败")
-                (db:with pool
-                  (lambda (c)
-                    (db:exec c
-                      "INSERT INTO ticket_audit (tenant_id, action, target, detail, created_at_ms) VALUES ($1, $2, $3, $4, $5)"
-                      (list tenant action target
-                            (string-append (live:how-text how) " " detail)
-                            (as-int (current-time-ms))))))))))
+                (begin
+                  (policy:refresh-from-db! pool tenant "ticket-api")
+                  (db:with-tenant-fixed pool tenant
+                    (lambda (c)
+                      (db:exec c
+                        "INSERT INTO ticket_audit (tenant_id, action, target, detail, created_at_ms) VALUES ($1, $2, $3, $4, $5)"
+                        (list tenant action target
+                              (string-append (live:how-text how) " " detail)
+                              (as-int (current-time-ms)))))))))))
       (catch (e)
         (try
-          (db:with pool
+          (db:with-tenant-fixed pool tenant
             (lambda (c)
               (db:transaction c (lambda () (ticket:restore! c snap)))))
           (catch (e2) #f))
