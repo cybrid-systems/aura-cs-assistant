@@ -6,6 +6,18 @@
 
 ## 快速开始
 
+一条命令拉起演示（自动找 18080 段空闲端口，不占用 8080）：
+
+```sh
+export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=aura
+AURA_BIN=/path/to/aura scripts/dev-up.sh
+scripts/doctor.sh
+```
+
+`dev-up.sh` 会检查 `aura`/`psql`/`curl`/`python3`、生成 `.local-packages`、创建数据库并装 pgvector、启动服务、灌入合成知识与两通合成通话，最后打印地址、演示令牌和停止命令。日志在 `.dev/server.log`，`scripts/dev-up.sh --stop` 停止。`doctor.sh` 检查 aura 版本、PG/pgvector/RLS 角色、ONNX、LLM Key 有无（不打印值）、端口与 readyz；失败时给出修复提示。
+
+手工启动（自定义配置/ONNX/mock LLM 时）：
+
 需要 Linux 上从当前 Aura main 编出来的 `aura`（包含 `a76213c`：prod 预设接受 ffi），以及本机可连的 PostgreSQL 19，并装好 pgvector。
 
 ```sh
@@ -182,6 +194,12 @@ AURA_ARENA_MOVING_COMPACT=0 aura test --preset prod --grant mutate:rebind,networ
 
 主管提示写 `coach_messages` 并推送到对应通话；升级写 `ticket_escalations` 与工单审计，状态 `open → acknowledged → closed`。通话结束时在 `intake:end` 内用 savepoint 生成 `qa_reports`，四项各 25 分：及时回应、告警处理、工单完整、建议采纳，分数与明细都来自该通话的合成记录。
 
+### 运营看板与本地 DX
+
+`GET /api/v1/ops/overview?from=&to=`（admin，RLS 按租户）聚合：通话量（进行/结束）、知识推荐数与命中通话占比、`kb_miss_log` 缺口数、反馈来源、告警级别分布、风险事件状态、LLM 在线/降级次数与建议延迟 P50/P95。`llm_suggestions.latency_ms` 在生成建议时落库。数字全部来自业务表，不是进程级 `/metrics`。
+
+`LLM_PRICE_PER_CALL_CNY` 可选；设置后看板按 `llm 调用数 × 单价` 显示估算成本，未设置只显示调用次数并提示。管理抽屉「运营看板」用原生 SVG/CSS 画告警/风险/LLM 分布，不引图表库、零外部 CDN。
+
 ### 可选 Kafka 事件总线
 
 Kafka 默认完全关闭:未设置 `CS_KAFKA_BROKERS` 时不加载原生客户端,现有 HTTP + PG19 路径和全部离线测试不受影响。配置后:
@@ -297,6 +315,7 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `POST` | `/api/v1/ticket/escalations/:id/status` | `{status:"acknowledged"\|"closed"}`；supervisor/admin |
 | `GET` | `/api/v1/qa/reports` | 质检报告列表；supervisor/admin |
 | `GET` | `/api/v1/qa/reports/:call_id` | 单通质检明细；supervisor/admin |
+| `GET` | `/api/v1/ops/overview` | `?from&to`；租户通话/知识/反馈/告警/风险/LLM/延迟聚合；admin |
 | `GET` | `/api/v1/evo/metrics` | 本租户采纳率。查询参数 `template_id` 按模板键过滤 |
 | `GET` | `/api/v1/evo/proposals` | 本租户演进提案 |
 | `POST` | `/api/v1/evo/proposals/generate` | 从坐席修改样本生成提案并离线回放。可选 `sensitive_word` |

@@ -30,7 +30,7 @@ trap cleanup EXIT
 for _ in $(seq 1 120); do curl -fsS "http://127.0.0.1:$PORT/api/v1/readyz" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "http://127.0.0.1:$PORT/api/v1/healthz" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/" > /tmp/console-page.html
-for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer kb-manager kb-ingest kb-doc-list feedback-summary kb-gaps feedback-refresh supervisor-sessions risk-events qa-reports coach-banner; do
+for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer kb-manager kb-ingest kb-doc-list feedback-summary kb-gaps feedback-refresh supervisor-sessions risk-events qa-reports coach-banner ops-view ops-cards ops-chart ops-feedback; do
   grep -q "id=\"$id\"" /tmp/console-page.html || { echo "FAIL: missing $id" >&2; exit 1; }
 done
 if grep -Eq '<script[^>]+src=|<link[^>]+href="https?://' /tmp/console-page.html; then echo "FAIL: external asset" >&2; exit 1; fi
@@ -111,6 +111,11 @@ tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions/$RISK/segments" -H 
 tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions/$RISK/end" -H 'Content-Type: application/json' -d '{"ended_at_ms":3000}' >/dev/null
 [ "$(tok "$SUP" "http://127.0.0.1:$PORT/api/v1/qa/reports/$RISK" | jq -r '.score >= 0')" = true ]
 [ "$(tok "$AGENT" "http://127.0.0.1:$PORT/api/v1/qa/reports/$RISK" -o /dev/null -w '%{http_code}')" = 403 ]
+
+# ops overview (admin)
+[ "$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/ops/overview" | jq -r '.calls.total >= 0')" = true ]
+[ "$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/ops/overview" | jq -r '.feedback.sources | length')" = 3 ]
+[ "$(tok "$AGENT" "http://127.0.0.1:$PORT/api/v1/ops/overview" -o /dev/null -w '%{http_code}')" = 403 ]
 
 # feedback summary and gaps (admin)
 GAPCALL="call-gap-$(date +%s)"

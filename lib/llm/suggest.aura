@@ -44,7 +44,8 @@
         "先确认订单/账号状态和客户诉求,再给出退款、发货或报修的可执行下一步。")))
 
 (define (llm:suggest-data! pool tenant call seg text chunks recent)
-  (let* ((context (let loop ((rs (reverse recent)) (acc ""))
+  (let* ((t0 (current-time-ms))
+         (context (let loop ((rs (reverse recent)) (acc ""))
                     (if (null? rs) acc
                         (loop (cdr rs)
                               (string-append acc (hash-ref (car rs) "speaker" "") ": "
@@ -68,9 +69,10 @@
          (id (db:with-tenant-fixed pool tenant
                (lambda (c)
                  (db:value c
-                   "INSERT INTO llm_suggestions (tenant_id, call_id, segment_index, source, model, body, created_at_ms, kb_refs) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb) RETURNING id"
+                   "INSERT INTO llm_suggestions (tenant_id, call_id, segment_index, source, model, body, created_at_ms, kb_refs, latency_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9) RETURNING id"
                    (list tenant call seg source model suggestion (as-int (current-time-ms))
-                         (json-encode (json-array (chunk-refs chunks)))))))))
+                         (json-encode (json-array (chunk-refs chunks)))
+                         (as-int (- (current-time-ms) t0))))))))
     (hash "id" id "segment_index" seg "text" suggestion "source" source
           "model" model "degraded" degraded "status" (hash-ref r "status" 0)
           "refs" (json-array (chunk-refs chunks)))))
