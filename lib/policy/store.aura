@@ -169,16 +169,22 @@
             (db:with-tenant-fixed pool tenant
               (lambda (c)
                 (db:transaction c
-                  (lambda ()
-                    (policy:apply-db! c tenant snap)
-                    (policy:audit! c tenant v "apply" "hot install" operator)))))
+                  (lambda () (policy:apply-db! c tenant snap)))))
             (policy:install! tenant snap (list-ref row 2))
-            (cons 200 (hash "version" v
+            (let ((ms (- (current-time-ms) t0)))
+              (db:with-tenant-fixed pool tenant
+                (lambda (c)
+                  (db:transaction c
+                    (lambda ()
+                      (policy:audit! c tenant v "apply"
+                                     (string-append "hot install latency_ms=" (number->string ms))
+                                     operator)))))
+              (cons 200 (hash "version" v
                             "source" (list-ref row 2)
-                            "latency_ms" (- (current-time-ms) t0)
+                            "latency_ms" ms
                             "sensitive" (length (hash-ref snap "sensitive" (list)))
                             "risk" (length (hash-ref snap "risk" (list)))
-                            "slot" (length (hash-ref snap "slot" (list))))))))))
+                            "slot" (length (hash-ref snap "slot" (list)))))))))))
 
 (define (policy:rollback! pool tenant target operator)
   (let ((row (db:with-tenant-fixed pool tenant (lambda (c) (policy:version-row c tenant target)))))
@@ -190,10 +196,19 @@
                (applied (policy:apply! pool tenant v operator)))
           (if (not (= (car applied) 200))
               applied
-              (cons 200 (hash "version" v
-                              "rolled_back_to" target
-                              "latency_ms" (hash-ref (cdr applied) "latency_ms")
-                              "source" (hash-ref saved "source"))))))))
+              (let ((ms (hash-ref (cdr applied) "latency_ms")))
+                (db:with-tenant-fixed pool tenant
+                  (lambda (c)
+                    (db:transaction c
+                      (lambda ()
+                        (policy:audit! c tenant v "rollback"
+                                       (string-append "target=" (number->string target)
+                                                      " latency_ms=" (number->string ms))
+                                       operator)))))
+                (cons 200 (hash "version" v
+                                "rolled_back_to" target
+                                "latency_ms" ms
+                                "source" (hash-ref saved "source")))))))))
 
 (define (policy:seed-tenant! pool tenant)
   (let ((n (db:with-tenant-fixed pool tenant

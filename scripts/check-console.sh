@@ -13,7 +13,7 @@ DB="${CONSOLE_PGDATABASE:-cs_console}"
 . scripts/prepare-packages.sh >/dev/null
 . .local-packages/env
 export PGDATABASE="$DB" CS_TOKENS="bench:agent:admin:$ADMIN,bench:agent:agent:$AGENT,bench:sup:supervisor:$SUP"
-export CS_HTTP_PORT="$PORT" CS_METRICS_PORT=0 CS_RESET=1
+export CS_HTTP_PORT="$PORT" CS_METRICS_PORT=0 CS_RESET=1 CS_PIPELINE_SYNC=1
 export AURA_PATH="$ROOT/vendor" AURA_PKG_PROJECT="$ROOT"
 unset AURA_SANDBOX AURA_ONNX_EXT DEEPSEEK_API_KEY LLM_API_KEY CS_EMBED_ENGINE
 LOG="$(mktemp)"; JS="$(mktemp)"
@@ -76,8 +76,14 @@ WET=$(printf '%s' "$PAYLOAD" | jq '.dry_run=false | .doc_id="import-doc"' | tok 
 CALL="call-console-$(date +%s)"
 tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions" -H 'Content-Type: application/json' -d "{\"call_id\":\"$CALL\",\"agent_id\":\"agent\",\"started_at_ms\":1000}" >/dev/null
 tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions/$CALL/segments" -H 'Content-Type: application/json' -d '{"segment_index":0,"speaker":"customer","text":"退款一直没到账，怎么办？","start_ms":1001,"end_ms":2500,"is_final":true}' >/dev/null
-SNAP=$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/sessions/$CALL")
-SID=$(printf '%s' "$SNAP" | jq -r '.suggestions[0].id // empty')
+SNAP=""
+SID=""
+for _ in $(seq 1 40); do
+  SNAP=$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/sessions/$CALL")
+  SID=$(printf '%s' "$SNAP" | jq -r '.suggestions[0].id // empty')
+  if [ -n "$SID" ]; then break; fi
+  sleep 0.25
+done
 [ -n "$SID" ]
 printf '%s' "$SNAP" | jq -e '.suggestions[0].refs | length >= 1' >/dev/null
 ACTIVE=$(tok "$ADMIN" "http://127.0.0.1:$PORT/api/v1/sessions?state=active&mine=1&limit=20")

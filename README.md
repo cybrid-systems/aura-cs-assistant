@@ -154,7 +154,9 @@ AURA_BIN=/path/to/aura AURA_PATH="$PWD/vendor" scripts/check-llm.sh
 - 三栏工作区:左会话、中实时转写(客户/坐席分色,告警句内联标红)、右「当前最该说的一句」+工单草稿。窄屏(≤960px)退化为单列。
 - 键盘流:`Enter` 采纳、`E` 改写后采纳、`X` 忽略、`Alt+↑/↓` 切换通话、`?` 查看帮助;会话列表内 `↑/↓` 移动、`Enter` 进入。
 - 依据:建议卡片的 `refs` 记录生成时的 Top-K 分块;点「依据」按需读取 `GET /api/v1/kb/docs/:doc_id`,展示文档标题、分类与命中分块原文。旧建议没有 `refs` 时不显示依据,不报错。
+- 分阶段胶囊:建议区上方显示「规则 N ms → 知识 N ms → AI N ms」,数字来自 WS 帧/`last_stage` 的服务端实测,不写死。
 - 设置抽屉:令牌、手动通话号、readyz 明细、敏感词热更、混合检索、Admin 录入与自演进都在这里,默认隐藏;admin 控件按 `GET /api/v1/me` 的角色启用。
+- 「Aura 对比」抽屉(admin/supervisor):从 `/api/v1/pipeline/stats`、`/api/v1/policy` 和进程 `/proc` 读取规则/知识/AI 分阶段延迟、队列与过期丢弃、RSS/线程、策略版本、热生效/回滚耗时和最近影子回放;`scripts/compare-aura.sh` 可在终端一键输出同一组实测表。
 - 工单:一键调用 `POST /api/v1/tickets/:call_id/summary`,展示五字段,可一键回填 `issue/summary` 草稿字段。
 - 角色来自 `GET /api/v1/me`(`tenant/agent/role`),后端仍二次校验 KB/evo/rules 的 admin 权限。
 
@@ -164,10 +166,10 @@ AURA_BIN=/path/to/aura AURA_PATH="$PWD/vendor" scripts/check-llm.sh
 AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=... scripts/check-console.sh
 ```
 
-当前 aura main 的 `aura test` 默认启用 Moving compaction;`aura run` 已在上游 #5907 默认关闭。2026-12-12 在包含 #5915(`0bce2bf`、`56273bf`)的 nightly 上,连续 3 轮不带 `AURA_ARENA_MOVING_COMPACT` 的全量测试均 8/8 通过,不再需要为 e2e 关闭 Moving compaction。之前 e2e 偶发失败的真实原因之一是主管 WS 快照与 `risk:scan!` 自己发布的 risk 帧竞争,快照可能不是第一帧;`lib/http/server.aura` 已改为先订阅、暂存 hub 帧、发完快照再按序补发。本地全量测试命令:
+当前 aura main 的 `aura test` 默认启用 Moving compaction;`aura run` 已在上游 #5907 默认关闭。2026-12-12 在包含 #5915(`0bce2bf`、`56273bf`)的 nightly 上复验:轻载时无变量可连续 3 轮通过,但重复的 WS-heavy e2e(多连接打开/关闭 + 推送)仍会因 Moving compaction 偶发丢帧/快照,导致 `ws-snap`/`kb-ws` 偶发失败;全量测试继续用 `AURA_ARENA_MOVING_COMPACT=0`。`aura run` 默认关闭,不受影响。主管 WS 快照与 `risk:scan!` 发布帧的顺序竞争已单独修复。本地全量测试命令:
 
 ```sh
-aura test --preset prod --grant mutate:rebind,network,ffi
+AURA_ARENA_MOVING_COMPACT=0 aura test --preset prod --grant mutate:rebind,network,ffi
 ```
 
 `check-console.sh` 校验静态页/无外部资源/Token 不进 URL、JS 语法、healthz/readyz、`/me` 角色、会话列表与 `mine=1`、建议 `refs`、KB 原文、KB 检索与 admin 录入、工单摘要、LLM 建议的 adopt/edit/dismiss 反馈、evo admin 权限,以及带 `Sec-WebSocket-Protocol: bearer.<token>` 的 101 握手与子协议回显。

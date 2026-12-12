@@ -106,6 +106,19 @@ try {
     assert.ok((snap.data.suggestions || []).some((s) => s.feedback === 'dismiss'));
   });
 
+  await step('分阶段胶囊：规则 → 知识 → AI', async () => {
+    await page.waitForSelector('#stage-line:not([hidden])', { timeout: 5000 });
+    await page.waitForFunction(() => {
+      const n = document.querySelector('#stage-total');
+      return n && n.textContent.includes('累计');
+    }, { timeout: 8000 });
+    const text = await page.$eval('#stage-line', (n) => n.textContent);
+    assert.ok(text.includes('规则'));
+    assert.ok(text.includes('知识'));
+    assert.ok(text.includes('AI'));
+    await page.screenshot({ path: path.join(ART, 'stage.png'), fullPage: true });
+  });
+
   await step('主管台：风险事件、提示、升级与质检', async () => {
     await api('POST', '/api/v1/risk/rules', {
       rule_key: 'agent_timeout', kind: 'agent_timeout', threshold: 0, level: 'important', enabled: true
@@ -194,6 +207,19 @@ try {
     await page.waitForSelector('#ops-chart rect');
     await page.screenshot({ path: path.join(ART, 'ops.png'), fullPage: true });
     assert.ok((await page.$$eval('#ops-chart rect', (ns) => ns.length)) >= 5);
+  });
+
+  await step('Aura 对比面板：实测延迟、策略版本与回放', async () => {
+    await page.click('#drawer-nav button[data-view="compare"]');
+    await page.waitForSelector('#compare-cards .compare-card');
+    await page.waitForFunction(() => {
+      const n = document.querySelector('#compare-msg');
+      return n && !n.textContent.includes('读取中');
+    }, { timeout: 5000 });
+    assert.ok((await page.$$eval('#compare-cards .compare-card', (ns) => ns.length)) >= 6);
+    const policy = await page.$eval('#compare-policy', (n) => n.textContent);
+    assert.ok(policy.includes('活动版本'));
+    await page.screenshot({ path: path.join(ART, 'aura-compare.png'), fullPage: true });
   });
 
   await step('无浏览器 console 错误', async () => {

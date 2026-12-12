@@ -133,13 +133,10 @@
                                          (stage (pipeline:stage "kb" seg version rules-ms kb-ms 0)))
                                     (metrics:observe! "pipeline_kb_ms" kb-ms)
                                     (live:push! *pipeline-pool* tenant call stage)
-                                    (if (llm:available?)
-                                        (pipeline:enqueue-llm! *pipeline-pool* tenant call seg text version
-                                                               (if (pair? hits) hits (list)) rules-ms kb-ms)
-                                        (begin
-                                          (metrics:observe! "pipeline_llm_ms" 0)
-                                          (live:push! *pipeline-pool* tenant call
-                                                      (pipeline:stage "llm" seg version rules-ms kb-ms 0)))))))))))
+                                    ; 没有 Key 时 llm:suggest-data! 会写本地模板兜底，
+                                    ; 慢路径仍要进入队列，坐席端才能看到降级建议。
+                                    (pipeline:enqueue-llm! *pipeline-pool* tenant call seg text version
+                                                           (if (pair? hits) hits (list)) rules-ms kb-ms))))))))
                 (loop)))))))
 
 (define (pipeline:enqueue-llm! pool tenant call seg text version chunks rules-ms kb-ms)

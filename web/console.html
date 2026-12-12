@@ -82,6 +82,15 @@
   .field.low input, .field.low select, .field.low textarea { border-color: var(--urgent); background: #fff5f5; }
   .ticket-bar { display: flex; flex-wrap: wrap; gap: 6px; }
   .ticket-bar button { margin: 0; }
+  .stage-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0 0 8px; font-size: 12px; color: var(--muted); }
+  .stage-pill { padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--soft); }
+  .stage-pill.on { background: #e8f3ee; border-color: #a7d8d1; color: #065f46; }
+  .stage-pill.wait { opacity: .55; }
+  .compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+  .compare-card { border: 1px solid var(--line); border-radius: 10px; padding: 10px; background: #fbfdff; }
+  .compare-card b { display: block; font-size: 12px; color: var(--muted); font-weight: 600; }
+  .compare-card span { display: block; margin-top: 2px; font-size: 19px; font-weight: 650; color: var(--navy); }
+  .compare-card small { color: var(--muted); font-size: 11px; }
   .drawer-backdrop { position: fixed; inset: 0; background: #10182066; z-index: 40; }
   .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 94vw); background: #fff; z-index: 41; display: flex; flex-direction: column; box-shadow: -12px 0 30px #10182033; }
   .drawer header { background: #fff; color: var(--ink); border-bottom: 1px solid var(--line); padding: 12px 16px; }
@@ -178,6 +187,12 @@
   <section class="right">
     <div class="pane-head"><h2>最该说的一句</h2><span class="muted">Enter 采纳 · E 改写 · X 忽略</span></div>
     <div class="pane-body">
+      <div class="stage-line" id="stage-line" hidden>
+        <span class="stage-pill" id="stage-rules">规则</span><span>→</span>
+        <span class="stage-pill wait" id="stage-kb">知识</span><span>→</span>
+        <span class="stage-pill wait" id="stage-llm">AI</span>
+        <span id="stage-total"></span>
+      </div>
       <div id="llm-suggestions"><div class="empty">等待客户说完一句</div></div>
       <div class="pane-head" style="margin:10px -12px 8px; padding-left:12px;"><h2>工单草稿</h2><button class="btn ghost small" id="summarize-ticket" type="button">AI 摘要</button></div>
       <div id="ticket-summary" hidden></div>
@@ -198,6 +213,7 @@
     <button data-view="feedback" type="button">反馈与缺口</button>
     <button data-view="supervisor" id="supervisor-nav" type="button" hidden>主管台</button>
     <button data-view="ops" id="ops-nav" type="button" hidden>运营看板</button>
+    <button data-view="compare" id="compare-nav" type="button" hidden>Aura 对比</button>
     <button data-view="search" type="button">检索测试</button>
     <button data-view="evo" type="button">演进</button>
   </div>
@@ -314,6 +330,22 @@
       <div class="group">
         <h3>反馈来源</h3>
         <div id="ops-feedback"></div>
+      </div>
+    </div>
+
+    <div class="drawer-view" data-view="compare" id="compare-view" hidden>
+      <div class="group">
+        <h3>Aura 差异化：分阶段延迟</h3>
+        <div class="row"><button class="btn small" id="compare-refresh" type="button">刷新</button><span class="muted" id="compare-msg"></span></div>
+        <div class="compare-grid" id="compare-cards"></div>
+      </div>
+      <div class="group">
+        <h3>活规则：版本与热生效</h3>
+        <div id="compare-policy"></div>
+      </div>
+      <div class="group">
+        <h3>影子回放与反馈</h3>
+        <div id="compare-replay"></div>
       </div>
     </div>
 
@@ -512,6 +544,8 @@
     if (supNav) supNav.hidden = !isSupervisor();
     const opsNav = $("ops-nav");
     if (opsNav) opsNav.hidden = ui.me.role !== "admin";
+    const compareNav = $("compare-nav");
+    if (compareNav) compareNav.hidden = !isSupervisor();
     if (!isSupervisor() && ui.supervisorSocket) {
       try { ui.supervisorSocket.close(); } catch (err) { /* closed */ }
       ui.supervisorSocket = null;
@@ -652,6 +686,7 @@
     ui.view = data;
     setText("call-state", (stateNames[data.state] || data.state || "未连接") + " · " + (data.call_id || ui.activeCall));
     renderTranscript(data);
+    renderStage(data);
     renderSuggestions(data.suggestions || [], reset);
     renderTicket(data.ticket);
     if (data.state === "closed") {
@@ -1003,6 +1038,104 @@
     showToast("AI 摘要已回填草稿");
   }
 
+  // ---------- 分阶段胶囊与 Aura 差异化面板 ----------
+  function fmtMs(v) { return (Number(v) || 0) + " ms"; }
+  function renderStage(data) {
+    const line = $("stage-line");
+    if (!line) return;
+    const st = data.stage || data.last_stage;
+    if (!st || !st.stage) return;
+    line.hidden = false;
+    const rules = $("stage-rules"), kb = $("stage-kb"), llm = $("stage-llm"), total = $("stage-total");
+    rules.textContent = "规则 " + fmtMs(st.rules_ms);
+    rules.className = "stage-pill on";
+    const kbDone = st.stage === "kb" || st.stage === "llm" || Number(st.kb_ms) > 0;
+    kb.textContent = "知识 " + (kbDone ? fmtMs(st.kb_ms) : "…");
+    kb.className = "stage-pill " + (kbDone ? "on" : "wait");
+    const llmDone = st.stage === "llm" || Number(st.llm_ms) > 0;
+    llm.textContent = "AI " + (llmDone ? fmtMs(st.llm_ms) : "…");
+    llm.className = "stage-pill " + (llmDone ? "on" : "wait");
+    const sum = Number(st.rules_ms || 0) + Number(st.kb_ms || 0) + Number(st.llm_ms || 0);
+    total.textContent = "第 " + ((Number(st.segment_index) || 0) + 1) + " 句 · 累计 " + fmtMs(sum);
+  }
+
+  function compareCard(label, value, note) {
+    const card = el("div", "compare-card");
+    card.appendChild(el("b", "", label));
+    card.appendChild(el("span", "", value));
+    card.appendChild(el("small", "", note));
+    return card;
+  }
+
+  function auditLatency(audit, action, sourcePrefix) {
+    const hit = (audit || []).find((x) => x.action === action &&
+      (!sourcePrefix || String(x.detail || "").includes("latency_ms=")));
+    if (!hit) return "—";
+    const m = String(hit.detail || "").match(/latency_ms=(\d+)/);
+    return m ? m[1] + " ms" : "—";
+  }
+
+  async function loadCompare() {
+    setText("compare-msg", "读取中…");
+    const [stats, pol] = await Promise.all([
+      api("GET", "/api/v1/pipeline/stats"),
+      api("GET", "/api/v1/policy")
+    ]);
+    if (!stats.ok) {
+      setText("compare-msg", (stats.data && stats.data.error) || "统计接口不可用");
+      return;
+    }
+    const s = stats.data;
+    const cards = $("compare-cards");
+    cards.textContent = "";
+    const totalStale = (Number(s.kb_stale) || 0) + (Number(s.llm_stale) || 0);
+    [
+      ["规则快路径", fmtMs(s.rules_ms_avg), "确定性 S-expr · " + (s.rules_samples || 0) + " 次"],
+      ["知识检索", fmtMs(s.kb_ms_avg), "BM25 + pgvector · " + (s.kb_samples || 0) + " 次"],
+      ["AI 话术", fmtMs(s.llm_ms_avg), "异步防抖 · " + (s.llm_samples || 0) + " 次"],
+      ["队列 / 丢弃", s.queue_depth + " / " + s.queue_dropped, "有界 worker 队列"],
+      ["过期丢弃", String(totalStale), "同会话新句取消旧结果"],
+      ["RSS / 线程", Math.round((Number(s.rss_kb) || 0) / 1024) + " MB / " + s.threads, "进程实测"]
+    ].forEach(([k, v, n]) => cards.appendChild(compareCard(k, v, n)));
+    const polBody = $("compare-policy");
+    polBody.textContent = "";
+    if (pol.ok) {
+      const active = pol.data.active || {};
+      const versions = pol.data.versions || [];
+      const audit = pol.data.audit || [];
+      polBody.appendChild(el("div", "muted", "活动版本 " + (active.version || "—") +
+        " · " + (active.source || "—") + " · 敏感词 " + (active.counts ? active.counts.sensitive : 0) +
+        " / 风险 " + (active.counts ? active.counts.risk : 0) + " / 词槽 " + (active.counts ? active.counts.slot : 0)));
+      const table = el("table", "evo");
+      const head = document.createElement("tr");
+      ["版本", "来源", "操作者", "时间"].forEach((h) => head.appendChild(el("th", "", h)));
+      table.appendChild(head);
+      versions.slice(0, 6).forEach((v) => {
+        const tr = document.createElement("tr");
+        [v.version, v.source, v.operator, new Date(v.created_at_ms).toLocaleString()].forEach((x) => tr.appendChild(el("td", "", x)));
+        table.appendChild(tr);
+      });
+      polBody.appendChild(table);
+      const applyMs = auditLatency(audit, "apply");
+      const rollbackMs = auditLatency(audit, "rollback");
+      polBody.appendChild(el("div", "chips", "热生效 " + applyMs + " · 回滚 " + rollbackMs));
+    } else {
+      polBody.appendChild(el("div", "empty", "策略接口需要 admin/supervisor"));
+    }
+    const replay = $("compare-replay");
+    replay.textContent = "";
+    const audit = pol.ok ? (pol.data.audit || []) : [];
+    const rp = audit.find((x) => x.action === "replay");
+    if (rp) {
+      const v = pol.data.active ? pol.data.active.version : "?";
+      replay.appendChild(el("div", "muted", "最近回放目标 v" + rp.version + "：" + rp.detail));
+      replay.appendChild(el("div", "muted", "影子回放只读历史合成会话，不写业务表；数字来自 policy_audit。"));
+    } else {
+      replay.appendChild(el("div", "muted", "尚无影子回放记录。调用 POST /api/v1/policy/versions/:version/replay 生成。"));
+    }
+    setText("compare-msg", "来自 /api/v1/pipeline/stats、/api/v1/policy 与进程 /proc");
+  }
+
   // ---------- 抽屉 ----------
   function openDrawer(view) {
     ui.drawer = view || ui.drawer || "connection";
@@ -1024,6 +1157,7 @@
     if (name === "feedback") loadFeedback();
     if (name === "supervisor") { loadSupervisor(); connectSupervisor(); }
     if (name === "ops") loadOps();
+    if (name === "compare") loadCompare();
   }
 
   // ---------- 反馈与缺口 ----------
@@ -1633,6 +1767,7 @@
   $("feedback-refresh").addEventListener("click", loadFeedback);
   $("coach-close").addEventListener("click", () => { $("coach-banner").hidden = true; });
   $("ops-refresh").addEventListener("click", loadOps);
+  $("compare-refresh").addEventListener("click", loadCompare);
   $("ops-days").addEventListener("change", loadOps);
   $("feedback-days").addEventListener("change", loadFeedback);
   $("kb-format").addEventListener("change", () => { ui.kbPreviewStamp = ""; $("kb-ingest").disabled = true; });
@@ -1693,6 +1828,7 @@
   setInterval(() => {
     if (ui.drawer === "supervisor" && isSupervisor()) loadSupervisor();
     if (ui.drawer === "ops" && ui.me.role === "admin") loadOps();
+    if (ui.drawer === "compare" && isSupervisor()) loadCompare();
   }, 8000);
 </script>
 </body>

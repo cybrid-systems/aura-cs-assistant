@@ -98,7 +98,7 @@ SET hnsw.iterative_scan = relaxed_order;
 | 线程峰值 | 116 | 114–116 |
 | 错误 | 0 | 4 轮干净轮次 0；另 1 轮出现 1 次已知 `500 handler failed`（约 1/1000），无 CellHeap |
 
-`AURA_ARENA_MOVING_COMPACT=0` 已从全量测试命令移除：连续 3 轮不带变量均 8/8 通过。
+`AURA_ARENA_MOVING_COMPACT=0` 仍是 `aura test` 的建议值：轻载无变量可过，但重复 WS-heavy e2e 在 Moving compaction 下偶发丢帧；`aura run` 默认关闭。
 之前 e2e 偶发失败的主因是主管 WS 快照与 `risk:scan!` 自己发布的 risk 帧竞争，
 现在先订阅、暂存 hub 帧、发完快照再补发；同时把请求路径的租户 RLS 上下文改为
 每次事务显式 `db:with-tenant-fixed`，避免并发 fiber 共享进程级上下文导致偶发 404。
