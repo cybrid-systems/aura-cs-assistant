@@ -42,4 +42,17 @@ jobs:
       - name: test
         run: |
           . .local-packages/env
-          aura test --preset prod --grant mutate:rebind,network,ffi
+          # e2e 单独跑：nightly 18645dcd 的增量 GC 会把单进程 RSS 推到 4.7 GiB
+          # 默认预算，且 densify-throttle 会拒绝 ticket-config 热更新（aura#5922）。
+          # 单元测试保持默认 prod 配置。
+          aura test --preset prod --grant mutate:rebind,network,ffi \
+            $(find tests -maxdepth 1 -name '*.aura' ! -name 'e2e.aura' | sort)
+      - name: e2e
+        env:
+          AURA_GC_INCREMENTAL: "0"
+          AURA_GC_CONCURRENT: "0"
+          # 绕过 aura#5922 的 densify-throttle 误判；上游修好后删除。
+          AURA_TYPED_AUDIT: "off"
+        run: |
+          . .local-packages/env
+          aura test --preset prod --grant mutate:rebind,network,ffi tests/e2e.aura
