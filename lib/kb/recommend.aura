@@ -104,7 +104,7 @@
 
 (define (kb:rank-conn c tenant query top-k vec)
   (kb:ensure-vector! c)
-  (if (or (not (string? query)) (null? (kb:features query)))
+  (if (or (not (string? query)) (not (vector? vec)))
       (list)
       (let ((docs (load-docs c tenant))
             (k (if (and (number? top-k) (> top-k 0)) (as-int top-k) kb:search-k)))
