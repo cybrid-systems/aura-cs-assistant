@@ -81,7 +81,7 @@ SET hnsw.iterative_scan = relaxed_order;
 阈值文件可以覆盖：`python3 bench/gate.py bench/out/summary.json --thresholds /tmp/low.json`
 （或 `BENCH_GATE_THRESHOLDS=/tmp/low.json`），把某个上限调低即可验证门槛会失败。
 
-## 运行时对齐（2026-12-12）
+## 运行时对齐（2026-12-12，Aura 内部旧运行时 vs 新运行时）
 
 旧记录来自升级前的 `bench/README.md`（`d45c1a2`）；新运行时是本机 `nightly 56273bf`
 （含 #5915 的 `0bce2bf`、`56273bf`），装在独立前缀 `~/.local/bin-56273bf`，
@@ -122,6 +122,111 @@ SET hnsw.iterative_scan = relaxed_order;
 - 检索热路径体检：40 条合成知识、同一 query 连续 20 次，ONNX 编码路径顺序平均 128 ms（查询向量缓存）vs 137 ms（关闭缓存），约 7%；标准压测 P50 由 BM25/pgvector/并发流量主导，缓存没有显著收益。按“无明显收益不引入复杂度”原则，未保留查询向量缓存；只保留 `kb:rank-conn` 不再重复做一次 `kb:features` 的小改动。
 - 一键 1080p 录屏：`scripts/record-demo-video.sh` 在临时端口/独立合成库录制三幕（同屏对比、演化剧场、Aura 实证面板）到 `tmp/demo-video/aura-stage4-demo.webm`（已 gitignore，不入库）；手动指南见 `docs/demo-video-guide.md`。
 - Chromium E2E 覆盖同屏对比与演化剧场，1920×1080 无滚动、无 console/pageerror；截图见 `.browser-e2e/*/demo-1920x1080.png` 与 `theater-1920x1080.png`。
+
+## 同机 Java 基线 vs Aura（#74，2026-12-13）
+
+为替代纯定性描述，`bench/java-baseline/` 提供一个最小代表性传统重栈：
+**Spring Boot 3.3.5（Tomcat + WebSocket + HikariCP）+ 标准 Java 规则模块 + 独立
+FastAPI/ONNX 512 维侧车**。它与 Aura 使用同一个 PostgreSQL 19 + pgvector 合成库、
+同一批 40 条知识、同一个 `bge-small-zh-v1.5` 512 维模型、同一套 BM25 + pgvector + RRF
+检索口径、同一个 mock LLM 和同一个 `loadgen.py` 负载。没有人为 sleep，也没有为让
+Java 显得慢而降低配置。
+
+一键复现（3 轮同口径）：
+
+```sh
+PG_BIN=/tmp/pg19env/bin PGPORT=54401 PGUSER=aura PGPASSWORD=aura \
+  scripts/bench-java-vs-aura.sh
+# 默认 3 轮；每轮 6 会话 + 6 检索 worker、50 路 WS、12s HTTP + 8s WS。
+# 临时端口 181xx/182xx/183xx，绝不占用 8080 或 dev:1 soak 的 18912。
+```
+
+Java 基线单独构建/运行：
+
+```sh
+export PGHOST=127.0.0.1 PGPORT=54401 PGUSER=cs_app PGPASSWORD=bench-app-pass PGDATABASE=cs_bench
+export CS_TOKENS='bench:agent:admin:bench-token'
+bench/java-baseline/run.sh --build
+```
+
+### 环境与参数（本轮实际值）
+
+| 项 | 值 |
+|---|---|
+| 机器 / OS | Debian 13，Linux 6.12.121+deb13-arm64，14 vCPU / 39 GiB |
+| PostgreSQL | 19.0 + pgvector，`127.0.0.1:54401`（本机临时实例） |
+| Aura | `aura nightly 56273bf`，`--preset prod --grant mutate:rebind,network,ffi` |
+| JDK | OpenJDK `21.0.13.1`（conda-forge build；`bootstrap-toolchain.sh` 在无 `JAVA_HOME` 时下载 Temurin 21） |
+| Maven | 3.9.16 |
+| Spring Boot / Tomcat / Hikari | 3.3.5 / `threads.max=200`、`max-connections=8192` / `maximum-pool-size=16` |
+| JVM | `-Xms256m -Xmx1g -XX:+UseG1GC -XX:MaxGCPauseMillis=200` |
+| ONNX 侧车 | Python 3.13 + FastAPI + onnxruntime 1.32，`intra_op_num_threads=2` |
+| 合成数据 | 40 条 KB 文档、每轮 50 通影子回放历史会话；mock LLM |
+| 负载 | 6 会话 worker + 6 检索 worker + 50 路 WS；HTTP 12s、WS 8s、100ms 推送 |
+
+### 3 轮中位数
+
+| 指标 | Java 基线（JVM + 侧车） | Aura 单进程 |
+|---|---:|---:|
+| 冷启动到 `/api/v1/readyz` 就绪 (ms) | 1,245 | 1,943 |
+| Java 侧车冷启动 (ms) | 315（308–552） | — |
+| 多进程总 RSS 峰值 (KB) | 678,256 | 986,944 |
+| 总线程峰值 | 104 | 31 |
+| keep-alive `/health` P50 (ms) | 0.7 | 97.0 |
+| 会话创建 P50 (ms) | 1.1 | 829.6 |
+| 转写 HTTP P50 / P95 (ms) | 3.3 / 56.4 | 280.0 / 552.3 |
+| 端到端建议可见 P50 / P95 (ms) | 47.8 / 70.1 | 6,826.0 / 7,116.3 |
+| 快照 P50 (ms) | 1.2 | 660.7 |
+| 混合检索 P50 (ms) | 37.8 | 3,629.7 |
+| WS 丢失帧（50 路） | 0 | 0 |
+| 规则变更生效 (ms) | 2,582 | 1,371 |
+| 规则回滚 (ms) | 3,527 | 642 |
+| 规则影子回放新增命中 | n/a | 50/50 |
+
+口径：`会话创建` 是 `POST /api/v1/sessions`；`转写 HTTP` 是
+`POST /api/v1/sessions/:call_id/segments`（含 agent 非 final 与 customer final）；
+`端到端建议可见` 是从 customer final 请求开始到快照出现至少一条 suggestion；
+`快照` 是每通会话结束后的 `GET /api/v1/sessions/:call_id`；`检索` 是
+`POST /api/v1/kb/search`（`top_k=5`）；RSS 是 `/proc/<pid>/statm` 对 JVM + 侧车、
+或 Aura 单进程每 200ms 采样求和的峰值；线程是同一组进程的 `/proc/<pid>/status`
+`Threads` 求和峰值。
+
+### 3 轮原始数据
+
+| 轮次 | 栈 | 冷启动 (ms) | 侧车 (ms) | RSS (KB) | 线程 | health P50 | 会话 P50 | 转写 P50/P95 | 检索 P50 | 端到端 P50 | WS lost | 规则生效/回滚 (ms) |
+|---:|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---|
+| 1 | Java | 1,223 | 315 | 679,680 | 103 | 0.7 | 1.1 | 2.8 / 47.0 | 32.8 | 40.0 | 0 | 2,528 / 3,527 |
+| 2 | Java | 1,991 | 552 | 678,256 | 104 | 0.8 | 1.4 | 3.5 / 71.4 | 48.6 | 59.2 | 0 | 3,861 / 4,036 |
+| 3 | Java | 1,245 | 308 | 676,300 | 106 | 0.6 | 1.1 | 3.3 / 56.4 | 37.8 | 47.8 | 0 | 2,582 / 2,868 |
+| 1 | Aura | 1,943 | — | 983,876 | 29 | 97.0 | 829.6 | 280.0 / 552.3 | 3,629.7 | 6,487.3 | 0 | 1,852 / 861 |
+| 2 | Aura | 2,209 | — | 1,010,456 | 31 | 102.3 | 1,042.8 | 318.1 / 574.1 | 3,855.3 | 7,116.3 | 0 | 1,371 / 642 |
+| 3 | Aura | 1,934 | — | 986,944 | 32 | 88.7 | 788.4 | 263.0 / 550.4 | 3,484.5 | 6,826.0 | 0 | 1,363 / 616 |
+
+Java 规则变更 = 改打包规则资源 → `mvn package` → 重启 → 发测试转写并确认
+`group-pressure` 升级命中；回滚 = 恢复规则 → 重新打包 → 重启 → 确认不再命中。
+Aura 规则变更 = 保存新策略版本 → 50 通影子回放 → 热生效 → 验证命中；
+回滚 = 回滚到旧版本 → 验证不再命中。Aura 的 `apply`/`rollback` API 本身分别为
+35–50ms / 39–118ms，上表是含影子回放、生效和验证的完整链路。
+
+### 解读与公平性
+
+- 这是**最小代表性** Java 栈：实现了 `/health`、租户上下文、会话/转写、混合检索、
+  WS、组合升级规则与规则重建/重启路径；没有实现 Aura 的工单草稿、风险扫描、
+  主管/QA/运营视图等额外功能。因此 Java 的会话/快照延迟应视为“最小传统栈”的
+  乐观上界，而不是功能完全对等的产品。
+- 两边使用同一 40 条知识、同一 512 维模型、同一 BM25/RRF、同一 mock LLM；
+  Java 侧车与 Aura 的 ONNX 都是 2 个 intra-op 线程。
+- 空闲单请求时，Aura 检索约 160ms、`/health` 约 4.3ms；上表是 6 检索 + 6 会话 +
+  50 路 WS 同负载下的 P50。Aura 当前 native ONNX 路径在同一负载下的并发伸缩
+  明显弱于 Java 侧车的 onnxruntime，这是实测差异，不是人为拖慢。
+- WS 丢失帧的“期望帧数”取自服务端 `ws_snapshot_ok_total + push_frames_total`
+  增量；两边都是 50 路、8s、100ms 推送、0 丢失。
+- 上表与“运行时对齐（2026-12-12）”不是同一口径：后者是 **Aura 自身旧运行时
+  vs 新运行时** 的内部优化记录，不是与 Java 的同机对比。
+
+原始数据与汇总在 `bench/java-baseline/out/`（`summary.json`、`summary.md`、
+`java-r*.json`、`aura-r*.json`、`cold.jsonl`、`rules.jsonl`、`env.json`），
+目录已 gitignore；重新运行脚本会覆盖。
 
 ## 最近一次标准压测
 

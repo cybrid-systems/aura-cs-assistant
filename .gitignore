@@ -15,3 +15,12 @@ __pycache__/
 tmp/demo-video/
 *.webm
 *.mp4
+
+# Java baseline build artifacts / local toolchain
+bench/java-baseline/target/
+bench/java-baseline/.venv/
+bench/java-baseline/.toolchain.env
+bench/java-baseline/*.log
+bench/java-baseline/sidecar/__pycache__/
+bench/java-baseline/out/
+*.jar
