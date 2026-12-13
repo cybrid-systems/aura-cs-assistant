@@ -106,22 +106,36 @@
   (kb:ensure-vector! c)
   (if (or (not (string? query)) (not (vector? vec)))
       (list)
-      (let ((docs (load-docs c tenant))
-            (k (if (and (number? top-k) (> top-k 0)) (as-int top-k) kb:search-k)))
+      (let* ((t0 (current-time-ms))
+             (docs (load-docs c tenant))
+             (k (if (and (number? top-k) (> top-k 0)) (as-int top-k) kb:search-k))
+             (t-load (current-time-ms))
+             (bm (if (null? docs) (list) (kb:bm25-rank query docs k)))
+             (t-bm25 (current-time-ms))
+             (vh (vector-hits c tenant vec k))
+             (t-vec (current-time-ms))
+             (fused (if (null? docs) (list) (kb:fuse bm vh k)))
+             (t-fuse (current-time-ms)))
+        (metrics:observe! "kb_rank_load_ms" (- t-load t0))
+        (metrics:observe! "kb_rank_bm25_ms" (- t-bm25 t-load))
+        (metrics:observe! "kb_rank_vec_ms" (- t-vec t-bm25))
+        (metrics:observe! "kb_rank_fuse_ms" (- t-fuse t-vec))
         (if (null? docs)
             (list)
-            (map public-hit
-                 (apply-feedback-rank
-                   c tenant
-                   (kb:fuse (kb:bm25-rank query docs k)
-                            (vector-hits c tenant vec k)
-                            k)))))))
+            (let ((ranked (apply-feedback-rank c tenant fused)))
+              (metrics:observe! "kb_rank_feedback_ms" (- (current-time-ms) t-fuse))
+              (map public-hit ranked))))))
 
 (define (kb:search pool tenant query top-k)
   (let* ((t0 (current-time-ms))
+         (t-embed (current-time-ms))
          (vec (kb:query-vector query))
-         (hits (db:with-tenant-fixed pool tenant (lambda (c) (kb:rank-conn c tenant query top-k vec)))))
-    (metrics:observe! "kb_search_duration_ms" (- (current-time-ms) t0))
+         (t-db (current-time-ms))
+         (hits (db:with-tenant-fixed pool tenant (lambda (c) (kb:rank-conn c tenant query top-k vec))))
+         (t-end (current-time-ms)))
+    (metrics:observe! "kb_search_embed_ms" (- t-db t-embed))
+    (metrics:observe! "kb_search_db_ms" (- t-end t-db))
+    (metrics:observe! "kb_search_duration_ms" (- t-end t0))
     (if (null? hits) (metrics:inc! "kb_empty_total") #f)
     hits))
 
@@ -201,22 +215,27 @@
                     (loop (cdr hs) (prior-insert h acc)))))))))
 
 (define (kb:on-customer-final! pool tenant call seg text . guard)
-  (let ((vec (kb:query-vector text)))
-    (db:with-tenant-fixed pool tenant
-      (lambda (c)
-        (db:transaction c
-          (lambda ()
-            (let ((hits (kb:rank-conn c tenant text kb:live-k vec)))
-              (if (and (pair? guard) (not ((car guard))))
-                  'stale
-                  (begin
-                    (kb:log-miss! c tenant call seg text hits)
-                    (let loop ((hs hits))
-                      (if (null? hs)
-                          hits
-                          (begin
-                            (insert-hit! c tenant call seg (car hs))
-                            (loop (cdr hs))))))))))))))
+  (let* ((t-embed (current-time-ms))
+         (vec (kb:query-vector text))
+         (t-db (current-time-ms))
+         (hits (db:with-tenant-fixed pool tenant
+                 (lambda (c)
+                   (db:transaction c
+                     (lambda ()
+                       (let ((hits (kb:rank-conn c tenant text kb:live-k vec)))
+                         (if (and (pair? guard) (not ((car guard))))
+                             'stale
+                             (begin
+                               (kb:log-miss! c tenant call seg text hits)
+                               (let loop ((hs hits))
+                                 (if (null? hs)
+                                     hits
+                                     (begin
+                                       (insert-hit! c tenant call seg (car hs))
+                                       (loop (cdr hs))))))))))))))
+    (metrics:observe! "kb_final_embed_ms" (- t-db t-embed))
+    (metrics:observe! "kb_final_db_ms" (- (current-time-ms) t-db))
+    hits))
 
 (define (text-or v)
   (if (string? v) v ""))

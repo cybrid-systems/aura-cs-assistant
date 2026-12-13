@@ -6,6 +6,7 @@
 (require "aura-pg/pool" all:)
 (require "std/list" all:)
 (require "std/string" all:)
+(require "lib/metrics")
 
 (define schema-statements
   (list
@@ -428,15 +429,20 @@
       #f))
 
 (define (db:with-tenant-fixed pool tenant proc)
-  (pg-with-connection pool
-    (lambda (c)
-      (db:ensure-clean! c)
-      (db:transaction c
-        (lambda ()
-          (db:exec c
-            "SELECT set_config('app.tenant_id', $1, true), set_config('app.admin', '0', true)"
-            (list (string-append tenant "")))
-          (proc c))))))
+  (let ((t-wait (current-time-ms)))
+    (pg-with-connection pool
+      (lambda (c)
+        (metrics:observe! "db_conn_wait_ms" (- (current-time-ms) t-wait))
+        (db:ensure-clean! c)
+        (let ((t-txn (current-time-ms)))
+          (let ((v (db:transaction c
+                     (lambda ()
+                       (db:exec c
+                         "SELECT set_config('app.tenant_id', $1, true), set_config('app.admin', '0', true)"
+                         (list (string-append tenant "")))
+                       (proc c)))))
+            (metrics:observe! "db_txn_ms" (- (current-time-ms) t-txn))
+            v))))))
 
 ; Admin work that must not depend on the process-global *ctx-admin* flag:
 ; every statement sets app.admin explicitly inside its own transaction.

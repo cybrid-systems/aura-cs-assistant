@@ -19,7 +19,27 @@
         "pipeline_rules_ms_count" "pipeline_rules_ms_sum"
         "pipeline_kb_ms_count" "pipeline_kb_ms_sum"
         "pipeline_llm_ms_count" "pipeline_llm_ms_sum"
-        "pipeline_escalation_ms_count" "pipeline_escalation_ms_sum"))
+        "pipeline_escalation_ms_count" "pipeline_escalation_ms_sum"
+        ; #76 分段定位：请求进入/鉴权、检索的向量化与 SQL、异步管线排队与分步。
+        "http_guard_ms_count" "http_guard_ms_sum"
+        "kb_search_embed_ms_count" "kb_search_embed_ms_sum"
+        "kb_search_db_ms_count" "kb_search_db_ms_sum"
+        "kb_final_embed_ms_count" "kb_final_embed_ms_sum"
+        "kb_final_db_ms_count" "kb_final_db_ms_sum"
+        "pipeline_kb_wait_ms_count" "pipeline_kb_wait_ms_sum"
+        "pipeline_kb_search_ms_count" "pipeline_kb_search_ms_sum"
+        "pipeline_ticket_ms_count" "pipeline_ticket_ms_sum"
+        "pipeline_llm_wait_ms_count" "pipeline_llm_wait_ms_sum"
+        "pipeline_llm_recent_ms_count" "pipeline_llm_recent_ms_sum"
+        "db_conn_wait_ms_count" "db_conn_wait_ms_sum"
+        "db_txn_ms_count" "db_txn_ms_sum"
+        "kb_rank_load_ms_count" "kb_rank_load_ms_sum"
+        "kb_rank_bm25_ms_count" "kb_rank_bm25_ms_sum"
+        "kb_rank_vec_ms_count" "kb_rank_vec_ms_sum"
+        "kb_rank_fuse_ms_count" "kb_rank_fuse_ms_sum"
+        "kb_rank_feedback_ms_count" "kb_rank_feedback_ms_sum"
+        "intake_ticket_ms_count" "intake_ticket_ms_sum"
+        "snapshot_live_ms_count" "snapshot_live_ms_sum"))
 
 (define *cells*
   (let loop ((ns metric-names) (h (hash)))

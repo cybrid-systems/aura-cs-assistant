@@ -139,9 +139,11 @@
 
 (define (api-guard proc)
   (lambda (req)
+    (let ((tg0 (current-time-ms)))
     (try
     (db:with-tenant (hash-ref req "tenant" "")
       (lambda ()
+      (metrics:observe! "http_guard_ms" (- (current-time-ms) tg0))
       (let* ((roles (route-roles req))
              (p (path-of req))
              (m (method-of req))
@@ -165,7 +167,7 @@
        (display "api-guard uncaught ") (display (method-of req))
        (display " ") (display (path-of req)) (display ": ")
        (display (if (string? e) e "<non-string>")) (newline)
-       (json-out 500 (hash "error" (if (string? e) e "internal")))))))
+       (json-out 500 (hash "error" (if (string? e) e "internal"))))))))
 
 (define (api-guard-roles roles proc)
   (api-guard (lambda (req)
@@ -289,7 +291,9 @@
   (let ((call (call-param req)))
     (if (not call)
         (json-out 400 (hash "error" "缺少 call_id"))
-        (let ((view (intake:live *pool* (hash-ref req "tenant") call -1 0)))
+        (let* ((tl (current-time-ms))
+               (view (intake:live *pool* (hash-ref req "tenant") call -1 0)))
+          (metrics:observe! "snapshot_live_ms" (- (current-time-ms) tl))
           (if view
               (begin
                 (let ((st (live:last-stage (hash-ref req "tenant") call)))

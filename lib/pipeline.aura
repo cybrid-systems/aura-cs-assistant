@@ -125,7 +125,8 @@
                      (list tenant call seg text version rules-ms
                            (if (pair? tag)
                                (let ((v (car tag))) (if (string? v) v ""))
-                               ""))
+                               "")
+                           (as-int (current-time-ms)))
                      "kb_queue_dropped_total"))
 
 (define (pipeline:refresh-ticket! tenant call)
@@ -136,7 +137,7 @@
 (define (pipeline:enqueue-ticket! pool tenant call rules-ms)
   (pipeline:enqueue! *kb-ch* *kb-depth*
                      (env-num "CS_PIPELINE_KB_QUEUE" 1024)
-                     (list tenant call 0 "" 0 rules-ms)
+                     (list tenant call 0 "" 0 rules-ms "" (as-int (current-time-ms)))
                      "kb_queue_dropped_total"))
 
 (define (pipeline:kb-worker)
@@ -154,11 +155,18 @@
                        (text (list-ref task 3)) (version (list-ref task 4))
                        (rules-ms (list-ref task 5))
                        (tag (if (>= (length task) 7) (list-ref task 6) ""))
+                       (enq (if (and (>= (length task) 8) (number? (list-ref task 7)))
+                                (list-ref task 7) 0))
                        (t0 (current-time-ms)))
+                  (if (> enq 0)
+                      (metrics:observe! "pipeline_kb_wait_ms" (- t0 enq))
+                      #f)
                   (if (string=? text "")
                       ; agent final：只刷新工单草稿，不跑知识检索。
                       (begin
-                        (try (pipeline:refresh-ticket! tenant call) (catch (e) #f))
+                        (let ((tt (current-time-ms)))
+                          (try (pipeline:refresh-ticket! tenant call) (catch (e) #f))
+                          (metrics:observe! "pipeline_ticket_ms" (- (current-time-ms) tt)))
                         (let ((kb-ms (- (current-time-ms) t0)))
                           (metrics:observe! "pipeline_kb_ms" kb-ms)
                           (pipeline:note! tag "kb" seg kb-ms)
@@ -170,10 +178,14 @@
                                  #f)
                           (begin
                             ; 工单草稿也移出请求路径；放在 KB 检索前，kb 帧能带上新草稿。
-                            (try (pipeline:refresh-ticket! tenant call) (catch (e) #f))
-                            (let ((hits (try (kb:on-customer-final! *pipeline-pool* tenant call seg text
+                            (let ((tt (current-time-ms)))
+                              (try (pipeline:refresh-ticket! tenant call) (catch (e) #f))
+                              (metrics:observe! "pipeline_ticket_ms" (- (current-time-ms) tt)))
+                            (let* ((tk (current-time-ms))
+                                   (hits (try (kb:on-customer-final! *pipeline-pool* tenant call seg text
                                                                      (lambda () (pipeline:current? call version)))
                                              (catch (e) #f))))
+                              (metrics:observe! "pipeline_kb_search_ms" (- (current-time-ms) tk))
                               (if (or (eq? hits 'stale) (not (pipeline:current? call version)))
                                   (begin (metrics:inc! "kb_stale_dropped_total")
                                          (pipeline:note! tag "kb-stale" seg 0)
@@ -196,7 +208,8 @@
                      (list tenant call seg text version chunks rules-ms kb-ms
                            (if (pair? tag)
                                (let ((v (car tag))) (if (string? v) v ""))
-                               ""))
+                               "")
+                           (as-int (current-time-ms)))
                      "llm_queue_dropped_total"))
 
 (define (pipeline:llm-worker)
@@ -215,12 +228,19 @@
                        (chunks (list-ref task 5)) (rules-ms (list-ref task 6))
                        (kb-ms (list-ref task 7))
                        (tag (if (>= (length task) 9) (list-ref task 8) ""))
+                       (enq (if (and (>= (length task) 10) (number? (list-ref task 9)))
+                                (list-ref task 9) 0))
                        (t0 (current-time-ms)))
+                  (if (> enq 0)
+                      (metrics:observe! "pipeline_llm_wait_ms" (- t0 enq))
+                      #f)
                   (if (not (pipeline:current? call version))
                       (begin (metrics:inc! "llm_stale_dropped_total")
                              (pipeline:note! tag "llm-stale" seg 0)
                              #f)
-                      (let ((recent (try (llm:recent *pipeline-pool* tenant call) (catch (e) (list)))))
+                      (let* ((tr (current-time-ms))
+                             (recent (try (llm:recent *pipeline-pool* tenant call) (catch (e) (list)))))
+                        (metrics:observe! "pipeline_llm_recent_ms" (- (current-time-ms) tr))
                         (let ((sug (try (llm:suggest-data! *pipeline-pool* tenant call seg text chunks recent
                                                            (lambda () (pipeline:current? call version)))
                                         (catch (e) #f))))

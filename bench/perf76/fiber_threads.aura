@@ -1,0 +1,8 @@
+(require "std/io" all:)
+(define (spawn-n n)
+  (let loop ((i 0))
+    (if (>= i n) #t
+        (begin (fiber:spawn (lambda () (fiber:sleep 15000))) (loop (+ i 1))))))
+(spawn-n 50)
+(display "spawned 50\n")
+(fiber:sleep 15000)

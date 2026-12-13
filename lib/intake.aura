@@ -1,5 +1,6 @@
 ; 通话会话与转写片段。final 片段才做敏感词匹配；同一通话同一词 5 分钟内去抖。
 (require "lib/db")
+(require "lib/metrics")
 (require "lib/alert/match")
 (require "lib/util")
 (require "lib/ticket/draft")
@@ -92,8 +93,10 @@
         ; 工单草稿是派生数据：refresh 失败不能连同一条事务一起把会话插入回滚，
         ; 也不该把已中止的事务留给连接池（25P02）。db:with 已按租户上下文开了
         ; 事务，这里用 savepoint 隔离。
-        (db:savepoint-try c "ticket_refresh"
-                          (lambda () (ticket:refresh! c tenant call)))
+        (let ((tt (current-time-ms)))
+          (db:savepoint-try c "ticket_refresh"
+                            (lambda () (ticket:refresh! c tenant call)))
+          (metrics:observe! "intake_ticket_ms" (- (current-time-ms) tt)))
         row))))
 
 (define (intake:end pool tenant call ended)
@@ -140,8 +143,10 @@
                             (policy:record-escalations! c tenant call seg esc-hits)
                             #f)
                         (if (and final? do-refresh)
-                            (db:savepoint-try c "ticket_refresh"
-                                              (lambda () (ticket:refresh! c tenant call)))
+                            (let ((tt (current-time-ms)))
+                              (db:savepoint-try c "ticket_refresh"
+                                                (lambda () (ticket:refresh! c tenant call)))
+                              (metrics:observe! "intake_ticket_ms" (- (current-time-ms) tt)))
                             #f)
                         (let ((events (if final? (risk:check-urgent-conn! c tenant call) (list))))
                           (hash "status" "stored"
