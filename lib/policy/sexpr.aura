@@ -10,6 +10,15 @@
 (define policy:max-risk 20)
 (define policy:max-slot 100)
 (define policy:max-guide 20)
+(define policy:max-escalation 32)
+(define policy:max-escalation-actions 8)
+(define policy:max-escalation-depth 8)
+(define policy:max-escalation-nodes 96)
+(define policy:pred-ops
+  (list "and" "or" "not" "=" "!=" ">=" "<=" ">" "<"
+        "contains" "contains-any" "in"))
+(define policy:escalation-vars
+  (list "text" "segment" "hits" "urgent-hits" "text-length" "speaker"))
 
 (define (policy:ws? c)
   (or (= c 32) (= c 10) (= c 13) (= c 9)))
@@ -20,7 +29,8 @@
   (or (and (>= c 65) (<= c 90))
       (and (>= c 97) (<= c 122))
       (policy:digit? c)
-      (= c 45) (= c 95) (= c 35) (= c 33) (= c 63) (= c 46) (= c 47)))
+      (= c 45) (= c 95) (= c 35) (= c 33) (= c 63) (= c 46) (= c 47)
+      (= c 60) (= c 61) (= c 62)))
 
 (define (policy:skip-ws s i)
   (if (and (< i (string-length s)) (policy:ws? (string-ref s i)))
@@ -200,6 +210,142 @@
         (error "guide key 不合法") #f)
     (list key value)))
 
+(define (policy:one-token? s lo hi)
+  (and (string? s) (>= (string-length s) lo) (<= (string-length s) hi)
+       (not (string-contains? s "\n")) (not (string-contains? s "\r"))))
+
+(define (policy:valid-rule-name? s)
+  (or (policy:one-token? s 1 48)
+      (error "升级规则名不合法")))
+
+(define (policy:valid-var? s)
+  (and (string? s) (policy:member? s policy:escalation-vars)))
+
+(define (policy:literal-scalar? x)
+  (cond ((policy:str x) #t)
+        ((policy:sym x)
+         (let ((s (cadr x)))
+           (or (string=? s "#t") (string=? s "#f")
+               (number? (string->number s))
+               (policy:valid-var? s))))
+        (else #f)))
+
+(define (policy:validate-scalar x what)
+  (if (not (policy:literal-scalar? x))
+      (error (string-append what " 只能引用字段或字面量"))
+      #f))
+
+(define (policy:validate-value-list x what)
+  (if (not (and (pair? x) (not (policy:atom? x))))
+      (error (string-append what " 需要字面量列表"))
+      (let loop ((xs x) (n 0))
+        (cond ((null? xs) n)
+              ((not (policy:literal-scalar? (car xs)))
+               (error (string-append what " 列表含非法值")))
+              (else (loop (cdr xs) (+ n 1)))))))
+
+; 严格白名单：递归检查深度、节点数、算子元数和字段名。
+(define (policy:validate-pred x depth nodes)
+  (if (> depth policy:max-escalation-depth)
+      (error "升级条件嵌套过深"))
+  (let ((n (+ nodes 1)))
+    (if (> n policy:max-escalation-nodes)
+        (error "升级条件节点过多"))
+    (cond
+      ((policy:atom? x)
+       (policy:validate-scalar x "升级条件字段")
+       n)
+      ((pair? x)
+       (let ((op (policy:head x)))
+         (if (not (and op (policy:member? op policy:pred-ops)))
+             (error (string-append "不允许的升级谓词: "
+                                   (if op op "未知")))
+             (let ((args (cdr x)) (argc (length (cdr x))))
+               (cond
+                 ((or (string=? op "and") (string=? op "or"))
+                  (if (< argc 1) (error (string-append op " 至少一个条件")))
+                  (let loop ((as args) (k n))
+                    (if (null? as) k
+                        (loop (cdr as)
+                              (policy:validate-pred (car as) (+ depth 1) k)))))
+                 ((string=? op "not")
+                  (if (not (= argc 1)) (error "not 需要一个条件"))
+                  (policy:validate-pred (car args) (+ depth 1) n))
+                 ((or (string=? op "=") (string=? op "!=")
+                      (string=? op ">=") (string=? op "<=")
+                      (string=? op ">") (string=? op "<"))
+                  (if (not (= argc 2)) (error (string-append op " 需要两个操作数")))
+                  (policy:validate-scalar (car args) op)
+                  (policy:validate-scalar (cadr args) op)
+                  (+ n 2))
+                 ((string=? op "contains")
+                  (if (not (or (= argc 1) (= argc 2)))
+                      (error "contains 需要 1 或 2 个参数"))
+                  (if (= argc 2)
+                      (policy:validate-scalar (car args) "contains"))
+                  (policy:validate-scalar (list-ref args (- argc 1)) "contains")
+                  (+ n argc))
+                 ((string=? op "contains-any")
+                  (if (not (or (= argc 1) (= argc 2)))
+                      (error "contains-any 需要 1 或 2 个参数"))
+                  (if (= argc 2)
+                      (policy:validate-scalar (car args) "contains-any"))
+                  (+ n argc (policy:validate-value-list
+                              (list-ref args (- argc 1)) "contains-any")))
+                 ((string=? op "in")
+                  (if (not (= argc 2)) (error "in 需要两个参数"))
+                  (policy:validate-scalar (car args) "in")
+                  (+ n 1 (policy:validate-value-list (cadr args) "in")))
+                 (else (error "不允许的升级谓词")))))))
+      (else (error "升级条件不是表达式")))))
+
+(define (policy:parse-action x)
+  (if (not (and (pair? x) (not (policy:atom? x))))
+      (error "升级动作必须是列表"))
+  (let ((op (policy:head x)) (args (cdr x)))
+    (cond
+      ((string=? op "escalate")
+       (if (not (= (length args) 1)) (error "escalate 需要一个级别"))
+       (let ((level (policy:text (car args))))
+         (if (not (and (string? level) (policy:valid-level? level)))
+             (error "escalate 级别不合法"))
+         (hash "kind" "escalate" "level" level)))
+      ((string=? op "tag")
+       (if (not (= (length args) 1)) (error "tag 需要一个标签"))
+       (let ((tag (policy:text (car args))))
+         (if (not (policy:one-token? tag 1 32)) (error "tag 标签不合法"))
+         (hash "kind" "tag" "tag" tag)))
+      ((string=? op "priority")
+       (if (not (= (length args) 1)) (error "priority 需要一个数值"))
+       (hash "kind" "priority"
+             "value" (policy:int (car args) 0 1000 "priority")))
+      (else (error (string-append "不允许的升级动作: "
+                                  (if op op "未知")))))))
+
+(define (policy:parse-rule x)
+  (if (not (and (pair? x) (= (length x) 4)
+                (string=? (or (policy:head x) "") "rule")))
+      (error "升级规则格式必须是 (rule <name> (when ...) (then ...))"))
+  (let* ((name (policy:sym (cadr x)))
+         (when-clause (list-ref x 2))
+         (then-clause (list-ref x 3)))
+    (policy:valid-rule-name? name)
+    (if (not (and (pair? when-clause) (= (length when-clause) 2)
+                  (string=? (or (policy:head when-clause) "") "when")))
+        (error "升级规则 when 格式不合法"))
+    (if (not (and (pair? then-clause)
+                  (>= (length then-clause) 2)
+                  (<= (length then-clause) (+ 1 policy:max-escalation-actions))
+                  (string=? (or (policy:head then-clause) "") "then")))
+        (error "升级规则 then 格式不合法"))
+    (let ((pred (cadr when-clause)))
+      (if (not (and (pair? pred) (not (policy:atom? pred))))
+          (error "升级条件必须是组合表达式"))
+      (policy:validate-pred pred 1 0)
+      (hash "name" name
+            "when" pred
+            "actions" (map policy:parse-action (cdr then-clause))))))
+
 (define (policy:section head body parse-one maxn)
   (if (> (length body) maxn) (error (string-append head " 条目过多")) #f)
   (map parse-one body))
@@ -212,7 +358,7 @@
     (let ((root-head (policy:head ast)))
     (if (not (and root-head (string=? root-head "policy-set")))
         (error "策略根必须是 policy-set")
-        (let loop ((xs (cdr ast)) (version #f) (sens (list)) (risk (list)) (slot (list)) (guide (list)))
+        (let loop ((xs (cdr ast)) (version #f) (sens (list)) (risk (list)) (slot (list)) (guide (list)) (esc (list)))
           (if (null? xs)
               (begin
                 (if (not (number? version)) (error "策略缺少 version") #f)
@@ -221,43 +367,234 @@
                 (if (policy:dup? slot (lambda (r) (string-append (car r) "#" (cadr r))))
                     (error "slot 重复") #f)
                 (if (policy:dup? guide car) (error "guide key 重复") #f)
+                (if (policy:dup? esc (lambda (r) (hash-ref r "name")))
+                    (error "升级规则名重复") #f)
                 (hash "version" version
                       "sensitive" sens
                       "risk" risk
                       "slot" slot
-                      "guide" guide))
+                      "guide" guide
+                      "escalation" esc))
               (let* ((clause (car xs))
                      (h (policy:head clause)))
                 (cond
                   ((not h) (error "策略条目不是列表"))
                   ((string=? h "version")
                    (let ((v (policy:int (cadr clause) 1 1000000000 "version")))
-                     (loop (cdr xs) v sens risk slot guide)))
+                     (loop (cdr xs) v sens risk slot guide esc)))
                   ((string=? h "sensitive")
                    (loop (cdr xs) version
                          (append sens (policy:section h (cdr clause) policy:parse-sensitive policy:max-sensitive))
-                         risk slot guide))
+                         risk slot guide esc))
                   ((string=? h "risk")
                    (loop (cdr xs) version sens
                          (append risk (policy:section h (cdr clause) policy:parse-risk policy:max-risk))
-                         slot guide))
+                         slot guide esc))
                   ((string=? h "slot")
-                   (loop (cdr xs) version sens risk
+                     (loop (cdr xs) version sens risk
                          (append slot (policy:section h (cdr clause) policy:parse-slot policy:max-slot))
-                         guide))
+                         guide esc))
                   ((string=? h "guide")
                    (loop (cdr xs) version sens risk slot
-                         (append guide (policy:section h (cdr clause) policy:parse-guide policy:max-guide))))
+                         (append guide (policy:section h (cdr clause) policy:parse-guide policy:max-guide))
+                         esc))
+                  ((string=? h "escalation-rules")
+                   (loop (cdr xs) version sens risk slot guide
+                         (append esc (policy:section h (cdr clause) policy:parse-rule policy:max-escalation))))
                   (else (error (string-append "不允许的策略形式: " h)))))))))))
 
 (define (policy:q s) (string-append "\"" (string-replace (string-replace s "\\" "\\\\") "\"" "\\\"") "\""))
 (define (policy:b v) (if v "#t" "#f"))
 
+(define (policy:join sep xs)
+  (foldl (lambda (acc x) (if (string=? acc "") x (string-append acc sep x))) "" xs))
+
+(define (policy:render-atom x)
+  (if (policy:str x) (policy:q (cadr x))
+      (if (policy:sym x) (cadr x) "?")))
+
+(define (policy:render-expr x)
+  (cond ((policy:atom? x) (policy:render-atom x))
+        ((pair? x) (string-append "(" (policy:join " " (map policy:render-expr x)) ")"))
+        (else "?")))
+
+(define (policy:render-action a)
+  (cond
+    ((string=? (hash-ref a "kind" "") "escalate")
+     (string-append "(escalate " (policy:q (hash-ref a "level" "")) ")"))
+    ((string=? (hash-ref a "kind" "") "tag")
+     (string-append "(tag " (policy:q (hash-ref a "tag" "")) ")"))
+    ((string=? (hash-ref a "kind" "") "priority")
+     (string-append "(priority " (number->string (hash-ref a "value" 0)) ")"))
+    (else "?")))
+
+(define (policy:render-rule r)
+  (string-append
+    "    (rule " (hash-ref r "name" "") "\n"
+    "      (when " (policy:render-expr (hash-ref r "when" (list))) ")\n"
+    "      (then " (policy:join " " (map policy:render-action (hash-ref r "actions" (list)))) "))\n"))
+
+; ── 组合条件求值：纯函数，不读写、不 eval、只查白名单字段 ──────────────
+
+(define (policy:var-default name)
+  (if (or (string=? name "text") (string=? name "speaker")) "" 0))
+
+(define (policy:resolve ctx x)
+  (cond
+    ((policy:str x) (cadr x))
+    ((policy:sym x)
+     (let ((s (cadr x)))
+       (cond ((string=? s "#t") #t)
+             ((string=? s "#f") #f)
+             ((number? (string->number s)) (as-int (string->number s)))
+             ((policy:valid-var? s) (hash-ref ctx s (policy:var-default s)))
+             (else #f))))
+    (else #f)))
+
+(define (policy:resolve-list ctx xs)
+  (map (lambda (x) (policy:resolve ctx x)) xs))
+
+(define (policy:member-val? v xs)
+  (and (pair? xs) (or (equal? v (car xs)) (policy:member-val? v (cdr xs)))))
+
+(define (policy:any-needle? hay needles)
+  (and (string? hay)
+       (let loop ((ns needles))
+         (and (pair? ns)
+              (or (and (string? (car ns)) (string-contains? hay (car ns)))
+                  (loop (cdr ns)))))))
+
+(define (policy:cmp op a b)
+  (cond ((string=? op "=") (equal? a b))
+        ((string=? op "!=") (not (equal? a b)))
+        ((not (and (number? a) (number? b))) #f)
+        ((string=? op ">=") (>= a b))
+        ((string=? op "<=") (<= a b))
+        ((string=? op ">") (> a b))
+        ((string=? op "<") (< a b))
+        (else #f)))
+
+(define (policy:clip-text s n)
+  (if (and (string? s) (> (string-length s) n))
+      (string-append (substring s 0 n) "…")
+      (if (string? s) s "")))
+
+(define (policy:trace-leaf x ok extra)
+  (hash-set! extra "expr" (policy:render-expr x))
+  (hash-set! extra "ok" ok)
+  extra)
+
+; 返回 (list 命中? 轨迹列表)。轨迹是结构化叶子/组合节点，前端和审计直接展示。
+(define (policy:eval-pred x ctx)
+  (let ((op (policy:head x)) (args (cdr x)))
+    (cond
+      ((string=? op "and")
+       (let loop ((as args) (tr (list)) (ok #t))
+         (if (or (null? as) (not ok))
+             (list ok (reverse (cons (policy:trace-leaf x ok (hash "op" "and")) tr)))
+             (let ((r (policy:eval-pred (car as) ctx)))
+               (loop (cdr as) (append tr (cadr r)) (car r))))))
+      ((string=? op "or")
+       (let loop ((as args) (tr (list)) (ok #f))
+         (if (or (null? as) ok)
+             (list ok (reverse (cons (policy:trace-leaf x ok (hash "op" "or")) tr)))
+             (let ((r (policy:eval-pred (car as) ctx)))
+               (loop (cdr as) (append tr (cadr r)) (car r))))))
+      ((string=? op "not")
+       (let ((r (policy:eval-pred (car args) ctx)))
+         (list (not (car r))
+               (append (cadr r) (list (policy:trace-leaf x (not (car r)) (hash "op" "not")))))))
+      ((or (string=? op "=") (string=? op "!=")
+           (string=? op ">=") (string=? op "<=")
+           (string=? op ">") (string=? op "<"))
+       (let* ((a (policy:resolve ctx (car args)))
+              (b (policy:resolve ctx (cadr args)))
+              (ok (policy:cmp op a b)))
+         (list ok (list (policy:trace-leaf
+                          x ok
+                          (hash "op" op "left" a "right" b))))))
+      ((string=? op "contains")
+       (let* ((explicit (= (length args) 2))
+              (hay (if explicit (policy:resolve ctx (car args))
+                       (hash-ref ctx "text" "")))
+              (needle (policy:resolve ctx (list-ref args (- (length args) 1))))
+              (ok (and (string? hay) (string? needle) (string-contains? hay needle))))
+         (list ok (list (policy:trace-leaf
+                          x ok (hash "op" "contains" "needle" needle
+                                     "haystack" (if (string? hay) (policy:clip-text hay 80) "")))))))
+      ((string=? op "contains-any")
+       (let* ((explicit (= (length args) 2))
+              (hay (if explicit (policy:resolve ctx (car args))
+                       (hash-ref ctx "text" "")))
+              (needles (policy:resolve-list
+                         ctx (list-ref args (- (length args) 1))))
+              (ok (policy:any-needle? hay needles)))
+         (list ok (list (policy:trace-leaf
+                          x ok (hash "op" "contains-any"
+                                     "needles" (json-array needles)))))))
+      ((string=? op "in")
+       (let* ((v (policy:resolve ctx (car args)))
+              (vs (policy:resolve-list ctx (cadr args)))
+              (ok (policy:member-val? v vs)))
+         (list ok (list (policy:trace-leaf
+                          x ok (hash "op" "in" "value" v
+                                     "allowed" (json-array vs)))))))
+      (else (list #f (list (policy:trace-leaf x #f (hash "op" "invalid"))))))))
+
+(define (policy:action-field actions kind key default)
+  (let loop ((as actions))
+    (cond ((null? as) default)
+          ((string=? (hash-ref (car as) "kind" "") kind)
+           (hash-ref (car as) key default))
+          (else (loop (cdr as))))))
+
+(define (policy:action-tags actions)
+  (let loop ((as actions) (acc (list)))
+    (if (null? as) (reverse acc)
+        (loop (cdr as)
+              (if (string=? (hash-ref (car as) "kind" "") "tag")
+                  (cons (hash-ref (car as) "tag" "") acc)
+                  acc)))))
+
+(define (policy:escalation-hit rule trace)
+  (let* ((actions (hash-ref rule "actions" (list)))
+         (tags (policy:action-tags actions)))
+    (hash "rule" (hash-ref rule "name" "")
+          "level" (policy:action-field actions "escalate" "level" "")
+          "priority" (policy:action-field actions "priority" "value" 0)
+          "tags" (json-array tags)
+          "tag_text" (policy:join "," tags)
+          "actions" (json-array actions)
+          "trace" (json-array trace))))
+
+(define (policy:evaluate-escalations snap ctx)
+  (if (not (hash? snap))
+      (list)
+      (let loop ((rs (hash-ref snap "escalation" (list))) (acc (list)))
+        (if (null? rs)
+            (reverse acc)
+            (let* ((rule (car rs))
+                   (result (try (policy:eval-pred (hash-ref rule "when") ctx)
+                                (catch (e) (list #f (list))))))
+              (loop (cdr rs)
+                    (if (car result)
+                        (cons (policy:escalation-hit rule (cadr result)) acc)
+                        acc)))))))
+
+(define (policy:escalation-names hits)
+  (map (lambda (h) (hash-ref h "rule" "")) hits))
+
+(define (policy:has-escalation? name hits)
+  (and (pair? hits)
+       (or (string=? name (hash-ref (car hits) "rule" ""))
+           (policy:has-escalation? name (cdr hits)))))
+
 (define (policy:render snap)
   (let ((sens (hash-ref snap "sensitive" (list)))
         (risk (hash-ref snap "risk" (list)))
         (slot (hash-ref snap "slot" (list)))
-        (guide (hash-ref snap "guide" (list))))
+        (guide (hash-ref snap "guide" (list)))
+        (esc (hash-ref snap "escalation" (list))))
     (string-append
       "(policy-set\n"
       "  (version " (number->string (hash-ref snap "version" 1)) ")\n"
@@ -277,4 +614,6 @@
       "  )\n  (guide\n"
       (foldl (lambda (acc r)
                    (string-append acc "    (" (car r) " " (number->string (cadr r)) ")\n")) "" guide)
+      "  )\n  (escalation-rules\n"
+      (foldl (lambda (acc r) (string-append acc (policy:render-rule r))) "" esc)
       "  )\n)")))

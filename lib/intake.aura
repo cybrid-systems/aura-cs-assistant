@@ -9,6 +9,7 @@
 (require "lib/qa")
 (require "lib/risk")
 (require "lib/policy/store")
+(require "lib/policy/escalation")
 
 (define (seg->hash row)
   (hash "segment_index" (list-ref row 0)
@@ -127,10 +128,17 @@
                                 (list tenant call seg speaker text start-ms end-ms final?))))
                   (if (not (db:inserted? result))
                       (hash "status" "duplicate" "alerts" (json-array (list)))
-                      (let ((alerts (if final?
-                                        (save-alerts c tenant call seg speaker end-ms
-                                                     (intake:hits tenant text))
-                                        (list))))
+                      (let* ((alerts (if final?
+                                         (save-alerts c tenant call seg speaker end-ms
+                                                      (intake:hits tenant text))
+                                         (list)))
+                             (esc (if final?
+                                      (policy:run-escalations tenant text seg alerts speaker)
+                                      (hash "hits" (list) "ms" 0)))
+                             (esc-hits (hash-ref esc "hits" (list))))
+                        (if (and final? (pair? esc-hits))
+                            (policy:record-escalations! c tenant call seg esc-hits)
+                            #f)
                         (if (and final? do-refresh)
                             (db:savepoint-try c "ticket_refresh"
                                               (lambda () (ticket:refresh! c tenant call)))
@@ -138,6 +146,8 @@
                         (let ((events (if final? (risk:check-urgent-conn! c tenant call) (list))))
                           (hash "status" "stored"
                                 "alerts" (json-array alerts)
+                                "escalations" (json-array esc-hits)
+                                "escalation_ms" (hash-ref esc "ms" 0)
                                 "risk_events" events)))))))))))))
 
 (define (intake:live pool tenant call after-seg after-alert)
@@ -164,6 +174,7 @@
                   #f)
               (let ((ticket (try (ticket:present c tenant call) (catch (e) #f))))
                 (if (hash? ticket) (hash-set! view "ticket" ticket) #f))
+              (hash-set! view "escalations" (json-array (policy:escalations-for c tenant call)))
               (hash-set! view "recommendations" (kb:list-call c tenant call))
               (hash-set! view "suggestions" (llm:list-call c tenant call))
               view))))))

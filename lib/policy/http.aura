@@ -41,7 +41,8 @@
                              "counts" (hash "sensitive" (length (hash-ref snap "sensitive" (list)))
                                             "risk" (length (hash-ref snap "risk" (list)))
                                             "slot" (length (hash-ref snap "slot" (list)))
-                                            "guide" (length (hash-ref snap "guide" (list)))))))))
+                                            "guide" (length (hash-ref snap "guide" (list)))
+                                            "escalation" (length (hash-ref snap "escalation" (list)))))))))
 
 (define (h-policy-get req)
   (let ((tenant (hash-ref req "tenant")))

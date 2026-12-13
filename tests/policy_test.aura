@@ -34,3 +34,49 @@
 (reject "reject-no-version" "(policy-set (sensitive (\"投诉\" important sensitive #t)))")
 (reject "reject-trailing" "(policy-set (version 1)) (policy-set (version 2))")
 (reject "reject-bad-slot" "(policy-set (version 1) (slot (service \"phone\" regex \"(\" #t)))")
+
+; 组合条件升级规则：白名单求值、命中轨迹、非法表达式拒绝。
+(define text2 "(policy-set
+  (version 7)
+  (sensitive (\"投诉\" important sensitive #t) (\"315\" urgent risk #t))
+  (risk (agent-timeout 20 important #t))
+  (slot)
+  (guide (kb-feedback-weight-milli 80))
+  (escalation-rules
+    (rule high-risk-combo
+      (when (and (contains \"投诉\") (>= hits 2)
+                 (contains-any (\"315\" \"媒体曝光\" \"法律诉讼\"))))
+      (then (escalate \"urgent\") (tag \"高危组合\") (priority 90)))
+    (rule priority-customer
+      (when (and (>= segment 3) (in speaker (\"customer\"))))
+      (then (tag \"老客户\") (priority 40)))))")
+
+(define snap2 (policy:load-text text2))
+(show "esc-count" (number->string (length (hash-ref snap2 "escalation"))))
+(show "esc-render" (if (string-contains? (policy:render snap2) "(rule high-risk-combo") "1" "0"))
+
+(define ctx (hash "text" "我要投诉 315 曝光" "segment" 3 "hits" 2
+                  "urgent-hits" 1 "text-length" 10 "speaker" "customer"))
+(define hit1 (policy:evaluate-escalations snap2 ctx))
+(show "esc-matched" (number->string (length hit1)))
+(show "esc-rule" (if (policy:has-escalation? "high-risk-combo" hit1) "1" "0"))
+(show "esc-level" (hash-ref (car hit1) "level" ""))
+(show "esc-priority" (number->string (hash-ref (car hit1) "priority" 0)))
+(show "esc-trace" (if (> (length (json-array (hash-ref (car hit1) "trace" (list)))) 0) "1" "0"))
+(show "esc-tags" (if (policy:has-escalation? "high-risk-combo" hit1) "1" "0"))
+
+(define miss (policy:evaluate-escalations snap2 (hash "text" "你好" "segment" 0
+                                                      "hits" 0 "urgent-hits" 0
+                                                      "text-length" 2 "speaker" "customer")))
+(show "esc-miss" (number->string (length miss)))
+
+(define (reject2 name bad)
+  (let ((r (try (policy:load-text bad) (catch (e) (if (string? e) e "error")))))
+    (show name (if (string? r) "1" "0"))))
+
+(reject2 "reject-pred-head" "(policy-set (version 1) (escalation-rules (rule x (when (exec \"rm\")) (then (escalate \"urgent\")))))")
+(reject2 "reject-pred-var" "(policy-set (version 1) (escalation-rules (rule x (when (>= foo 2)) (then (escalate \"urgent\")))))")
+(reject2 "reject-action" "(policy-set (version 1) (escalation-rules (rule x (when (contains \"投诉\")) (then (delete \"all\")))))")
+(reject2 "reject-dup-rule" "(policy-set (version 1) (escalation-rules (rule x (when (contains \"a\")) (then (tag \"a\"))) (rule x (when (contains \"b\")) (then (tag \"b\")))))")
+(reject2 "reject-bad-list" "(policy-set (version 1) (escalation-rules (rule x (when (contains-any (\"a\" (\"b\")))) (then (escalate \"urgent\")))))")
+(reject2 "reject-deep" "(policy-set (version 1) (escalation-rules (rule x (when (not (not (not (not (not (not (not (not (not (contains \"a\"))))))))))) (then (escalate \"urgent\")))))")
