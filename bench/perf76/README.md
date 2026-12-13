@@ -33,9 +33,9 @@ export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=aura PGDATABASE=cs
 aura run bench/perf76/pg_vector_param.aura --preset dev --grant network
 ```
 
-同一查询的 512 维向量参数：文本编码走 `pg-vector->text`（512 次
-`number->string`）；`pg-vector-binary` 走 pgvector 二进制格式。报告里的实测约
-13 ms vs 9 ms/query（空闲进程）。
+同一查询的 512 维向量参数：`text-forced` 走 `pg-vector->text`（512 次
+`number->string`）；`auto` 是普通 vector，登记 OID 后 aura-pg 自动走二进制；
+`binary` 是显式 `pg-vector-binary`。报告里的实测约 18 ms vs 10 ms/query（空闲进程）。
 
 ## 已提上游 issue
 

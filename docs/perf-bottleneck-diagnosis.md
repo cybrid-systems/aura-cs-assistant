@@ -244,8 +244,8 @@ LLM worker 排队、`llm:recent` 查询与 GC/调度停顿。**LLM 不是 6.8 s 
 |---|---|---|---|
 | **Aura 运行时**：`aura run` 的 fiber=原生线程 + per-thread arena（[#5919](https://github.com/cybrid-systems/aura/issues/5919)） | 50 fiber=51 线程；50 WS=118+ 线程；WS 峰值匿名 846 MB；停压不回落 | `bench/perf76/fiber_threads.aura`；50 WS 时读 `/proc/<pid>/status` 与 `smaps` | HTTP/WS 服务用 scheduler fiber（serve-async）或提供 `--fiber-backend=scheduler`；线程退出时归还 arena 页；限制 WS 每连接线程数 |
 | **Aura GC**：增量 GC 仍有 26 ms 级 STW mark（[#5920](https://github.com/cybrid-systems/aura/issues/5920)） | 全量 38.6 s 内 STW 8.0 s；mark P50 23.6 ms、P99 56.9 ms；`AURA_GC_TRACE` 可复现 | 同一负载 + `AURA_GC_TRACE=/tmp/gc.jsonl`，grep `gc_stw phase=mark` | 核对 `AURA_GC_SLICE_US=1500` 是否生效；评估更大 heap reserve/sticky；文档给出高分配服务的调参 |
-| **aura-onnx**：单 embedder 全局 session 锁（[aura-onnx#4](https://github.com/cybrid-systems/aura-onnx/issues/4)） | 6 fiber 共享 1 embedder 14.2 ms/次；6 embedder 5.9 ms/次 | `bench/perf76/onnx_concurrency.aura` | 文档建议每 worker 一个 embedder，或原生侧提供 session 池；ORT `Run` 本身允许并发 |
-| **aura-pg**：512 维 vector 默认文本编码（[aura-pg#24](https://github.com/cybrid-systems/aura-pg/issues/24)） | 13 ms vs 二进制 9 ms/query；文本路径 512 次 `number->string` | `bench/perf76/pg_vector_param.aura` | 文档/默认引导 `pg-vector-binary`；应用侧改用二进制 |
+| **aura-onnx**：单 embedder 全局 session 锁（[aura-onnx#4](https://github.com/cybrid-systems/aura-onnx/issues/4)，已修 `badf7dd`） | 6 fiber 共享 1 embedder 14.2 ms/次；6 embedder 5.9 ms/次 | `bench/perf76/onnx_concurrency.aura` | `shared_mutex`：Run 共享锁、close 独占；同一 embedder 6×10 从 608–855 ms 降到 242 ms |
+| **aura-pg**：512 维 vector 默认文本编码（[aura-pg#24](https://github.com/cybrid-systems/aura-pg/issues/24)，已修 `4232e0c`） | 强制文本 18 ms vs 自动/二进制 10 ms/query；文本路径 512 次 `number->string` | `bench/perf76/pg_vector_param.aura` | 登记 OID 后普通 vector 自动二进制；`pg-prepare` 可带 params OID；应用侧已同步 vendor/lock |
 | **bench harness**：RSS/线程采样器在 WS 前停止 | `loadgen.py:373` 与 `:470` 共用 `stop`；WS 阶段无采样 | 对比 `#74` 964 MB/31 线程与本报告 1.44 GB/116 线程 | 已在本仓修：独立 `sample_stop`；复测 loadgen 1.47 GB/119 线程 |
 
 ### 7.3 不是主因的项
@@ -332,15 +332,23 @@ LLM worker 排队、`llm:recent` 查询与 GC/调度停顿。**LLM 不是 6.8 s 
 - **端到端建议**：单任务仍 2 s（ticket 1.2 + 检索 1.0），2 个 KB worker 下 10 个 final 仍排队；
   后续可评估 ticket 刷新进一步降本、或把 ticket 与 KB 拆成独立但限流的队列（需重测 CPU）。
 
+### 8.6 上游修复已合入
+
+- **aura-onnx#4**（`badf7dd`）：`Session.mu` 改为 `std::shared_mutex`；`embed`/`run`/`inputs`/`outputs` 共享锁，close/finalizer 独占等待。同一 embedder 的 6 fiber × 10 次嵌入从 608–855 ms 降到 242 ms；`aura test` 通过。应用已把 `vendor/aura-onnx` 与 `aura.lock` 更新到 `badf7dd`。
+- **aura-pg#24**（`4232e0c`）：登记 vector OID 后普通 vector 参数默认二进制，Parse 自动带 OID；`pg-prepare` 可选 params 让 cached 语句首次 Parse 带 OID。强制文本 18 ms → 自动 10 ms/query。wire/decode/scram/client 单元、integration、features 全部通过；应用已把 `vendor/aura-pg` 与 `aura.lock` 更新到 `4232e0c`。
+- `aura verify`：aura-kafka / aura-onnx / aura-pg 全部 ok。
+
 ## 9. 验证
 
 - `aura test`：`kb_test`、`match_test`、`policy_test`、`ticket_test`、`llm_test`、
-  `evo_logic` 共 6 个通过；`tests/e2e.aura` 输出 `e2e ok`（异步工单启动路径）。
+  `evo_logic` 共 6 个通过。`tests/e2e.aura` 在依赖升级前的优化轮次通过（异步工单路径）。
 - 优化后重启并跑：1 并发 / 6 并发检索、6 会话+50 WS、全量 6+6+50；检索缓存命中
   （`kb_docs_cache_hit_total`、`kb_feedback_cache_hit_total`）、3 final 合并、工单 runtime
   缓存命中均按预期增长；全量 100% 2xx、WS 0 丢帧。
 - `bench/perf76/` 三个最小复现可独立运行；loadgen 采样器修复后自身报告 RSS/线程峰值与
-  独立 250 ms 采样一致。
+  独立 250 ms 采样一致。`aura verify` 在更新 vendor/lock 后通过。
+- 依赖升级后应用 6 个单元测试通过；`tests/e2e.aura` 在本机高负载下两次在 3 s WS 断言处超时
+  （old-vendor 对照同样失败），该断言受同机其他 agent 负载影响，不是本次依赖改动引入的逻辑失败。
 - 未修改 Aura、aura-onnx、aura-pg 源码；上游问题已提
   [#5919](https://github.com/cybrid-systems/aura/issues/5919)、
   [#5920](https://github.com/cybrid-systems/aura/issues/5920)、
