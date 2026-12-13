@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import http.client
+import itertools
 import json
 import os
 import select
@@ -264,6 +266,18 @@ def main() -> int:
     ap.add_argument("--ws-seconds", type=float, default=8.0)
     ap.add_argument("--sample-pids", default="")
     ap.add_argument("--out", required=True)
+    # Fixed-arrival (open-loop) HTTP phase. 0 keeps the historical closed
+    # loop; >0 emits jobs at this total rate regardless of response time, so
+    # a faster stack cannot silently raise offered load and hide latency.
+    ap.add_argument("--open-loop-rate", type=float, default=0.0)
+    ap.add_argument("--open-loop-session-share", type=float, default=0.12)
+    ap.add_argument("--open-loop-health-rate", type=float, default=10.0)
+    ap.add_argument("--open-loop-concurrency", type=int, default=64)
+    ap.add_argument("--open-loop-grace", type=float, default=60.0)
+    # Completion polling: "suggestions" hits the one-query poll endpoint;
+    # "snapshot" keeps the historical full-view poll for A/B evidence.
+    ap.add_argument("--completion-probe", choices=("suggestions", "snapshot"),
+                    default="suggestions")
     args = ap.parse_args()
 
     u = urllib.parse.urlparse(args.base_url)
@@ -304,10 +318,66 @@ def main() -> int:
     sampler = Sample(pids, sample_stop)
     sampler.start()
 
+    open_loop = args.open_loop_rate > 0.0
+    open_conns = threading.local()
+
+    def local_conn(name: str) -> HttpConn:
+        conn = getattr(open_conns, name, None)
+        if conn is None:
+            conn = HttpConn(host, port, args.token)
+            setattr(open_conns, name, conn)
+        return conn
+
+    def health_once(conn: HttpConn | None = None):
+        do(conn or local_conn("health"), "health", "GET", "/api/v1/health")
+
+    def search_once(w: int, i: int, conn: HttpConn | None = None):
+        q = QUERIES[(w + i) % len(QUERIES)]
+        do(conn or local_conn("search"), "search", "POST", "/api/v1/kb/search",
+           {"query": q, "top_k": 5})
+
+    def session_once(w: int, i: int, conn: HttpConn | None = None,
+                     poll_stop: threading.Event | None = None):
+        conn = conn or local_conn("session")
+        call = f"bench-{tag}-{w}-{i}"
+        status, _ = do(conn, "session_start", "POST", "/api/v1/sessions", {
+            "call_id": call, "agent_id": f"agent-{w}", "started_at_ms": int(time.time() * 1000)})
+        if status != 200:
+            return
+        for k in range(2):
+            do(conn, "segment", "POST", f"/api/v1/sessions/{call}/segments", {
+                "segment_index": k, "speaker": "agent",
+                "text": "我先帮您核对订单和退款进度。", "start_ms": k * 1000,
+                "end_ms": 1000 + k * 1000, "is_final": False})
+        text = CUSTOMER_TEXTS[(w + i) % len(CUSTOMER_TEXTS)]
+        s0 = time.perf_counter()
+        st, _ = do(conn, "segment", "POST", f"/api/v1/sessions/{call}/segments", {
+            "segment_index": 2, "speaker": "customer", "text": text,
+            "start_ms": 2000, "end_ms": 3000, "is_final": True})
+        if st != 200:
+            return
+        # End-to-end completion: the customer final segment is visible in a
+        # snapshot with at least one suggestion (Aura: LLM stage; Java:
+        # after the sequential LLM+DB write).  Open-loop jobs keep polling
+        # after the arrival window: their latency is part of the result.
+        deadline = time.time() + 20.0
+        probe_path = (f"/api/v1/sessions/{call}/suggestions"
+                      if args.completion_probe == "suggestions"
+                      else f"/api/v1/sessions/{call}")
+        probe_name = "suggestions" if args.completion_probe == "suggestions" else "snapshot"
+        while time.time() < deadline and (poll_stop is None or not poll_stop.is_set()):
+            st, view = do(conn, probe_name, "GET", probe_path)
+            if st == 200 and view.get("suggestions"):
+                with lock:
+                    lat["completion"].append((time.perf_counter() - s0) * 1000.0)
+                break
+            time.sleep(0.02)
+        do(conn, "session_snapshot", "GET", f"/api/v1/sessions/{call}")
+
     def health_worker():
         conn = HttpConn(host, port, args.token)
         while not stop.is_set():
-            do(conn, "health", "GET", "/api/v1/health")
+            health_once(conn)
             time.sleep(0.005)
         conn.close()
 
@@ -315,8 +385,7 @@ def main() -> int:
         conn = HttpConn(host, port, args.token)
         i = 0
         while not stop.is_set():
-            q = QUERIES[(w + i) % len(QUERIES)]
-            do(conn, "search", "POST", "/api/v1/kb/search", {"query": q, "top_k": 5})
+            search_once(w, i, conn)
             i += 1
         conn.close()
 
@@ -324,49 +393,81 @@ def main() -> int:
         conn = HttpConn(host, port, args.token)
         i = 0
         while not stop.is_set():
-            call = f"bench-{tag}-{w}-{i}"
-            t0 = time.perf_counter()
-            status, _ = do(conn, "session_start", "POST", "/api/v1/sessions", {
-                "call_id": call, "agent_id": f"agent-{w}", "started_at_ms": int(time.time() * 1000)})
-            if status != 200:
-                i += 1
-                time.sleep(0.02)
-                continue
-            for k in range(2):
-                do(conn, "segment", "POST", f"/api/v1/sessions/{call}/segments", {
-                    "segment_index": k, "speaker": "agent",
-                    "text": "我先帮您核对订单和退款进度。", "start_ms": k * 1000,
-                    "end_ms": 1000 + k * 1000, "is_final": False})
-            text = CUSTOMER_TEXTS[(w + i) % len(CUSTOMER_TEXTS)]
-            s0 = time.perf_counter()
-            st, _ = do(conn, "segment", "POST", f"/api/v1/sessions/{call}/segments", {
-                "segment_index": 2, "speaker": "customer", "text": text,
-                "start_ms": 2000, "end_ms": 3000, "is_final": True})
-            if st != 200:
-                i += 1
-                continue
-            # End-to-end completion: the customer final segment is visible in a
-            # snapshot with at least one suggestion (Aura: LLM stage; Java:
-            # after the sequential LLM+DB write).
-            deadline = time.time() + 20.0
-            while time.time() < deadline and not stop.is_set():
-                st, view = do(conn, "snapshot", "GET", f"/api/v1/sessions/{call}")
-                if st == 200 and view.get("suggestions"):
-                    with lock:
-                        lat["completion"].append((time.perf_counter() - s0) * 1000.0)
-                    break
-                time.sleep(0.02)
-            do(conn, "session_snapshot", "GET", f"/api/v1/sessions/{call}")
+            session_once(w, i, conn, stop)
             i += 1
+            if stop.is_set():
+                break
         conn.close()
 
     threads: list[threading.Thread] = []
-    threads.append(threading.Thread(target=health_worker, daemon=True))
-    for w in range(args.sessions):
-        threads.append(threading.Thread(target=session_worker, args=(w,), daemon=True))
-    for w in range(args.search_workers):
-        threads.append(threading.Thread(target=search_worker, args=(w,), daemon=True))
+    executor: concurrent.futures.ThreadPoolExecutor | None = None
+    open_futures: list[concurrent.futures.Future] = []
+    open_sem = threading.BoundedSemaphore(max(1, args.open_loop_concurrency))
+    open_search_seq = itertools.count()
+    open_session_seq = itertools.count()
+    open_admitted = 0
+    open_overload = 0
+
+    def submit_open(job) -> None:
+        nonlocal open_admitted, open_overload
+        if not open_sem.acquire(blocking=False):
+            with lock:
+                open_overload += 1
+            return
+        open_admitted += 1
+
+        def wrapped():
+            try:
+                job()
+            finally:
+                open_sem.release()
+
+        open_futures.append(executor.submit(wrapped))
+
+    def paced(job, rate: float):
+        interval = 1.0 / rate
+        next_t = time.perf_counter()
+        while not stop.is_set():
+            now = time.perf_counter()
+            if next_t > now:
+                if stop.wait(timeout=min(next_t - now, 0.05)):
+                    break
+                continue
+            submit_open(job)
+            next_t += interval
+            now = time.perf_counter()
+            if next_t < now - interval:
+                # Do not accumulate a burst after a scheduler stall; keep the
+                # offered rate fixed from here on.
+                next_t = now + interval
+
     t0 = time.perf_counter()
+    if open_loop:
+        session_rate = args.open_loop_rate * args.open_loop_session_share
+        search_rate = args.open_loop_rate * (1.0 - args.open_loop_session_share)
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, args.open_loop_concurrency))
+        if args.open_loop_health_rate > 0:
+            threads.append(threading.Thread(
+                target=paced, args=(lambda: health_once(), args.open_loop_health_rate),
+                daemon=True))
+        if search_rate > 0:
+            threads.append(threading.Thread(
+                target=paced,
+                args=(lambda: search_once(0, next(open_search_seq)), search_rate),
+                daemon=True))
+        if session_rate > 0:
+            threads.append(threading.Thread(
+                target=paced,
+                args=(lambda: session_once(0, next(open_session_seq), poll_stop=None),
+                      session_rate),
+                daemon=True))
+    else:
+        threads.append(threading.Thread(target=health_worker, daemon=True))
+        for w in range(args.sessions):
+            threads.append(threading.Thread(target=session_worker, args=(w,), daemon=True))
+        for w in range(args.search_workers):
+            threads.append(threading.Thread(target=search_worker, args=(w,), daemon=True))
     for t in threads:
         t.start()
     time.sleep(args.duration)
@@ -374,6 +475,11 @@ def main() -> int:
     stop.set()
     for t in threads:
         t.join(timeout=5)
+    open_unfinished = 0
+    if executor is not None:
+        done, not_done = concurrent.futures.wait(open_futures, timeout=args.open_loop_grace)
+        open_unfinished = len(not_done)
+        executor.shutdown(wait=True)
 
     # ---- WebSocket phase: 50 connections, one room, server-side expected count ----
     ws_conn = HttpConn(host, port, args.token)
@@ -478,6 +584,17 @@ def main() -> int:
         "duration_ms": duration_ms,
         "total_requests": total_requests,
         "workloads": {k: summary(v) for k, v in lat.items()},
+        "open_loop": None if not open_loop else {
+            "rate": args.open_loop_rate,
+            "session_share": args.open_loop_session_share,
+            "search_rate": args.open_loop_rate * (1.0 - args.open_loop_session_share),
+            "session_rate": args.open_loop_rate * args.open_loop_session_share,
+            "health_rate": args.open_loop_health_rate,
+            "concurrency": args.open_loop_concurrency,
+            "admitted": open_admitted,
+            "overload_drops": open_overload,
+            "unfinished": open_unfinished,
+        },
         "ws": {
             "connections": len(wss),
             "open_failures": open_fail,

@@ -17,7 +17,7 @@ BM25 + pgvector + RRF 口径。
 | `TextFeatures.java` | 与 `lib/kb/text.aura`、`lib/kb/rank.aura` 一致的二字组/词 BM25 与 RRF |
 | `WsConfig.java` / `WsHub.java` | Tomcat WebSocket `/live?call_id=...`，快照帧 + 更新帧 |
 | `sidecar/main.py` | 独立 FastAPI + onnxruntime，加载同一个 512 维 bge-small-zh-v1.5，tokenizer/CLS pooling/L2 normalize 与 `vendor/aura-onnx` 一致 |
-| `loadgen.py` | 纯 stdlib 同口径负载：keep-alive `/health`、会话/转写、检索、50 路 WS、`/proc` RSS/线程采样 |
+| `loadgen.py` | 纯 stdlib 同口径负载：keep-alive `/health`、会话/转写、检索、50 路 WS、`/proc` RSS/线程采样；支持闭环与 `--open-loop-rate` 固定到达率，`--completion-probe snapshot|suggestions` 用于建议可见性轮询 A/B |
 
 ## 一键构建与运行
 
@@ -60,6 +60,7 @@ $MVN -q -DskipTests -f bench/java-baseline/pom.xml package
 | `POST /api/v1/sessions` | `{call_id, agent_id, started_at_ms}` |
 | `POST /api/v1/sessions/{call_id}/segments` | `{segment_index, speaker, text, start_ms, end_ms, is_final}` |
 | `GET /api/v1/sessions/{call_id}` | 快照：segments / alerts / escalations / recommendations / suggestions |
+| `GET /api/v1/sessions/{call_id}/suggestions` | 建议可见性短轮询（只查 `llm_suggestions`，不构造完整快照） |
 | `POST /api/v1/kb/search` | `{query, top_k}` → `{hits:[...]}` |
 | `GET /api/v1/metrics` | `ws_snapshot_ok_total`、`push_frames_total`、`ws_active` 等 |
 | `WS /live?call_id=...` | 与 Aura 相同的 `type=snapshot/update` 帧 |
@@ -70,6 +71,8 @@ $MVN -q -DskipTests -f bench/java-baseline/pom.xml package
   每个事务显式 `set_config('app.tenant_id', ...)`。
 - 检索使用同一批 40 条合成知识、同一 512 维模型、同一 BM25 参数与 RRF 融合公式。
 - 压测负载由 `loadgen.py` 同时驱动两边：相同并发数、相同请求体、相同 WS 连接数。
+  固定到达率模式使用相同的 `--open-loop-rate`，避免闭环客户端随服务变快自动提高
+  请求密度；两种模式都在同一脚本里可复现（见 `bench/README.md` 的 #77 一节）。
 - 未加入任何人为 sleep、限流或低配参数；规则变更按 Java 常规生产流程真实重建 + 重启。
 - 合成数据仅用于压测，不读取任何客户内容。
 

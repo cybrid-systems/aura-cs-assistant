@@ -134,17 +134,23 @@
               (loop (cdr fs) (cons (hash-ref f "field_key") acc))
               (loop (cdr fs) acc))))))
 
-(define (ticket:present c tenant call)
-  (let ((sess (db:one c "SELECT state FROM call_sessions WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
-    (if (not sess)
+; 会话状态可由调用方传入（快照路径已查过），避免同一次视图构造重复查询。
+(define (ticket:present c tenant call . known-state)
+  (let* ((sess (if (pair? known-state)
+                   (car known-state)
+                   (db:one c "SELECT state FROM call_sessions WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
+         (state (if (pair? sess) (list-ref sess 0) sess)))
+    (if (not state)
         #f
         (let ((view (ticket:runtime tenant)))
           (if (not view)
               (hash "call_id" call "state" "none" "template_key" "" "engine" ""
                     "updated_at_ms" 0 "confirmed_at_ms" 0
                     "fields" (list) "missing_required" (list))
-              (let ((header (db:one c "SELECT state, template_key, engine, updated_at_ms, confirmed_at_ms FROM ticket_drafts WHERE tenant_id = $1 AND call_id = $2" (list tenant call)))
-                    (stored (row-map (db:all c "SELECT field_key, value, source, confidence, low_confidence, anchor_index, auto_value FROM ticket_draft_fields WHERE tenant_id = $1 AND call_id = $2" (list tenant call)))))
+              (let* ((header (db:one c "SELECT state, template_key, engine, updated_at_ms, confirmed_at_ms FROM ticket_drafts WHERE tenant_id = $1 AND call_id = $2" (list tenant call)))
+                     (stored (if header
+                                 (row-map (db:all c "SELECT field_key, value, source, confidence, low_confidence, anchor_index, auto_value FROM ticket_draft_fields WHERE tenant_id = $1 AND call_id = $2" (list tenant call)))
+                                 (hash))))
                 (let ((fields (map (lambda (field)
                                      (let ((row (hash-ref stored (hash-ref field "field_key") #f)))
                                        (if row (stored-out field row) (blank-out field))))
@@ -156,7 +162,7 @@
                         "engine" (if header (list-ref header 2) (hash-ref view "engine"))
                         "updated_at_ms" (if header (list-ref header 3) 0)
                         "confirmed_at_ms" (if header (list-ref header 4) 0)
-                        "call_state" (list-ref sess 0)
+                        "call_state" state
                         "fields" fields
                         "missing_required" (missing-keys fields)))))))))
 

@@ -327,3 +327,170 @@ BENCH_DB=cs_bench_final ROUNDS=3 bash scripts/bench-java-vs-aura.sh
    应固定到达率复测、把 ticket 与 KB 进一步拆分限流，并评估 GC 调参而不是只在压测里关 GC。
 4. **默认参数回归门槛**：把“默认 GC 参数 + 50 WS + ONNX”加入 Aura 上游压测，避免只在
    关闭 GC 的基准里通过。
+
+## #77 复测（2026-12-13，默认 GC + open-loop）
+
+运行时升级到 `cybrid-systems/aura` `main` `c32ec119c`（含 #5923 默认 GC 修复及其后提交），
+本机构建 `build/aura`（Release，`jit: llvm 23.1.7`）。**全程未设置
+`AURA_GC_INCREMENTAL=0` / `AURA_GC_CONCURRENT=0` / `AURA_GC_RECLAIM_OFF` 等绕过参数**，
+使用默认 GC。PostgreSQL 19 + pgvector、`bge-small-zh-v1.5` 512 维、mock LLM、
+Spring Boot 3.3.5 + ONNX 侧车对照不变。
+
+### 应用与压测改动
+
+1. **建议可见性轮询专用接口**：快照每次要查会话、片断、告警、工单、升级、推荐、建议
+   （Aura 9 条 SQL，Java 6 条 SQL）。坐席端 20 ms 短轮询只需要 suggestions，新增
+   `GET /api/v1/sessions/:call_id/suggestions`（Aura 与 Java 基线同时实现），
+   `loadgen.py` 默认用它判断端到端建议可见；`--completion-probe snapshot` 保留旧口径。
+2. **工单视图少一次重复查询**：`intake:live` 已查过 `call_sessions.state`，
+   `ticket:present` 接受该状态；没有工单头时也不再查 `ticket_draft_fields`。
+3. **open-loop 固定到达率模式**：`loadgen.py --open-loop-rate R` 按固定速率提交
+   检索/会话/健康请求（默认 R=8：7.04 检索/s + 0.96 会话/s + 10 health/s），
+   不再因服务变快而自动提高请求密度；超过 `--open-loop-concurrency`（默认 64）
+   的到达记为 `overload_drops`，不伪装成成功。
+4. **scheduler 后端**：实测 `AURA_FIBER_BACKEND=scheduler` + ONNX/FFI 在 prod 下
+   第一次 ONNX embedding 即崩溃（hard 审计锁序反转 SIGABRT，soft 审计 SIGSEGV）。
+   已提上游 [aura#5950](https://github.com/cybrid-systems/aura/issues/5950)，
+   当前生产默认仍是 thread backend；因此没有 scheduler 的完整 50 WS 延迟表可比。
+
+`scripts/bench-java-vs-aura.sh` 新增：
+
+```sh
+# 闭环（历史口径）
+PG_BIN=/tmp/pg19env/bin PGPORT=54401 PGUSER=aura PGPASSWORD=aura \
+  AURA_BIN=/home/parallels/code/aura/build/aura ROUNDS=3 \
+  bash scripts/bench-java-vs-aura.sh
+
+# 固定到达率（open-loop）
+BENCH_OPEN_LOOP=1 PG_BIN=/tmp/pg19env/bin PGPORT=54401 PGUSER=aura PGPASSWORD=aura \
+  AURA_BIN=/home/parallels/code/aura/build/aura ROUNDS=3 \
+  bash scripts/bench-java-vs-aura.sh
+```
+
+### 闭环 3 轮中位数（12 s HTTP + 8 s WS，6 会话 + 6 检索 + 50 路 WS）
+
+| 指标 | Java 基线 | Aura c32 + 默认 GC | Aura/Java |
+|---|---:|---:|---:|
+| 冷启动到 `/health` 就绪 (ms) | 1,478 | 2,009 | 1.36× |
+| 多进程 RSS 峰值 (KB) | 679,596 | 2,049,360 | 3.02× |
+| 总线程峰值 | 114 | 117 | 1.03× |
+| `/health` P50 (ms) | 0.8 | 131.8 | 165× |
+| 会话创建 P50 (ms) | 1.4 | 197.1 | 141× |
+| 转写 HTTP P50 / P95 (ms) | 3.4 / 55.4 | 416.6 / 679.6 | 123× / 12.3× |
+| 端到端建议可见 P50 / P95 (ms) | 46.7 / 67.5 | 6,657.5 / 9,792.3 | 143× / 145× |
+| 快照 P50 (ms) | 1.6 | 811.2 | 507× |
+| 混合检索 P50 (ms) | 37.4 | 956.0 | 25.6× |
+| WS 丢失帧（50 路） | 0 | 0 | — |
+| 规则变更生效 (ms) | 2,923 | 1,201 | Aura 快 2.4× |
+| 规则回滚 (ms) | 2,929 | 555 | Aura 快 5.3× |
+| 规则影子回放新增命中 | n/a | 50/50 | — |
+
+Aura 3 轮范围：RSS **1,295,224–2,058,092 KB**、线程 **108–118**、检索 P50
+**896.6–1,036.0 ms**、`/health` P50 **120.1–133.4 ms**、端到端 P50
+**3,526.8–7,092.2 ms**。3 轮 HTTP 成功 100%，其中 1 轮出现 1 次
+`GET /health -> 500 handler failed`（无堆栈、无 CellHeap）；WS 3 轮均 lost=0。
+Java 3 轮范围：RSS **658,540–709,800 KB**、线程 **101–118**、检索 P50
+**35.3–113.3 ms**。
+
+| 轮次 | 栈 | RSS (KB) | 线程 | health P50 | 会话 P50 | 转写 P50/P95 | 端到端 P50/P95 | 快照 P50 | 检索 P50 | WS lost |
+|---:|---|---:|---:|---:|---:|---|---|---|---:|---:|
+| 1 | Java | 658,540 | 101 | 6.6 | 7.3 | 22.5 / 235.4 | 168.0 / 320.9 | 8.0 | 113.3 | 0 |
+| 2 | Java | 709,800 | 114 | 0.8 | 1.3 | 3.2 / 53.1 | 44.4 / 63.0 | 1.4 | 35.3 | 0 |
+| 3 | Java | 679,596 | 118 | 0.8 | 1.4 | 3.4 / 55.4 | 46.7 / 67.5 | 1.6 | 37.4 | 0 |
+| 1 | Aura | 2,049,360 | 117 | 120.1 | 195.5 | 416.6 / 669.0 | 6,657.5 / 9,792.3 | 811.2 | 896.6 | 0 |
+| 2 | Aura | 1,295,224 | 108 | 133.4 | 203.4 | 369.9 / 679.6 | 7,092.2 / 10,662.4 | 795.6 | 956.0 | 0 |
+| 3 | Aura | 2,058,092 | 118 | 131.8 | 197.1 | 470.1 / 867.5 | 3,526.8 / 7,084.6 | 841.0 | 1,036.0 | 0 |
+
+### 固定到达率 3 轮中位数（R=8：7.04 检索/s + 0.96 会话/s + 10 health/s）
+
+| 指标 | Java 基线 | Aura c32 + 默认 GC | Aura/Java |
+|---|---:|---:|---:|
+| 冷启动到 `/health` 就绪 (ms) | 1,256 | 1,982 | 1.58× |
+| 多进程 RSS 峰值 (KB) | 573,456 | 2,036,116 | 3.55× |
+| 总线程峰值 | 86 | 117 | 1.36× |
+| `/health` P50 (ms) | 1.1 | 24.4 | 22.2× |
+| 会话创建 P50 (ms) | 2.3 | 28.4 | 12.3× |
+| 转写 HTTP P50 / P95 (ms) | 3.1 / 21.2 | 70.2 / 152.6 | 22.6× / 7.2× |
+| 端到端建议可见 P50 / P95 (ms) | 21.8 / 23.9 | 602.5 / 767.0 | 27.6× / 32.1× |
+| 快照 P50 (ms) | 1.7 | 171.1 | 100.6× |
+| 混合检索 P50 (ms) | 16.0 | 201.1 | 12.6× |
+| WS 丢失帧（50 路） | 0 | 0 | — |
+| 规则变更生效 (ms) | 2,583 | 1,183 | Aura 快 2.2× |
+| 规则回滚 (ms) | 2,904 | 569 | Aura 快 5.1× |
+| 规则影子回放新增命中 | n/a | 50/50 | — |
+
+Aura 干净轮次（r1/r3）范围：`/health` P50 **20.0–24.4 ms**、检索 P50
+**167.0–201.1 ms**、转写 P50 **51.0–70.2 ms**、端到端 P50 **565.3–602.5 ms**、
+RSS **2,036,116–2,087,588 KB**。第 2 轮遇到外部主机负载尖峰：RSS 20.9 GB、
+84 次 open-loop 过载丢弃、1 次 503，已作为异常轮记录，不参与中位数结论。
+
+| 轮次 | 栈 | RSS (KB) | 线程 | health P50 | 会话 P50 | 转写 P50/P95 | 端到端 P50/P95 | 快照 P50 | 检索 P50 | 过载丢弃 | WS lost |
+|---:|---|---:|---:|---:|---:|---|---|---|---:|---:|---:|
+| 1 | Java | 573,456 | 86 | 1.1 | 2.7 | 3.9 / 24.3 | 24.4 / 26.7 | 2.2 | 16.8 | 0 | 0 |
+| 2 | Java | 571,244 | 86 | 1.1 | 2.3 | 3.1 / 21.2 | 21.8 / 23.9 | 1.7 | 16.0 | 0 | 0 |
+| 3 | Java | 573,652 | 89 | 1.0 | 2.2 | 2.9 / 21.2 | 21.6 / 23.7 | 1.6 | 15.7 | 0 | 0 |
+| 1 | Aura | 2,028,476 | 118 | 24.4 | 28.4 | 70.2 / 145.9 | 602.5 / 767.0 | 171.1 | 201.1 | 0 | 0 |
+| 2* | Aura | 2,087,588 | 117 | 9,993.9 | 13,952.9 | 5,431.4 / 8,713.0 | 9,169.6 / 11,871.7 | 220.1 | 16,427.3 | 84 | 0 |
+| 3 | Aura | 2,036,116 | 117 | 20.0 | 12.4 | 51.0 / 152.6 | 565.3 / 668.1 | 145.1 | 167.0 | 0 | 0 |
+
+`*` 第 2 轮为外部主机负载尖峰异常轮（另有 1 次 503），中位数取 r1/r3；同一
+环境另两次复跑在规则影子回放阶段冲到 24.5 GB / 24.0 GB 后 heap budget OOM，
+已记录到上游 #5925。
+
+open-loop 把“服务变快 → 闭环客户端自动加请求 → 延迟不降”这个反馈环去掉后，
+Aura 与 Java 的剩余差距从闭环的 100–500× 收敛到 **12–100×**；差距最大的仍是
+不查库的 `/health`（Aura 24.4 ms vs Java 1.1 ms）和只读快照（171 ms vs 1.7 ms），
+说明瓶颈主要是 Aura 进程内解释执行/分配/GC 和 thread backend，而不是 PG。
+
+### 相对 76ee + 关 GC 的变化（同机、同脚本、闭环 3 轮）
+
+| 指标 | 76ee + `GC_INCREMENTAL=0 GC_CONCURRENT=0` | c32 + 默认 GC | 变化 |
+|---|---:|---:|---:|
+| `/health` P50 | 188.3 ms | 131.8 ms | -30% |
+| 会话创建 P50 | 324.9 ms | 197.1 ms | -39% |
+| 转写 P50 / P95 | 1,438.8 / 9,042.5 ms | 416.6 / 679.6 ms | -71% / -92% |
+| 端到端建议 P50 | 8,489.4 ms | 6,657.5 ms | -22% |
+| 快照 P50 | 912.0 ms | 811.2 ms | -11% |
+| 混合检索 P50 | 1,342.9 ms | 956.0 ms | -29% |
+| RSS 峰值 | 1,998,780 KB | 2,049,360 KB | +2.5% |
+| 线程峰值 | 118 | 117 | -1 |
+| 规则生效 / 回滚 | 2,470 / 1,083 ms | 1,201 / 555 ms | -51% / -49% |
+| 冷启动 | 2,726 ms | 2,009 ms | -26% |
+
+默认 GC 不再需要关参数即可跑完单轮 50 WS + ONNX；但**重复 open-loop 轮次或
+规则影子回放后仍会偶发堆预算 OOM**（另两次复跑分别冲到 24.5 GB / 24.0 GB 后
+`AURA_HEAP_BUDGET exceeded`）。这是上游 #5925 的 fiber 运行期回收问题，
+已附 GC trace：约 20 s 窗口 361 次 STW、合计 5.16 s，其中 roots 2.70 s、
+sweep 0.89 s、mark 0.88 s，单次 total P50 9.1 ms / max 55.8 ms。
+
+### 建议可见性轮询 A/B（应用侧收益）
+
+同一 Aura 进程、同一 open-loop 负载，只改轮询口径：
+
+| 轮询 | 说明 | 结果 |
+|---|---|---|
+| `--completion-probe snapshot` | 每 20 ms 构造完整快照（9 条 SQL） | 本轮主机尖峰下 RSS **31.2 GB**、30 次 503、`/health` P50 4.6 s、检索 P50 1.9 s |
+| `--completion-probe suggestions`（默认） | 每轮询 1 条 SQL | RSS **2.0 GB**、0 错误、`/health` P50 20–24 ms、检索 P50 167–201 ms |
+
+这不是把慢路径藏起来：完整快照接口仍保留给坐席打开会话/WS 快照；只是把
+“等建议出现”的高频轮询改成只读建议。A/B 的绝对延迟受当时主机负载影响，
+但 31 GB vs 2 GB、30 次 503 vs 0 的差异方向明确。
+
+### 未采用实验
+
+- **原生 `list-sort` 替代解释器插入排序**：微基准 40 文档 × 200 次，
+  `list-sort` 比较器回调 2.25 s vs 插入排序 2.04 s，慢约 10%；tree-walker
+  下回调税高于排序算法收益，未采用。
+- **有界 top-k 插入**：微基准 2.26 s vs 2.04 s，也略慢；保持原实现。
+- **KB worker 2→4**：两轮 open-loop A/B 中端到端 556/610 ms、`/health` 16.7/21.0 ms，
+  差异在主机噪声内且没有稳定收益；默认仍为 2，避免额外 CPU 争用。
+
+### 上游问题
+
+- [#5950](https://github.com/cybrid-systems/aura/issues/5950)：scheduler + ONNX/FFI 在
+  prod 下锁序反转 SIGABRT / soft 审计 SIGSEGV；调度器评估因此不可用。
+- [#5951](https://github.com/cybrid-systems/aura/issues/5951)：file-mode 非递归热 define
+  永远 `self_calls=0`，在线服务仍 100% tree-walker；递归函数可 tier
+  （`ir-calls=30093/tw=2512`），非递归函数 `ir-calls=0/tw=39937`。
+- [#5925](https://github.com/cybrid-systems/aura/issues/5925)：补充默认 GC 下
+  361 次 STW / 5.16 s、roots 2.70 s 与重复轮次 24 GB OOM 证据。

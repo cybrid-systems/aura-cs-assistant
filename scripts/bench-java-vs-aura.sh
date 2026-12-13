@@ -28,11 +28,23 @@ WS_SECONDS="${BENCH_WS_SECONDS:-8}"
 SESSIONS="${BENCH_SESSIONS:-6}"
 SEARCH_WORKERS="${BENCH_SEARCH_WORKERS:-6}"
 WS_CONNS="${BENCH_WS_CONNS:-50}"
-BENCH_OUT="$ROOT/bench/java-baseline/out"
+OPEN_LOOP="${BENCH_OPEN_LOOP:-0}"
+OPEN_LOOP_RATE="${BENCH_OPEN_LOOP_RATE:-8}"
+OPEN_LOOP_SESSION_SHARE="${BENCH_OPEN_LOOP_SESSION_SHARE:-0.12}"
+OPEN_LOOP_HEALTH_RATE="${BENCH_OPEN_LOOP_HEALTH_RATE:-10}"
+OPEN_LOOP_CONCURRENCY="${BENCH_OPEN_LOOP_CONCURRENCY:-64}"
+BENCH_OUT="${BENCH_OUT_DIR:-$ROOT/bench/java-baseline/out}"
 mkdir -p "$BENCH_OUT"
 rm -f "$BENCH_OUT"/java-r*.json "$BENCH_OUT"/aura-r*.json "$BENCH_OUT"/cold.jsonl "$BENCH_OUT"/rules.jsonl "$BENCH_OUT"/summary.json "$BENCH_OUT"/summary.md
 : > "$BENCH_OUT/cold.jsonl"
 : > "$BENCH_OUT/rules.jsonl"
+LOADGEN_MODE=()
+if [ "$OPEN_LOOP" = "1" ]; then
+  LOADGEN_MODE=(--open-loop-rate "$OPEN_LOOP_RATE"
+                --open-loop-session-share "$OPEN_LOOP_SESSION_SHARE"
+                --open-loop-health-rate "$OPEN_LOOP_HEALTH_RATE"
+                --open-loop-concurrency "$OPEN_LOOP_CONCURRENCY")
+fi
 
 PGHOST="${PGHOST:-127.0.0.1}"
 PGPORT="${PGPORT:-5432}"
@@ -399,6 +411,7 @@ for r in $(seq 1 "$ROUNDS"); do
     --base-url "http://127.0.0.1:$JAVA_PORT" --token "$TOKEN" --stack java --round "$r" \
     --duration "$DURATION" --sessions "$SESSIONS" --search-workers "$SEARCH_WORKERS" \
     --ws-conns "$WS_CONNS" --ws-seconds "$WS_SECONDS" \
+    "${LOADGEN_MODE[@]}" \
     --sample-pids "$JAVA_PID,$SIDE_PID" --out "$BENCH_OUT/java-r$r.json"
   java_rule_change "$r" "$JAVA_PORT" "$SIDE_PORT"
   stop_pid "$JAVA_PID"; JAVA_PID=""
@@ -417,6 +430,7 @@ for r in $(seq 1 "$ROUNDS"); do
     --base-url "http://127.0.0.1:$AURA_PORT" --token "$TOKEN" --stack aura --round "$r" \
     --duration "$DURATION" --sessions "$SESSIONS" --search-workers "$SEARCH_WORKERS" \
     --ws-conns "$WS_CONNS" --ws-seconds "$WS_SECONDS" \
+    "${LOADGEN_MODE[@]}" \
     --sample-pids "$AURA_PID" --out "$BENCH_OUT/aura-r$r.json"
   aura_rule_change "$r" "$AURA_PORT"
   stop_pid "$AURA_PID"; AURA_PID=""

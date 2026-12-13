@@ -302,6 +302,19 @@
                 (json-out 200 (live:frame "snapshot" view)))
               (json-out 404 (hash "error" "没有这通通话")))))))
 
+; 建议可见性轮询只需要 suggestions，不必每次构造完整快照（片断/告警/工单/
+; 推荐/升级各查一遍）。坐席端短轮询走这里；完整视图仍由快照接口提供。
+(define (h-suggestions req)
+  (let ((call (call-param req)))
+    (if (not call)
+        (json-out 400 (hash "error" "缺少 call_id"))
+        (let ((tenant (hash-ref req "tenant")))
+          (json-out 200
+            (hash "suggestions"
+                  (json-array
+                    (db:with-tenant-fixed *pool* tenant
+                      (lambda (c) (llm:list-call c tenant call))))))))))
+
 (define (h-events req)
   (let ((call (call-param req))
         (tenant (string-append (hash-ref req "tenant") "")))
@@ -584,6 +597,7 @@
       (webhook:route! server "/api/v1/sessions" (list "GET") (api-guard h-sessions))
       (webhook:route! server "/api/v1/sessions" (list "POST") (api-guard-roles (list "agent" "admin") h-start))
       (webhook:route! server "/api/v1/sessions/:call_id" (list "GET") (api-guard h-snapshot))
+      (webhook:route! server "/api/v1/sessions/:call_id/suggestions" (list "GET") (api-guard h-suggestions))
       (webhook:route! server "/api/v1/sessions/:call_id/segments" (list "POST") (api-guard-roles (list "agent" "admin") h-segment))
       (webhook:route! server "/api/v1/sessions/:call_id/end" (list "POST") (api-guard-roles (list "agent" "admin") h-end))
       (webhook:route! server "/api/v1/sessions/:call_id/events" (list "GET") (api-guard h-events))

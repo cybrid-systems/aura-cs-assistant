@@ -390,3 +390,77 @@ ONNX/offload 线程存在时的 stand-down 回收；评估 `--fiber-backend=sche
   [aura-pg#24](https://github.com/cybrid-systems/aura-pg/issues/24)。
 - 全程临时 PG（55476）/应用（18476）/运行时指标（19476），未触碰 8080/18912，未使用 `git stash`。
 - 本报告的原始采样（JSONL/GC/smaps）在实验机上 `/tmp/cs76/out/`，未入库。
+
+## 10. #77 复核（2026-12-13，Aura c32ec119c 默认 GC）
+
+运行时升级到 `cybrid-systems/aura` `main` `c32ec119c`（含 #5923 及后续），本机 Release
+构建（`jit: llvm 23.1.7`）。**未使用任何关闭/绕过 GC 的环境变量**。完整表格与逐轮数据见
+`bench/README.md` 的“#77 复测”一节。
+
+### 10.1 scheduler 后端：当前不可用
+
+`AURA_FIBER_BACKEND=scheduler` + `aura run --preset prod` + ONNX/FFI，第一次
+`POST /api/v1/kb/docs` 触发 ONNX embedding 即崩溃：
+
+- production hard 审计：`LOCK_ORDER_CANARY inversion at scheduler.cpp:554`
+  （acquiring `ParkDeadline` while `SocketWait` held）→ SIGABRT；
+- `AURA_LOCK_ORDER_AUDIT=soft`：跳过 abort 后 SIGSEGV `__libc_free`
+  （si_addr 在模块外，堆损坏）。
+
+`local-hash`（不加载 ONNX）和 thread backend 不崩，说明是 scheduler fiber +
+FFI/socket 等待路径的锁内恢复问题。已提上游
+[aura#5950](https://github.com/cybrid-systems/aura/issues/5950)。因此 scheduler
+没有可用的 50 WS 延迟/RSS 对照；生产默认继续 thread backend。
+
+### 10.2 剩余 CPU 热点：file-mode tree-walker
+
+`perf` 采样（6 会话 + 6 检索 + 50 WS，12 s）中叶子符号集中在
+`eval_flat` / `eval_flat_body` / `eval_flat_on_call` / `apply_closure` /
+`bind_sym_intern_pool`，没有 JIT 原生帧。最小探针：
+
+- 非递归热函数 `(define (f x) (+ x 1))` 调用 20k 次：
+  `ir-calls=0 tw-calls=39937`，`AURA_TIER_JIT_TRACE=1` 显示 `tw f ineligible`；
+- 自递归 `(define (sum n) ...)`：`ir-calls=30093 tw-calls=2512`，tier 成功编译。
+
+原因：`tw_tier_try_4682_` 要求 `job->self_calls > 0`，在线服务的非递归热函数
+（BM25、JSON/哈希、DB 包装、规则求值）永远不满足；`--jit` 面又因
+`mutate:rebind` 工作区（如 `ticket-config`）报 `no live workspace AST`，不能作为
+prod 服务入口。已提上游
+[aura#5951](https://github.com/cybrid-systems/aura/issues/5951)。
+
+### 10.3 GC：默认参数可单轮跑完，但重复轮次仍会堆预算 OOM
+
+`AURA_GC_TRACE` 约 20 s 窗口：361 次 STW，合计 **5.16 s**；其中 roots 2.70 s、
+sweep 0.89 s、mark 0.88 s、safepoint 0.64 s；单次 total P50 **9.1 ms**、max
+**55.8 ms**。相比 #76 的 8.0 s STW 有改善，但仍是约 1/4 墙钟。
+
+单轮 50 WS + ONNX 在默认 GC 下可完成；但重复 open-loop 轮次/规则影子回放时，
+两次复跑分别冲到 **24.5 GB / 24.0 GB** 后 `AURA_HEAP_BUDGET exceeded`。
+已把该证据追加到上游
+[#5925](https://github.com/cybrid-systems/aura/issues/5925)。
+
+### 10.4 应用层新增优化
+
+1. **suggestions-only 轮询**：新增 `GET /api/v1/sessions/:call_id/suggestions`
+   （Aura 与 Java 基线同时实现），端到端建议可见的 20 ms 轮询从完整快照
+   （Aura 9 条 SQL）降为 1 条 SQL。A/B 中完整快照轮询在主机尖峰下把 RSS 推到
+   **31.2 GB** 并出现 30 次 503；suggestions 轮询稳定在 **2.0 GB**、0 错误。
+2. **工单视图去重**：`ticket:present` 接受 `intake:live` 已取的会话状态，
+   没有工单头时跳过字段查询。
+3. **open-loop 压测**：`loadgen.py --open-loop-rate` 固定到达率，避免闭环客户端
+   随服务变快自动加请求；`--completion-probe` 保留旧快照口径做 A/B。
+
+未采用：原生 `list-sort`（tree-walker 比较器回调更贵，微基准慢 ~10%）、有界 top-k
+（慢 ~10%）、KB worker 2→4（差异在噪声内）。
+
+### 10.5 结论
+
+- **闭环 3 轮中位数**：Aura `/health` 131.8 ms、会话 197.1 ms、转写 416.6/679.6 ms、
+  端到端 6,657.5/9,792.3 ms、快照 811.2 ms、检索 956.0 ms、RSS 2.05 GB、线程 117；
+  Java 对应 0.8 / 1.4 / 3.4/55.4 / 46.7/67.5 / 1.6 / 37.4 / 0.68 GB / 114。
+- **固定到达率（R=8）**：Aura `/health` 24.4 ms、会话 28.4 ms、转写 70.2/152.6 ms、
+  端到端 602.5/767.0 ms、快照 171.1 ms、检索 201.1 ms、RSS 2.04 GB、线程 117；
+  Java 对应 1.1 / 2.3 / 3.1/21.2 / 21.8/23.9 / 1.7 / 16.0 / 0.57 GB / 86。
+- 相对 76ee + 关 GC：检索 -29%、转写 P50 -71%、端到端 -22%、规则生效/回滚
+  -51%/-49%，默认 GC 单轮可用；但请求路径仍落后 Java 12–100×（open-loop）/
+  100–500×（闭环），主因是 tree-walker + GC STW + thread backend，不是 PG 或 ONNX。
