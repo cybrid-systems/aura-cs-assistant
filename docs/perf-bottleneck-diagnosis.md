@@ -1,6 +1,7 @@
 # 并发压测瓶颈定位与归因（#76）
 
-日期：2026-12-13。基线提交 `1c6c29b`，运行时 `aura nightly 56273bf`，PostgreSQL 19 + pgvector，
+日期：2026-12-13。状态：定位完成；应用层优化已实施（§8）；上游问题已提 issue（§7.2）。
+基线提交 `1c6c29b`，运行时 `aura nightly 56273bf`，PostgreSQL 19 + pgvector，
 `bge-small-zh-v1.5`（512 维，`CS_EMBED_MAX_LEN=64`，`CS_EMBED_THREADS=2`），离线 mock LLM。
 所有实验使用临时 PG（`127.0.0.1:55476`）、临时应用端口（`18476`）、运行时指标端口（`19476`）和临时
 mock LLM（`19555`）；未触碰 `dev:1` soak（`18912`）和 `8080`，未使用 `git stash`。
@@ -13,7 +14,7 @@ mock LLM（`19555`）；未触碰 `dev:1` soak（`18912`）和 `8080`，未使�
 | 满载 `/health` P50 97–120 ms | `api-guard` 自身仅 1.2–1.9 ms，不查库；延迟来自 CPU 饱和 + GC STW + WebSocket 线程膨胀，不是 PG 连接池 | 应用 CPU/分配 + Aura 运行时 |
 | 会话创建 0.83–1.0 s、转写 280 ms | 同步 `ticket:refresh!` 占会话创建 45–742 ms（负载高时 768–1008 ms）；检索负载再把转写从 211 ms 推高到 379 ms | 应用层 |
 | 端到端建议 6.83 s | KB 队列等待 3.37 s + KB 阶段 4.01 s（ticket 0.87 + 检索 3.14）+ LLM 0.30 s + 快照轮询/序列化 0.86 s | 应用层为主 |
-| RSS 964 MB | `#74` 的采样器在 WS 阶段前就停止（`bench/java-baseline/loadgen.py:373`）。HTTP 阶段峰值 0.94–1.02 GB、30 线程；50 路 WS 阶段真实峰值 1.44–1.56 GB、116–125 线程 | 指标口径 + Aura 线程后端 |
+| RSS 964 MB | `#74` 的 loadgen 采样器在 WS 阶段前就停止；已修复（独立 `sample_stop`）。HTTP 阶段峰值 0.94–1.02 GB、30 线程；50 路 WS 阶段真实峰值 1.44–1.56 GB、116–125 线程 | 指标口径 + Aura 线程后端 |
 | 6 并发吞吐反而下降 | 1 并发约 5.6 req/s，6 并发约 2.6 req/s；每个检索消耗数百毫秒 CPU，6 路互相挤占并触发更多 GC | 应用层 + GC |
 
 一句话：**瓶颈不在 ONNX、不在 PG 查询、也不在连接池；在 `aura run` 的单进程请求线程里反复做
@@ -219,31 +220,33 @@ LLM worker 排队、`llm:recent` 查询与 GC/调度停顿。**LLM 不是 6.8 s 
   306 段匿名映射合计 846 MB，与线程数同向增长。
 - 这解释了“线程数从 31 涨到 125、RSS 从 1.0 GB 涨到 1.5 GB、停压后不回落”。
   它是 Aura 运行时/`std/websocket` 的部署形态问题，不是应用业务数据泄漏。
+- loadgen 采样器已修：`Sample` 改用独立的 `sample_stop`，WS 阶段仍采样；复测 loadgen 自身
+  报告 RSS 1.47 GB、119 线程，与独立 250 ms 采样器一致。上游跟踪：cybrid-systems/aura#5919。
 
 ## 7. 归因清单：应用层 vs 上游
 
-### 7.1 `aura-cs-assistant` 应用层（可在本仓修）
+### 7.1 `aura-cs-assistant` 应用层（已在本仓修）
 
-| 项 | 证据 | 影响 |
+| 项 | 证据 | 状态 |
 |---|---|---|
-| BM25 每次查询重新分词/建词频（40 文档） | 满载 2.0 s；缓存探针 4 ms vs 31–62 ms | 检索最大单项 |
-| 每次检索重新 `load-docs` 40 行 | 0.2–0.33 s | 可缓存 |
-| pgvector 512 维参数走文本编码 | 探针 13 ms vs 9 ms；满载 vec 0.46–0.74 s | 中 |
-| `ticket:refresh!` 在会话创建和 final 转写同步执行 | intake 45–1 008 ms；pipeline ticket 0.87 s | 会话/转写最大单项 |
-| KB 管线只有 2 个 worker，单任务 4 s | 队列等待 3.37 s | 端到端主因 |
-| `feedback-stats` 每次检索 JOIN | 28–40 ms | 小 |
-| 快照每次 7+ 查询 + 行解码 | 0.66–0.86 s | 中 |
-| 高频 JSON/行/特征分配导致 GC | 20%–40% 墙钟 STW | 全接口 |
+| BM25 每次查询重新分词/建词频（40 文档） | 满载 2.0 s；缓存探针 4 ms vs 31–62 ms | 已修：prepared-doc/df/avgdl 缓存，6 并发 1.28 s → 39–78 ms |
+| 每次检索重新 `load-docs` 40 行 | 0.2–0.33 s | 已修：按库内版本键缓存文档与 prepared 结构，35–71 ms |
+| pgvector 512 维参数走文本编码 | 探针 12–13 ms vs 7–9 ms；满载 vec 0.46–0.74 s | 已修：检索与入库改 `pg-vector-binary`，159–331 ms |
+| `ticket:refresh!` 在会话创建同步执行 | intake 45–1 008 ms；pipeline ticket 0.87 s | 已修：启动不再同步刷新；模板 runtime 按租户缓存；异步刷新 |
+| KB 管线过期 final 仍占用队列 | 队列等待 3.37 s | 已修：同一 call 只保留最新 final 的唤醒任务，3 个快速 final 合并为 1 次建议 |
+| `feedback-stats` 每次检索 JOIN | 28–40 ms | 已修：按 (行数/净和/max(created_at)) 缓存，2–6 ms |
+| 快照每次 7+ 查询 + 行解码 | 0.66–0.86 s | 未改，仍 ~0.95 s |
+| 高频 JSON/行/特征分配导致 GC | 20%–40% 墙钟 STW | 应用分配下降，但 GC 仍是上游主项 |
 
 ### 7.2 上游问题（不改 Aura 源码，提 issue/给最小复现）
 
 | 上游 | 证据 | 最小复现 | 建议 |
 |---|---|---|---|
-| **Aura 运行时**：`aura run` 的 fiber=原生线程 + per-thread arena | 50 fiber=51 线程；50 WS=118+ 线程；WS 峰值匿名 846 MB；停压不回落 | `bench/perf76/fiber_threads.aura`；50 WS 时读 `/proc/<pid>/status` 与 `smaps` | HTTP/WS 服务用 scheduler fiber（serve-async）或提供 `--fiber-backend=scheduler`；线程退出时归还 arena 页；限制 WS 每连接线程数 |
-| **Aura GC**：增量 GC 仍有 26 ms 级 STW mark | 全量 38.6 s 内 STW 8.0 s；mark P50 23.6 ms、P99 56.9 ms；`AURA_GC_TRACE` 可复现 | 同一负载 + `AURA_GC_TRACE=/tmp/gc.jsonl`，grep `gc_stw phase=mark` | 核对 `AURA_GC_SLICE_US=1500` 是否生效；评估更大 heap reserve/sticky；文档给出高分配服务的调参 |
-| **aura-onnx**：单 embedder 全局 session 锁 | 6 fiber 共享 1 embedder 14.2 ms/次；6 embedder 5.9 ms/次 | `bench/perf76/onnx_concurrency.aura` | 文档建议每 worker 一个 embedder，或原生侧提供 session 池；ORT `Run` 本身允许并发 |
-| **aura-pg**：512 维 vector 默认文本编码 | 13 ms vs 二进制 9 ms/query；文本路径 512 次 `number->string` | `bench/perf76/pg_vector_param.aura` | 文档/默认引导 `pg-vector-binary`；应用侧改用二进制 |
-| **bench harness**：RSS/线程采样器在 WS 前停止 | `loadgen.py:373` 与 `:470` 共用 `stop`；WS 阶段无采样 | 对比 `#74` 964 MB/31 线程与本报告 1.44 GB/116 线程 | 采样器用独立 stop 事件；修后重跑 `#74` 口径 |
+| **Aura 运行时**：`aura run` 的 fiber=原生线程 + per-thread arena（[#5919](https://github.com/cybrid-systems/aura/issues/5919)） | 50 fiber=51 线程；50 WS=118+ 线程；WS 峰值匿名 846 MB；停压不回落 | `bench/perf76/fiber_threads.aura`；50 WS 时读 `/proc/<pid>/status` 与 `smaps` | HTTP/WS 服务用 scheduler fiber（serve-async）或提供 `--fiber-backend=scheduler`；线程退出时归还 arena 页；限制 WS 每连接线程数 |
+| **Aura GC**：增量 GC 仍有 26 ms 级 STW mark（[#5920](https://github.com/cybrid-systems/aura/issues/5920)） | 全量 38.6 s 内 STW 8.0 s；mark P50 23.6 ms、P99 56.9 ms；`AURA_GC_TRACE` 可复现 | 同一负载 + `AURA_GC_TRACE=/tmp/gc.jsonl`，grep `gc_stw phase=mark` | 核对 `AURA_GC_SLICE_US=1500` 是否生效；评估更大 heap reserve/sticky；文档给出高分配服务的调参 |
+| **aura-onnx**：单 embedder 全局 session 锁（[aura-onnx#4](https://github.com/cybrid-systems/aura-onnx/issues/4)） | 6 fiber 共享 1 embedder 14.2 ms/次；6 embedder 5.9 ms/次 | `bench/perf76/onnx_concurrency.aura` | 文档建议每 worker 一个 embedder，或原生侧提供 session 池；ORT `Run` 本身允许并发 |
+| **aura-pg**：512 维 vector 默认文本编码（[aura-pg#24](https://github.com/cybrid-systems/aura-pg/issues/24)） | 13 ms vs 二进制 9 ms/query；文本路径 512 次 `number->string` | `bench/perf76/pg_vector_param.aura` | 文档/默认引导 `pg-vector-binary`；应用侧改用二进制 |
+| **bench harness**：RSS/线程采样器在 WS 前停止 | `loadgen.py:373` 与 `:470` 共用 `stop`；WS 阶段无采样 | 对比 `#74` 964 MB/31 线程与本报告 1.44 GB/116 线程 | 已在本仓修：独立 `sample_stop`；复测 loadgen 1.47 GB/119 线程 |
 
 ### 7.3 不是主因的项
 
@@ -252,49 +255,96 @@ LLM worker 排队、`llm:recent` 查询与 GC/调度停顿。**LLM 不是 6.8 s 
 - **ONNX 推理**：0.03 s，占检索 1%–3%。
 - **网络/WS 丢帧**：0 丢帧，成功率 100%。
 
-## 8. 按收益排序的最小优化清单（本次未实施）
+## 8. 已实施优化与复测（2026-12-13）
 
-> 本 issue 只做定位；以下每一项都可以单独开 PR，不必改架构。
+已实施（本仓）：
 
-1. **缓存 BM25 预处理（最高收益）**
-   - 在文档写入时算好每 chunk 的 term counts、长度，以及租户级 df/avgdl；
-     查询时只对 query terms 做打分。
-   - 实测缓存打分 4 ms vs 当前 31–62 ms（空闲）/1.3–2.0 s（满载）。
-   - 预期：检索 3.3 s → 1.0–1.3 s，KB 队列等待同步下降。
-2. **缓存 KB 文档行与反馈统计**
-   - 避免每次检索 `load-docs` 40 行和 `feedback-stats` JOIN；按文档版本/反馈变更失效。
-   - 预期再省 0.2–0.4 s/检索。
-3. **工单刷新移出同步路径**
-   - 会话创建时不需要刷新空工单；非 final 片段不刷新；final 的刷新已由管线负责。
-   - `intake_ticket_ms` 会话创建 45 ms（空闲）/768 ms（满载），转写 final 同量级。
-   - 预期：会话创建 1.0 s → 0.2–0.3 s，转写 282 ms → 50–80 ms。
-4. **pgvector 参数改二进制**
-   - `vector-hits` 用 `(pg-vector-binary vec)`；写入/导入同样可选二进制。
-   - 实测 512 维参数 13→9 ms（空闲）；满载 vec 阶段 0.74 s 可降一截。
-5. **管线合并/提前丢弃过期版本**
-   - worker 取到任务后先判 `pipeline:current?`，过期直接丢；同一 call 只保留最新 final。
-   - 单任务降到 ~1 s 后，2 个 worker 即可把 8 个 final 的队列等待从 3.4 s 降到 <1 s；
-     再视 CPU 决定是否把 `CS_PIPELINE_KB_WORKERS` 2→4。
-6. **快照/LLM recent 合并查询**
-   - 快照 7+ 查询可合并；`llm:recent` 可与快照共享最近片段缓存。
-   - 预期每跳省 10%–20%，不是主项。
-7. **ONNX embedder 池（低优先级）**
-   - 每 KB/LLM worker 一个 embedder，避免 session 锁；实测 2.4×。
-   - 只在 1–4 完成后仍有嵌入瓶颈时再做。
-8. **运行时/部署**
-   - 推动上游修 thread backend + arena 保留；短期可选 `AURA_TL_ARENA_INITIAL_MB` 调小、
-     监控线程数，不能靠应用代码消除 50 路 WS 的线程成本。
-   - GC 调参只作为上游验证项，不先在生产盲调。
+1. **BM25 预处理缓存**：`kb:prepare-docs` 缓存每 chunk 的 term counts/长度/df/avgdl，查询只对 query terms 打分。
+2. **文档与反馈缓存**：按库内版本键（文档数/更新时间/版本和/chunk 数；反馈行数/净和/max(created_at)）失效；合并为一条 `kb-version-keys` 查询，跨实例更新也能在下一查询看到。
+3. **工单刷新移出同步路径**：HTTP 会话创建不再同步 `ticket:refresh!`；模板 runtime 按租户缓存；刷新只走异步 KB worker。agent final 仍走独立 ticket 任务。
+4. **pgvector 二进制参数**：检索 `vector-hits` 与入库 `write-chunks!` 改 `pg-vector-binary`。
+5. **KB 管线合并**：同一 call 只保留最新 final；队列里一个唤醒任务，worker 读取最新版本；过期版本在 ticket/embed 前丢弃。
+6. **loadgen 口径修复**：`Sample` 使用独立 `sample_stop`，WS 阶段继续采样。
 
-**预期综合效果（1–4 实施后）**：检索 ~1 s、`/health` <20 ms、会话创建 ~0.2 s、
-转写 ~50–80 ms、端到端建议 ~1.5–2.5 s；RSS 峰值仍由 50 路 WS 的线程/arena 主导
-（~1.4 GB），需要上游或部署形态解决。
+### 8.1 检索：1 并发 / 6 并发
+
+| 分段（服务端均值） | 1 并发：改前 → 改后 | 6 并发：改前 → 改后 |
+|---|---:|---:|
+| KB 检索总耗时 | 130.8 → 49.9 ms | 2 069 → 354 ms |
+| 查询嵌入（ONNX） | 10.0 → 15.3 ms | 33.0 → 23.6 ms |
+| 文档/缓存阶段 | 10.4 → 7.9 ms | 199.5 → 35.4 ms |
+| BM25 | 55.4 → 4.9 ms | 1 280.5 → 78.2 ms |
+| pgvector 查询 | 47.7 → 16.1 ms | 456.1 → 158.6 ms |
+| RRF / 反馈 | 3.7 → 1.7 ms | 50.5 → 19.9 ms |
+| 客户端 P50 | 135–178 → 48–53 ms | 2 190 → 322–413 ms |
+| 吞吐 | ~5.6 → ~19–25 req/s | ~2.6 → ~13.5–17.7 req/s |
+| `/health` P50（同 6 并发检索） | — | 66 → 36–46 ms |
+
+满载（6 会话 + 6 检索 + 50 WS）服务端检索均值从 3 329–3 506 ms 降到 **968 ms**；其中 BM25
+从 2 008 ms 降到 159–231 ms，文档阶段从 334 ms 降到 50–85 ms，向量阶段从 737 ms 降到 305–331 ms。
+
+### 8.2 会话与端到端
+
+- 空闲会话创建：63–72 ms → **13.7 ms**（不再同步刷工单）。
+- 空闲端到端建议可见：482–515 ms → **376 ms**。
+- 满载会话创建：932–1 008 ms → **236 ms**。
+- 满载客户 final 的 KB 单任务从 4.0 s 降到 **~2.2 s**（ticket 1.2 + 检索 1.0；ticket 放在
+  建议入队之后，因此建议可见不等待 ticket）。
+
+### 8.3 全量闭环对比的说明
+
+同一 `loadgen.py` 闭环基准下：
+
+| 指标 | 改前 | 改后 |
+|---|---:|---:|
+| 检索 P50 | 3 292–3 913 ms | **968 ms** |
+| 会话创建 P50 | 932–1 008 ms | **236 ms** |
+| `/health` P50 | 98–101 ms | 127 ms |
+| 转写 P50 | 282 ms | 446 ms |
+| 快照 P50 | 809–855 ms | 1 035 ms |
+| 端到端建议 P50 / P95 | 6 826 / 6 957 ms | 8 317 / 8 589 ms |
+| 12 s 内完成检索数 | 21–24 | **78** |
+| 12 s 内创建会话数 | 8 | **10** |
+| RSS / 线程峰值（WS） | 1.44–1.56 GB / 116–125 | 1.47 GB / 120 |
+
+闭环客户端会随着应用变快而发更多请求：改后 12 s 内检索完成数约 3.3×、会话 1.25×，因此
+`/health`、转写和快照的绝对值不能直接当作回归；在固定 6 并发检索（同样 6 个 worker、
+不随吞吐加速）下 `/health` 从 66 ms 降到 36–46 ms，检索 P50 从 2 190 ms 降到 322–413 ms。
+端到端建议仍受 KB 单任务（ticket ~1.2 s + 检索 ~1.0 s）和 2 个 worker 的排队限制；
+后续应做固定到达率基准，或继续降低 ticket/检索的 CPU。
+
+### 8.4 多 final 合并验证
+
+同一 call 连发 3 个客户 final：`kb_coalesced_total=2`、`kb_stale_dropped_total=2`，
+只有 segment 2 的 `kb_recommendations` 和 `llm_suggestions` 落库，未出现旧版本建议。
+
+### 8.5 未采用的实验与剩余瓶颈
+
+- **独立 ticket worker 队列**：实测把 ticket 从 KB 队列拿开后，KB 单任务下降，但多 2 个
+  CPU 密集 worker 让 health 127→150 ms、segment 446→546 ms；未采用。ticket 仍在异步 KB worker。
+- **KB worker 2→4**：两次全量实验的 completion P50 为 4.3 s / 1.0 s、P95 8.0 s / 4.8 s，
+  health 125 / 95 ms，但两次 WS 计数不一致（snapshot 1 / 0），未敢改默认值；默认仍 2，
+  建议先用固定到达率 + WS 校验复测再决定。
+- **RSS**：WS 峰值仍 1.47 GB / 119 线程，未随应用优化下降；由 Aura thread backend +
+  per-thread arena 主导，需上游 #5919。
+- **`/health` 满载**：仍 100–130 ms；固定 6 并发检索已从 66→36–46 ms，剩余来自 GC STW
+  （#5920）和 50 路 WS 的线程/调度。没有靠应用层单独把满载 health 压到 20 ms 以内。
+- **端到端建议**：单任务仍 2 s（ticket 1.2 + 检索 1.0），2 个 KB worker 下 10 个 final 仍排队；
+  后续可评估 ticket 刷新进一步降本、或把 ticket 与 KB 拆成独立但限流的队列（需重测 CPU）。
 
 ## 9. 验证
 
-- 应用在临时 PG/端口上多次重启并跑完全量负载；所有接口 2xx，WS 0 丢帧。
 - `aura test`：`kb_test`、`match_test`、`policy_test`、`ticket_test`、`llm_test`、
-  `evo_logic_test` 共 6 个通过；`tests/e2e.aura` 通过（`e2e ok`）。
-- ONNX/线程/pgvector 三个最小复现放在 `bench/perf76/`，只读合成数据。
-- 未修改 Aura、aura-onnx、aura-pg 源码；未触碰 8080/18912；未使用 `git stash`。
+  `evo_logic` 共 6 个通过；`tests/e2e.aura` 输出 `e2e ok`（异步工单启动路径）。
+- 优化后重启并跑：1 并发 / 6 并发检索、6 会话+50 WS、全量 6+6+50；检索缓存命中
+  （`kb_docs_cache_hit_total`、`kb_feedback_cache_hit_total`）、3 final 合并、工单 runtime
+  缓存命中均按预期增长；全量 100% 2xx、WS 0 丢帧。
+- `bench/perf76/` 三个最小复现可独立运行；loadgen 采样器修复后自身报告 RSS/线程峰值与
+  独立 250 ms 采样一致。
+- 未修改 Aura、aura-onnx、aura-pg 源码；上游问题已提
+  [#5919](https://github.com/cybrid-systems/aura/issues/5919)、
+  [#5920](https://github.com/cybrid-systems/aura/issues/5920)、
+  [aura-onnx#4](https://github.com/cybrid-systems/aura-onnx/issues/4)、
+  [aura-pg#24](https://github.com/cybrid-systems/aura-pg/issues/24)。
+- 全程临时 PG（55476）/应用（18476）/运行时指标（19476），未触碰 8080/18912，未使用 `git stash`。
 - 本报告的原始采样（JSONL/GC/smaps）在实验机上 `/tmp/cs76/out/`，未入库。

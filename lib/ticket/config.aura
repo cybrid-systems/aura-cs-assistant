@@ -6,6 +6,7 @@
 (require "lib/ticket/extract")
 (require "lib/ticket/engine")
 (require "lib/policy/store")
+(require "lib/metrics")
 
 (define *ticket-src* "(define (ticket-config)\n  (list))")
 
@@ -42,10 +43,18 @@
                    (lit-rows slots) "\n    "
                    (lit-rows maps) "))")))
 
+(define *runtime-cache* (hash))
+(define (ticket-cache-on?)
+  (not (string=? (env-str "CS_TICKET_CACHE" "1") "0")))
+
+(define (ticket:reset-runtime-cache!)
+  (set! *runtime-cache* (hash))
+  #t)
+
 (define (ticket:install-raw! src)
   (let ((how (live:install! "ticket-config" src "ticket")))
     (if how
-        (begin (set! *ticket-src* src) how)
+        (begin (set! *ticket-src* src) (ticket:reset-runtime-cache!) how)
         #f)))
 
 (define (ticket:current-src) *ticket-src*)
@@ -116,7 +125,8 @@
               (loop (cdr rs) (cons (field-hash r) acc))
               (loop (cdr rs) acc))))))
 
-(define (ticket:runtime tenant)
+; 模板/字段/词槽按租户渲染一次；配置 rebind 时 ticket:install-raw! 清空。
+(define (ticket:runtime-build tenant)
   (let ((cfg (cfg-rows)))
     (if (not cfg)
         #f
@@ -130,6 +140,19 @@
                     "fields" (fields-for tenant (list-ref template 1) (list-ref cfg 1))
                     "slots" (slots-hash tenant (list-ref cfg 2))
                     "maps" (maps-hash tenant (list-ref template 1) (list-ref cfg 3))))))))
+
+(define (ticket:runtime tenant)
+  (if (not (ticket-cache-on?))
+      (ticket:runtime-build tenant)
+      (let ((hit (hash-ref *runtime-cache* tenant 'none)))
+        (if (not (eq? hit 'none))
+            (begin (metrics:inc! "ticket_runtime_cache_hit_total") hit)
+            (let ((view (ticket:runtime-build tenant)))
+              (metrics:inc! "ticket_runtime_cache_miss_total")
+              (if view
+                  (set! *runtime-cache* (hash-set *runtime-cache* tenant view))
+                  #f)
+              view)))))
 
 (define (keep-tenant tenant rows)
   (let loop ((rs rows) (acc (list)))

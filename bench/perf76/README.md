@@ -36,3 +36,12 @@ aura run bench/perf76/pg_vector_param.aura --preset dev --grant network
 同一查询的 512 维向量参数：文本编码走 `pg-vector->text`（512 次
 `number->string`）；`pg-vector-binary` 走 pgvector 二进制格式。报告里的实测约
 13 ms vs 9 ms/query（空闲进程）。
+
+## 已提上游 issue
+
+- Aura thread backend / per-thread arena：[cybrid-systems/aura#5919](https://github.com/cybrid-systems/aura/issues/5919)
+- Aura GC STW mark：[cybrid-systems/aura#5920](https://github.com/cybrid-systems/aura/issues/5920)
+- aura-onnx 单 embedder session 锁：[aura-onnx#4](https://github.com/cybrid-systems/aura-onnx/issues/4)
+- aura-pg 512 维 vector 文本编码：[aura-pg#24](https://github.com/cybrid-systems/aura-pg/issues/24)
+
+应用层优化与前后复测见 `docs/perf-bottleneck-diagnosis.md` §8。

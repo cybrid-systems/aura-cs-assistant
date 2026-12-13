@@ -39,7 +39,14 @@
         "kb_rank_fuse_ms_count" "kb_rank_fuse_ms_sum"
         "kb_rank_feedback_ms_count" "kb_rank_feedback_ms_sum"
         "intake_ticket_ms_count" "intake_ticket_ms_sum"
-        "snapshot_live_ms_count" "snapshot_live_ms_sum"))
+        "snapshot_live_ms_count" "snapshot_live_ms_sum"
+        ; #76 优化：文档/反馈缓存、管线版本合并、工单运行时缓存。
+        "kb_cache_key_ms_count" "kb_cache_key_ms_sum"
+        "kb_docs_cache_hit_total" "kb_docs_cache_miss_total"
+        "kb_feedback_cache_hit_total" "kb_feedback_cache_miss_total"
+        "kb_coalesced_total" "kb_pipeline_error_total"
+        "pipeline_ticket_wait_ms_count" "pipeline_ticket_wait_ms_sum"
+        "ticket_runtime_cache_hit_total" "ticket_runtime_cache_miss_total"))
 
 (define *cells*
   (let loop ((ns metric-names) (h (hash)))

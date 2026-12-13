@@ -105,29 +105,40 @@
         "doc_id" (hash-ref doc "doc_id" "")
         "chunk_index" (hash-ref doc "chunk_index" 0)))
 
-(define (kb:bm25-rank query docs top-k)
-  (let ((terms (unique-terms (kb:features (if (string? query) query "")))))
-    (if (or (null? terms) (null? docs))
+; 文档侧 BM25 统计（词频/长度/df/avgdl）与查询无关，可缓存后重复使用。
+; 返回 (prepared df n avgdl)；prepared 每项是 prepare-doc 的不可变结果。
+(define (kb:prepare-docs docs)
+  (let ((prepared (map prepare-doc docs))
+        (df (hash)))
+    (let loop ((ps prepared) (n 0) (sum 0))
+      (if (null? ps)
+          (list prepared df n (if (= n 0) 1.0 (/ sum n)))
+          (begin
+            (add-df! df (list-ref (car ps) 3))
+            (loop (cdr ps) (+ n 1) (+ sum (list-ref (car ps) 2))))))))
+
+(define (kb:prepared-rank query prep top-k)
+  (let* ((terms (unique-terms (kb:features (if (string? query) query ""))))
+         (prepared (car prep))
+         (df (cadr prep))
+         (n (list-ref prep 2))
+         (avg (list-ref prep 3)))
+    (if (or (null? terms) (null? prepared))
         (list)
-        (let ((prepared (map prepare-doc docs)))
-          (let ((df (hash)))
-            (let loop ((ps prepared) (n 0) (sum 0))
-              (if (null? ps)
-                  (let ((avg (if (= n 0) 1.0 (/ sum n))))
-                    (take-k
-                      (sort-hits
-                        (let collect ((rs prepared) (acc (list)))
-                          (if (null? rs)
-                              acc
-                              (let* ((row (car rs))
-                                     (doc (car row))
-                                     (score (bm25-one terms (list-ref row 1) (list-ref row 2) avg n df)))
-                                (collect (cdr rs)
-                                         (if (> score 0) (cons (bm25-hit doc score) acc) acc))))))
-                      top-k))
-                  (begin
-                    (add-df! df (list-ref (car ps) 3))
-                    (loop (cdr ps) (+ n 1) (+ sum (list-ref (car ps) 2)))))))))))
+        (take-k
+          (sort-hits
+            (let collect ((rs prepared) (acc (list)))
+              (if (null? rs)
+                  acc
+                  (let* ((row (car rs))
+                         (doc (car row))
+                         (score (bm25-one terms (list-ref row 1) (list-ref row 2) avg n df)))
+                    (collect (cdr rs)
+                             (if (> score 0) (cons (bm25-hit doc score) acc) acc))))))
+          top-k))))
+
+(define (kb:bm25-rank query docs top-k)
+  (kb:prepared-rank query (kb:prepare-docs docs) top-k))
 
 (define (blank-row key)
   (hash "key" key "bm25_score" 0 "vec_score" 0 "score" 0))

@@ -75,7 +75,8 @@
                                   "at_ms" at)
                             acc))))))))
 
-(define (intake:start pool tenant call agent t0)
+(define (intake:start pool tenant call agent t0 . refresh)
+  (let ((do-refresh (if (pair? refresh) (car refresh) #t)))
   (db:with-tenant-fixed pool tenant
     (lambda (c)
       (let ((row (db:transaction c
@@ -92,12 +93,14 @@
                              "started_at_ms" (list-ref row 2)))))))
         ; 工单草稿是派生数据：refresh 失败不能连同一条事务一起把会话插入回滚，
         ; 也不该把已中止的事务留给连接池（25P02）。db:with 已按租户上下文开了
-        ; 事务，这里用 savepoint 隔离。
-        (let ((tt (current-time-ms)))
-          (db:savepoint-try c "ticket_refresh"
-                            (lambda () (ticket:refresh! c tenant call)))
-          (metrics:observe! "intake_ticket_ms" (- (current-time-ms) tt)))
-        row))))
+        ; 事务，这里用 savepoint 隔离。HTTP 启动路径不在这里刷新；首个 final 由管线刷新。
+        (if do-refresh
+            (let ((tt (current-time-ms)))
+              (db:savepoint-try c "ticket_refresh"
+                                (lambda () (ticket:refresh! c tenant call)))
+              (metrics:observe! "intake_ticket_ms" (- (current-time-ms) tt)))
+            #f)
+        row)))))
 
 (define (intake:end pool tenant call ended)
   (db:with-tenant-fixed pool tenant

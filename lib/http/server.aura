@@ -187,7 +187,7 @@
               (t0 (jnum obj "started_at_ms")))
           (if (or (not (valid-id? call 64)) (not (valid-id? agent 64)) (not (nonneg? t0)))
               (json-out 400 (hash "error" "缺少 call_id、agent_id 或 started_at_ms"))
-              (json-out 200 (intake:start *pool* (hash-ref req "tenant") call agent t0)))))))
+              (json-out 200 (intake:start *pool* (hash-ref req "tenant") call agent t0 #f)))))))
 
 (define (h-end req)
   (let ((call (call-param req))
@@ -202,6 +202,7 @@
                   (let ((row (intake:end *pool* (hash-ref req "tenant") call ended)))
                     (if row
                         (begin
+                          (pipeline:forget-call! call)
                           (live:push-async! *pool* (hash-ref req "tenant") call)
                           (json-out 200 row))
                         (json-out 404 (hash "error" "没有这通通话"))))))))))

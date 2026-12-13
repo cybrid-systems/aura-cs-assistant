@@ -21,6 +21,23 @@
 (define *live-fibers* (list))
 (define *versions* (hash))
 (define *versions-lock* (atomic:counter 0))
+; KB 合并：同一 call 只保留最新 final；队列里只放一个唤醒任务。
+; map 的读写都在一个 1 槽 channel 锁内；hash-set/hash-remove 是 copy-on-write。
+(define *kb-latest* (hash))
+(define *kb-processed* (hash))
+(define *kb-inflight* (hash))
+(define *kb-queued* (hash))
+(define *kb-map-lock* #f)
+
+(define (kb-map-locked thunk)
+  (if (not *kb-map-lock*)
+      (thunk)
+      (begin
+        (channel:recv *kb-map-lock*)
+        (let ((r (try (cons #t (thunk))
+                      (catch (e) (cons #f e)))))
+          (channel:send *kb-map-lock* 'ok)
+          (if (car r) (cdr r) (raise (cdr r)))))))
 ; 可选阶段观测：对比演示等调用方传一个标签，worker 把完成事件发给单一
 ; 观察 fiber，再由它写全局表；避免多个 worker 直接并发改同一个哈希。
 (define *pipe-notes* (hash))
@@ -120,14 +137,32 @@
                 (loop)))))))
 
 (define (pipeline:enqueue-kb! pool tenant call seg text version rules-ms . tag)
-  (pipeline:enqueue! *kb-ch* *kb-depth*
-                     (env-num "CS_PIPELINE_KB_QUEUE" 1024)
-                     (list tenant call seg text version rules-ms
-                           (if (pair? tag)
-                               (let ((v (car tag))) (if (string? v) v ""))
-                               "")
-                           (as-int (current-time-ms)))
-                     "kb_queue_dropped_total"))
+  (let* ((tagv (if (pair? tag)
+                   (let ((v (car tag))) (if (string? v) v ""))
+                   ""))
+         (item (hash "tenant" tenant "call" call "seg" seg "text" text
+                     "version" version "rules_ms" rules-ms "tag" tagv
+                     "enq" (as-int (current-time-ms))))
+         (enqueue? (kb-map-locked
+                     (lambda ()
+                       (set! *kb-latest* (hash-set *kb-latest* call item))
+                       (if (hash-ref *kb-queued* call #f)
+                           (begin (metrics:inc! "kb_coalesced_total") #f)
+                           (begin
+                             (set! *kb-queued* (hash-set *kb-queued* call #t))
+                             #t))))))
+    (if (not enqueue?)
+        #f
+        (let ((ok (pipeline:enqueue! *kb-ch* *kb-depth*
+                                     (env-num "CS_PIPELINE_KB_QUEUE" 1024)
+                                     (list 'kb call)
+                                     "kb_queue_dropped_total")))
+          (if (not ok)
+              (kb-map-locked
+                (lambda ()
+                  (set! *kb-queued* (hash-remove *kb-queued* call))))
+              #f)
+          ok))))
 
 (define (pipeline:refresh-ticket! tenant call)
   (db:with-tenant-fixed *pipeline-pool* tenant
@@ -140,6 +175,94 @@
                      (list tenant call 0 "" 0 rules-ms "" (as-int (current-time-ms)))
                      "kb_queue_dropped_total"))
 
+(define (pipeline:kb-run-item! item)
+  (let* ((tenant (hash-ref item "tenant")) (call (hash-ref item "call"))
+         (seg (hash-ref item "seg")) (text (hash-ref item "text"))
+         (version (hash-ref item "version")) (rules-ms (hash-ref item "rules_ms"))
+         (tag (hash-ref item "tag" "")) (enq (hash-ref item "enq" 0))
+         (t0 (current-time-ms)))
+    (if (> enq 0)
+        (metrics:observe! "pipeline_kb_wait_ms" (- t0 enq))
+        #f)
+    (if (not (pipeline:current? call version))
+        (begin (metrics:inc! "kb_stale_dropped_total")
+               (pipeline:note! tag "kb-stale" seg 0)
+               #t)
+        (begin
+          (let* ((tk (current-time-ms))
+                 (hits (try (kb:on-customer-final! *pipeline-pool* tenant call seg text
+                                                   (lambda () (pipeline:current? call version)))
+                            (catch (e) #f))))
+            (metrics:observe! "pipeline_kb_search_ms" (- (current-time-ms) tk))
+            (if (or (eq? hits 'stale) (not (pipeline:current? call version)))
+                (begin (metrics:inc! "kb_stale_dropped_total")
+                       (pipeline:note! tag "kb-stale" seg 0)
+                       #t)
+                (let* ((kb-ms (- (current-time-ms) t0))
+                       (stage (pipeline:stage "kb" seg version rules-ms kb-ms 0)))
+                  (metrics:observe! "pipeline_kb_ms" kb-ms)
+                  (pipeline:note! tag "kb" seg kb-ms)
+                  (live:push! *pipeline-pool* tenant call stage)
+                  ; 没有 Key 时 llm:suggest-data! 会写本地模板兜底，
+                  ; 慢路径仍要进入队列，坐席端才能看到降级建议。
+                  (pipeline:enqueue-llm! *pipeline-pool* tenant call seg text version
+                                         (if (pair? hits) hits (list)) rules-ms kb-ms tag)
+                  ; 工单刷新放在建议入队之后：建议可见不等待工单，工单仍会在本任务内刷新并推送。
+                  (let ((tt (current-time-ms)))
+                    (try (pipeline:refresh-ticket! tenant call) (catch (e) #f))
+                    (metrics:observe! "pipeline_ticket_ms" (- (current-time-ms) tt))
+                    (live:push! *pipeline-pool* tenant call))
+                  #t)))))))
+
+(define (kb-clear-call! call)
+  (set! *kb-inflight* (hash-remove *kb-inflight* call))
+  (set! *kb-queued* (hash-remove *kb-queued* call))
+  (set! *kb-latest* (hash-remove *kb-latest* call))
+  (set! *kb-processed* (hash-remove *kb-processed* call))
+  #f)
+
+(define (kb-clear-inflight! call)
+  (set! *kb-inflight* (hash-remove *kb-inflight* call))
+  (set! *kb-queued* (hash-remove *kb-queued* call))
+  #f)
+
+(define (kb-next-item! call)
+  (kb-map-locked
+    (lambda ()
+      (let ((it (hash-ref *kb-latest* call #f))
+            (done (hash-ref *kb-processed* call 0)))
+        (if (and it (> (hash-ref it "version" 0) done))
+            it
+            (kb-clear-call! call))))))
+
+(define (pipeline:kb-drain! call)
+  (let ((claimed (kb-map-locked
+                   (lambda ()
+                     (if (hash-ref *kb-inflight* call #f)
+                         #f
+                         (begin (set! *kb-inflight* (hash-set *kb-inflight* call #t)) #t))))))
+    (if (not claimed)
+        #f
+        (let loop ()
+          (let ((item (kb-next-item! call)))
+            (if (not item)
+                #f
+                (let ((ok (try (begin (pipeline:kb-run-item! item) #t)
+                               (catch (e)
+                                 (metrics:inc! "kb_pipeline_error_total")
+                                 #f))))
+                  (if ok
+                      (begin
+                        (kb-map-locked
+                          (lambda ()
+                            (set! *kb-processed*
+                                  (hash-set *kb-processed* call (hash-ref item "version" 0)))))
+                        (loop))
+                      (begin
+                        (kb-map-locked (lambda () (kb-clear-inflight! call)))
+                        #f)))))))))
+
+; 队列里只有同一 call 的一个唤醒任务；worker 处理时读取最新 final。
 (define (pipeline:kb-worker)
   (let loop ()
     (if (not *pipeline-on*)
@@ -151,55 +274,26 @@
                 (atomic:add! *kb-depth* -1)
                 (metrics:set! "pipeline_queue_depth" (+ (atomic:counter-value *kb-depth*)
                                                          (atomic:counter-value *llm-depth*)))
-                (let* ((tenant (car task)) (call (cadr task)) (seg (list-ref task 2))
-                       (text (list-ref task 3)) (version (list-ref task 4))
-                       (rules-ms (list-ref task 5))
-                       (tag (if (>= (length task) 7) (list-ref task 6) ""))
-                       (enq (if (and (>= (length task) 8) (number? (list-ref task 7)))
-                                (list-ref task 7) 0))
-                       (t0 (current-time-ms)))
-                  (if (> enq 0)
-                      (metrics:observe! "pipeline_kb_wait_ms" (- t0 enq))
-                      #f)
-                  (if (string=? text "")
+                (if (eq? (car task) 'kb)
+                    (pipeline:kb-drain! (cadr task))
+                    (let* ((tenant (car task)) (call (cadr task)) (seg (list-ref task 2))
+                           (rules-ms (list-ref task 5))
+                           (tag (if (>= (length task) 7) (list-ref task 6) ""))
+                           (enq (if (and (>= (length task) 8) (number? (list-ref task 7)))
+                                    (list-ref task 7) 0))
+                           (t0 (current-time-ms)))
+                      (if (> enq 0)
+                          (metrics:observe! "pipeline_ticket_wait_ms" (- t0 enq))
+                          #f)
                       ; agent final：只刷新工单草稿，不跑知识检索。
-                      (begin
-                        (let ((tt (current-time-ms)))
-                          (try (pipeline:refresh-ticket! tenant call) (catch (e) #f))
-                          (metrics:observe! "pipeline_ticket_ms" (- (current-time-ms) tt)))
-                        (let ((kb-ms (- (current-time-ms) t0)))
-                          (metrics:observe! "pipeline_kb_ms" kb-ms)
-                          (pipeline:note! tag "kb" seg kb-ms)
-                          (live:push! *pipeline-pool* tenant call
-                                      (pipeline:stage "kb" seg 0 rules-ms kb-ms 0))))
-                      (if (not (pipeline:current? call version))
-                          (begin (metrics:inc! "kb_stale_dropped_total")
-                                 (pipeline:note! tag "kb-stale" seg 0)
-                                 #f)
-                          (begin
-                            ; 工单草稿也移出请求路径；放在 KB 检索前，kb 帧能带上新草稿。
-                            (let ((tt (current-time-ms)))
-                              (try (pipeline:refresh-ticket! tenant call) (catch (e) #f))
-                              (metrics:observe! "pipeline_ticket_ms" (- (current-time-ms) tt)))
-                            (let* ((tk (current-time-ms))
-                                   (hits (try (kb:on-customer-final! *pipeline-pool* tenant call seg text
-                                                                     (lambda () (pipeline:current? call version)))
-                                             (catch (e) #f))))
-                              (metrics:observe! "pipeline_kb_search_ms" (- (current-time-ms) tk))
-                              (if (or (eq? hits 'stale) (not (pipeline:current? call version)))
-                                  (begin (metrics:inc! "kb_stale_dropped_total")
-                                         (pipeline:note! tag "kb-stale" seg 0)
-                                         #f)
-                                  (let* ((kb-ms (- (current-time-ms) t0))
-                                         (stage (pipeline:stage "kb" seg version rules-ms kb-ms 0)))
-                                    (metrics:observe! "pipeline_kb_ms" kb-ms)
-                                    (pipeline:note! tag "kb" seg kb-ms)
-                                    (live:push! *pipeline-pool* tenant call stage)
-                                    ; 没有 Key 时 llm:suggest-data! 会写本地模板兜底，
-                                    ; 慢路径仍要进入队列，坐席端才能看到降级建议。
-                                    (pipeline:enqueue-llm! *pipeline-pool* tenant call seg text version
-                                                           (if (pair? hits) hits (list)) rules-ms kb-ms
-                                                           tag))))))))
+                      (let ((tt (current-time-ms)))
+                        (try (pipeline:refresh-ticket! tenant call) (catch (e) #f))
+                        (metrics:observe! "pipeline_ticket_ms" (- (current-time-ms) tt)))
+                      (let ((kb-ms (- (current-time-ms) t0)))
+                        (metrics:observe! "pipeline_kb_ms" kb-ms)
+                        (pipeline:note! tag "kb" seg kb-ms)
+                        (live:push! *pipeline-pool* tenant call
+                                    (pipeline:stage "kb" seg 0 rules-ms kb-ms 0)))))
                 (loop)))))))
 
 (define (pipeline:enqueue-llm! pool tenant call seg text version chunks rules-ms kb-ms . tag)
@@ -255,9 +349,26 @@
                                             (pipeline:stage "llm" seg version rules-ms kb-ms llm-ms))))))))
                 (loop)))))))
 
+(define (pipeline:forget-call! call)
+  (if (not *kb-map-lock*)
+      #f
+      (kb-map-locked
+        (lambda ()
+          (set! *kb-latest* (hash-remove *kb-latest* call))
+          (set! *kb-processed* (hash-remove *kb-processed* call))
+          (set! *kb-inflight* (hash-remove *kb-inflight* call))
+          (set! *kb-queued* (hash-remove *kb-queued* call))
+          #t))))
+
 (define (pipeline:start! pool)
   (set! *pipeline-pool* pool)
   (set! *pipeline-on* #t)
+  (set! *kb-latest* (hash))
+  (set! *kb-processed* (hash))
+  (set! *kb-inflight* (hash))
+  (set! *kb-queued* (hash))
+  (set! *kb-map-lock* (channel:create 1))
+  (channel:send *kb-map-lock* 'ok)
   (set! *kb-ch* (channel:create (as-int (env-num "CS_PIPELINE_KB_QUEUE" 1024))))
   (set! *llm-ch* (channel:create (as-int (env-num "CS_PIPELINE_LLM_QUEUE" 1024))))
   (set! *live-ch* (channel:create (as-int (env-num "CS_PIPELINE_LIVE_QUEUE" 4096))))

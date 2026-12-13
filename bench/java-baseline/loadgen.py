@@ -275,6 +275,7 @@ def main() -> int:
     errors: list[str] = []
     lock = threading.Lock()
     stop = threading.Event()
+    sample_stop = threading.Event()
     total_requests = 0
 
     def note_error(msg: str):
@@ -300,7 +301,7 @@ def main() -> int:
             return 0, {}
 
     pids = [int(x) for x in args.sample_pids.split(",") if x.strip().isdigit()]
-    sampler = Sample(pids, stop)
+    sampler = Sample(pids, sample_stop)
     sampler.start()
 
     def health_worker():
@@ -467,8 +468,9 @@ def main() -> int:
     lost = max(0, expected - received)
     ws_conn.close()
 
-    stop.set()
+    sample_stop.set()
     sampler.t.join(timeout=2)
+    stop.set()
     duration_ms = (time.perf_counter() - t0) * 1000.0
     out = {
         "stack": args.stack,
