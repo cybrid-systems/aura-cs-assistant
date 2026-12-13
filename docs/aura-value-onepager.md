@@ -40,44 +40,52 @@
 3. **单进程与资源收敛（Aura 内部优化 + 同机 Java 对照）**
    - **Aura 内部旧→新**：标准压测 RSS 峰值 **5.29 GB → 0.90–1.29 GB**；会话 P50
      **755 ms → 348–385 ms**；light-load keep-alive `/health` P50 **1.89 ms**。
-   - **同机最小 Java 重栈 vs Aura**：Java（JVM + ONNX 侧车）RSS **0.66 GB**、线程
-     **104**、冷启动 **1.25 s**；Aura 单进程 RSS **0.99 GB**、线程 **31**、冷启动
-     **1.94 s**。在这份最小对照里，Java 的无状态请求路径更快、RSS 更低；Aura 的
-     明确优势是**单进程/少线程、零重启规则演进和回滚**。两边 WS 均 **`lost = 0`**。
+   - **同机最小 Java 重栈 vs Aura（最新 76ee）**：Java（JVM + ONNX 侧车）RSS
+     **0.69 GB**、线程 **108**、冷启动 **1.48 s**；Aura 单进程 RSS **2.00 GB**、线程
+     **118**、冷启动 **2.73 s**。在这份最小对照里，Java 的无状态请求路径更快、RSS
+     更低；Aura 的明确优势仍是**单进程交付、零重启规则演进和回滚**。两边 WS 均
+     **`lost = 0`**。
 
 ---
 
 ## 3. 同机 Java 重栈 vs Aura（2026-12-13，3 轮中位数）
 
 环境：Debian 13 / 14 vCPU / 39 GiB；PostgreSQL 19 + pgvector；Aura
-`nightly 56273bf`；OpenJDK `21.0.13.1`（conda-forge build，`-Xms256m -Xmx1g
--XX:+UseG1GC -XX:MaxGCPauseMillis=200`）；Spring Boot 3.3.5；Tomcat
-`threads.max=200`；HikariCP `pool=16`；独立 FastAPI + onnxruntime 1.32 侧车
-（2 个 intra-op 线程）。同 40 条合成知识、同 512 维 `bge-small-zh-v1.5`、同
-BM25 + pgvector + RRF、同 mock LLM、同 `loadgen.py` 负载（6 会话 + 6 检索
-worker + 50 路 WS）。`bench/java-baseline/` 与 `scripts/bench-java-vs-aura.sh`
-可一键复现。
+`76ee115fd`，运行参数 `AURA_GC_INCREMENTAL=0 AURA_GC_CONCURRENT=0`（默认
+incremental+concurrent 在该 ONNX + 50 WS 负载下会冲到约 34 GB 并触发 heap budget）；
+OpenJDK `21.0.13.1`（conda-forge build，`-Xms256m -Xmx1g -XX:+UseG1GC
+-XX:MaxGCPauseMillis=200`）；Spring Boot 3.3.5；Tomcat `threads.max=200`；
+HikariCP `pool=16`；独立 FastAPI + onnxruntime 1.32 侧车（2 个 intra-op 线程）。
+同 40 条合成知识、同 512 维 `bge-small-zh-v1.5`、同 BM25 + pgvector + RRF、同
+mock LLM、同 `loadgen.py` 负载（6 会话 + 6 检索 worker + 50 路 WS）。
+`bench/java-baseline/` 与 `scripts/bench-java-vs-aura.sh` 可一键复现。
 
 | 指标 | Java 基线（JVM + 侧车） | Aura 单进程 |
 |---|---:|---:|
-| 冷启动到 `/api/v1/readyz` 就绪 (ms) | 1,245 | 1,943 |
-| 多进程总 RSS 峰值 (KB) | 678,256 | 986,944 |
-| 总线程峰值 | 104 | 31 |
-| keep-alive `/health` P50 (ms) | 0.7 | 97.0 |
-| 会话创建 P50 (ms) | 1.1 | 829.6 |
-| 转写 HTTP P50 / P95 (ms) | 3.3 / 56.4 | 280.0 / 552.3 |
-| 端到端建议可见 P50 / P95 (ms) | 47.8 / 70.1 | 6,826.0 / 7,116.3 |
-| 快照 P50 (ms) | 1.2 | 660.7 |
-| 混合检索 P50 (ms) | 37.8 | 3,629.7 |
+| 冷启动到 `/api/v1/readyz` 就绪 (ms) | 1,481 | 2,726 |
+| 多进程总 RSS 峰值 (KB) | 687,568 | 1,998,780 |
+| 总线程峰值 | 108 | 118 |
+| keep-alive `/health` P50 (ms) | 1.2 | 188.3 |
+| 会话创建 P50 (ms) | 1.8 | 324.9 |
+| 转写 HTTP P50 / P95 (ms) | 4.9 / 61.3 | 1,438.8 / 9,042.5 |
+| 端到端建议可见 P50 / P95 (ms) | 47.6 / 78.7 | 8,489.4 / 8,534.9 |
+| 快照 P50 (ms) | 1.9 | 912.0 |
+| 混合检索 P50 (ms) | 35.1 | 1,342.9 |
 | WS 丢失帧（50 路） | 0 | 0 |
-| 规则变更生效 (ms) | 2,582 | 1,371 |
-| 规则回滚 (ms) | 3,527 | 642 |
+| 规则变更生效 (ms) | 2,977 | 2,470 |
+| 规则回滚 (ms) | 3,288 | 1,083 |
 | 规则影子回放新增命中 | n/a | 50/50 |
 
-3 轮范围：Java RSS **676,300–679,680 KB**、线程 **103–106**、检索 P50
-**32.8–48.6 ms**、规则生效 **2.53–3.86 s**；Aura RSS **983,876–1,010,456 KB**、
-线程 **29–32**、检索 P50 **3,484–3,855 ms**、规则生效 **1.36–1.85 s**。逐轮原始
+3 轮范围：Java RSS **672,436–689,152 KB**、线程 **106–112**、检索 P50
+**31.5–72.2 ms**、规则生效 **2.98–6.47 s**；Aura RSS **1,988,780–2,002,348 KB**、
+线程 **118**、检索 P50 **1,080–1,789 ms**、规则生效 **1.72–3.94 s**。逐轮原始
 数据见 `bench/README.md` 与 `bench/java-baseline/out/`。
+
+与上一版 Aura `56273bf` 同机数据相比：检索 **3,629.7 → 1,342.9 ms**、会话
+**829.6 → 324.9 ms**，应用层缓存/合并有效；但 `/health` **97 → 188 ms**、转写
+**280 → 1,439 ms**、端到端建议 **6,826 → 8,489 ms**，RSS **987 MB → 2.00 GB**、
+线程 **31 → 118**。最新运行时在默认 GC 下的 34 GB 回归是本轮最大风险，不能把这张
+表读成“Aura 全面快于 Java”。
 
 **读表注意**
 
@@ -104,9 +112,10 @@ worker + 50 路 WS）。`bench/java-baseline/` 与 `scripts/bench-java-vs-aura.s
 - **进程与部署复杂度**：Aura 单进程 **31 线程**；最小 Java 栈仍需 JVM + 独立
   Python/ONNX 侧车两个进程、**104 线程**和跨进程序列化。Aura 的收益主要在
   单二进制交付、少进程/少线程、无重建重启。
-- **内存成本（本次同机数据不支持“Aura 更省内存”的笼统说法）**：最小 Java 栈
-  RSS **0.66 GB**，低于 Aura **0.99 GB**；Aura 内部从旧运行时 5.29 GB 降到
-  0.90–1.29 GB 是**自身优化**，不能直接当作对 Java 的内存优势。
+- **内存成本（本次同机数据不支持“Aura 更省内存”的笼统说法）**：最新最小 Java 栈
+  RSS **0.69 GB / 108 线程**，低于 Aura **2.00 GB / 118 线程**；上一版 Aura
+  `56273bf` 的 0.99 GB / 31 线程是历史数据。Aura 当前优势是单二进制、规则热更新/
+  回滚，不是资源占用。
 - **大模型 Token 成本**：本次同机对照使用 mock LLM，**未测真实 token 成本**；
   Aura 的确定性规则本地拦截与版本防抖在真实 LLM 下仍有节省空间，但需单独测量。
 

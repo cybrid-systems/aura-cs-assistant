@@ -338,17 +338,51 @@ LLM worker 排队、`llm:recent` 查询与 GC/调度停顿。**LLM 不是 6.8 s 
 - **aura-pg#24**（`4232e0c`）：登记 vector OID 后普通 vector 参数默认二进制，Parse 自动带 OID；`pg-prepare` 可选 params 让 cached 语句首次 Parse 带 OID。强制文本 18 ms → 自动 10 ms/query。wire/decode/scram/client 单元、integration、features 全部通过；应用已把 `vendor/aura-pg` 与 `aura.lock` 更新到 `4232e0c`。
 - `aura verify`：aura-kafka / aura-onnx / aura-pg 全部 ok。
 
+### 8.7 最新运行时 3 轮 Java vs Aura 复测（2026-12-13）
+
+Aura `#5919/#5920/#5921/#5922` 合入后，用 `76ee115fd` 在临时 PG（55476）和临时端口
+（181xx/182xx/183xx）重跑 `scripts/bench-java-vs-aura.sh` 3 轮。**默认 GC 参数在这份
+ONNX + 50 WS 负载下不可用**：第一轮 Aura RSS 约 34 GB，`POST .../segments` 返回 500；
+正式数据使用 `AURA_GC_INCREMENTAL=0 AURA_GC_CONCURRENT=0`，3 轮 HTTP 100%、WS
+lost=0，RSS 1.99–2.00 GB。
+
+| 指标（3 轮中位数） | Java 基线 | Aura 76ee + GC 安全参数 |
+|---|---:|---:|
+| 冷启动到 `/health` | 1,481 ms | 2,726 ms |
+| RSS 峰值 | 687,568 KB | 1,998,780 KB |
+| 线程峰值 | 108 | 118 |
+| `/health` P50 | 1.2 ms | 188.3 ms |
+| 会话创建 P50 | 1.8 ms | 324.9 ms |
+| 转写 P50 / P95 | 4.9 / 61.3 ms | 1,438.8 / 9,042.5 ms |
+| 端到端建议 P50 / P95 | 47.6 / 78.7 ms | 8,489.4 / 8,534.9 ms |
+| 快照 P50 | 1.9 ms | 912.0 ms |
+| 混合检索 P50 | 35.1 ms | 1,342.9 ms |
+| WS lost | 0 | 0 |
+| 规则生效 / 回滚 | 2,977 / 3,288 ms | 2,470 / 1,083 ms |
+
+相对 `56273bf` 同机同负载：检索 3,629.7 → **1,342.9 ms**（-63%）、会话 829.6 →
+**324.9 ms**（-61%），应用层缓存/合并仍有效；但 `/health` 97 → 188 ms、转写 280 →
+1,439 ms、端到端建议 6,826 → 8,489 ms，RSS 987 MB → 2.00 GB、线程 31 → 118。
+原因是当前 async 管线/线程模型，加上为绕开默认 GC 的 34 GB 失败而关闭
+incremental/concurrent 的 full STW。**不能据此声称 Aura 已全面快于 Java**。
+
+剩余工作：把“默认 GC + ONNX + 50 WS”加入 Aura 上游回归；修复 concurrent mark 在
+ONNX/offload 线程存在时的 stand-down 回收；评估 `--fiber-backend=scheduler` 和线程/RSS；
+转写 P95 9 s 仍需固定到达率复测和 ticket/KB 限流拆分。脚本、逐轮数据和完整表在
+`bench/README.md` 与 `bench/java-baseline/out/`。
+
 ## 9. 验证
 
-- `aura test`：`kb_test`、`match_test`、`policy_test`、`ticket_test`、`llm_test`、
-  `evo_logic` 共 6 个通过。`tests/e2e.aura` 在依赖升级前的优化轮次通过（异步工单路径）。
+- 最新 Aura `76ee115fd` 上完整 `aura test`：9/9 通过（含 `tests/e2e.aura` 18.1 s）；
+  `scripts/check-console.sh` 输出 `console contract ok`；`AURA_GC_INCREMENTAL=0
+  AURA_GC_CONCURRENT=0` 下的 3 轮 Java vs Aura 全部 100% 2xx、WS lost=0。
 - 优化后重启并跑：1 并发 / 6 并发检索、6 会话+50 WS、全量 6+6+50；检索缓存命中
   （`kb_docs_cache_hit_total`、`kb_feedback_cache_hit_total`）、3 final 合并、工单 runtime
   缓存命中均按预期增长；全量 100% 2xx、WS 0 丢帧。
 - `bench/perf76/` 三个最小复现可独立运行；loadgen 采样器修复后自身报告 RSS/线程峰值与
   独立 250 ms 采样一致。`aura verify` 在更新 vendor/lock 后通过。
-- 依赖升级后应用 6 个单元测试通过；`tests/e2e.aura` 在本机高负载下两次在 3 s WS 断言处超时
-  （old-vendor 对照同样失败），该断言受同机其他 agent 负载影响，不是本次依赖改动引入的逻辑失败。
+- 已移除 `e0c8388` 针对 #5922 的 CI 临时 workaround；最新 Aura 上全量测试和 e2e 通过。
+  默认 GC 参数在 ONNX 压测下仍有 34 GB 回归，已在 `bench/README.md` 记录并作为上游后续项。
 - 未修改 Aura、aura-onnx、aura-pg 源码；上游问题已提
   [#5919](https://github.com/cybrid-systems/aura/issues/5919)、
   [#5920](https://github.com/cybrid-systems/aura/issues/5920)、
