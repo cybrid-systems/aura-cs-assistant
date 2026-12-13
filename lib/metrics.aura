@@ -18,7 +18,8 @@
         "kb_stale_dropped_total" "llm_stale_dropped_total"
         "pipeline_rules_ms_count" "pipeline_rules_ms_sum"
         "pipeline_kb_ms_count" "pipeline_kb_ms_sum"
-        "pipeline_llm_ms_count" "pipeline_llm_ms_sum"))
+        "pipeline_llm_ms_count" "pipeline_llm_ms_sum"
+        "pipeline_escalation_ms_count" "pipeline_escalation_ms_sum"))
 
 (define *cells*
   (let loop ((ns metric-names) (h (hash)))

@@ -91,6 +91,42 @@
   .compare-card b { display: block; font-size: 12px; color: var(--muted); font-weight: 600; }
   .compare-card span { display: block; margin-top: 2px; font-size: 19px; font-weight: 650; color: var(--navy); }
   .compare-card small { color: var(--muted); font-size: 11px; }
+  .demo-shell { position: fixed; inset: 0; z-index: 45; background: var(--bg); display: flex; flex-direction: column; padding: 14px 18px 12px; gap: 10px; }
+  .demo-shell[hidden] { display: none; }
+  .demo-top { display: flex; align-items: center; gap: 14px; background: var(--navy); color: #fff; border-radius: 12px; padding: 10px 16px; }
+  .demo-top h2 { margin: 0; font-size: 19px; letter-spacing: .02em; flex: 1; }
+  .demo-top .muted { color: #c7d6e5; font-size: 12px; }
+  .demo-top button { margin: 0; }
+  .demo-metrics { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
+  .demo-metric { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; }
+  .demo-metric b { display: block; color: var(--muted); font-size: 11px; font-weight: 650; }
+  .demo-metric span { display: block; color: var(--navy); font-size: 19px; font-weight: 700; line-height: 1.25; }
+  .demo-metric small { color: var(--muted); font-size: 10px; }
+  .demo-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; flex: 1; min-height: 0; }
+  .demo-pane { background: var(--card); border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .demo-pane.sync { border-top: 4px solid var(--bad); }
+  .demo-pane.aura { border-top: 4px solid var(--ok); }
+  .demo-pane-head { display: flex; align-items: center; gap: 10px; padding: 9px 13px; border-bottom: 1px solid var(--line); }
+  .demo-pane-head h3 { margin: 0; font-size: 15px; flex: 1; }
+  .demo-pane.aura .demo-pane-head h3 { color: var(--ok); }
+  .demo-pane.sync .demo-pane-head h3 { color: var(--bad); }
+  .demo-clock { font: 600 19px ui-monospace, monospace; color: var(--navy); }
+  .demo-sub { padding: 6px 13px 0; color: var(--muted); font-size: 11px; }
+  .demo-steps { padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; overflow: hidden; flex: 1; }
+  .demo-row { display: grid; grid-template-columns: 20px minmax(0, 1fr) 120px; gap: 8px; align-items: center; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: #fbfdff; min-height: 44px; }
+  .demo-row.waiting { opacity: .62; }
+  .demo-row.hot { border-color: #a7d8d1; background: #f1fbf8; }
+  .demo-idx { font: 600 12px ui-monospace, monospace; color: var(--muted); }
+  .demo-text { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .demo-status { text-align: right; font: 600 12px ui-monospace, monospace; color: var(--navy); }
+  .demo-parts { grid-column: 2 / 4; display: flex; gap: 5px; flex-wrap: wrap; margin-top: 2px; }
+  .demo-part { padding: 1px 6px; border-radius: 999px; background: var(--soft); color: var(--navy-2); font-size: 10px; }
+  .demo-part.stale { background: #fee4e2; color: var(--bad); }
+  .demo-part.ok { background: #d1fae5; color: #065f46; }
+  .demo-stale { margin: 0 12px 6px; padding: 5px 9px; border-radius: 8px; background: #eef3f8; color: var(--muted); font: 600 12px ui-monospace, monospace; }
+  .demo-stale.hot { background: #fee4e2; color: var(--bad); }
+  .demo-total { margin: 0 12px 9px; padding: 6px 9px; border-radius: 8px; background: #f7fafc; border: 1px solid var(--line); font: 600 12px ui-monospace, monospace; color: var(--navy); }
+  .demo-foot { color: var(--muted); font-size: 11px; text-align: center; }
   .drawer-backdrop { position: fixed; inset: 0; background: #10182066; z-index: 40; }
   .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 94vw); background: #fff; z-index: 41; display: flex; flex-direction: column; box-shadow: -12px 0 30px #10182033; }
   .drawer header { background: #fff; color: var(--ink); border-bottom: 1px solid var(--line); padding: 12px 16px; }
@@ -157,6 +193,7 @@
   <span class="badge" id="me-role"></span>
   <span class="badge" id="ws-state">WS 未连接</span>
   <span class="badge" id="ready-state">readyz ?</span>
+  <button class="icon-btn" id="demo-open" type="button" title="同屏对比演示" hidden>对比演示</button>
   <button class="icon-btn" id="open-drawer" type="button" title="设置与管理">设置</button>
   <button class="icon-btn" id="open-help" type="button" title="快捷键">?</button>
 </header>
@@ -201,6 +238,39 @@
   </section>
 </main>
 
+<div class="demo-shell" id="demo-view" hidden aria-label="传统顺序与 Aura 渐进并发对比">
+  <div class="demo-top">
+    <h2>同屏对比：传统顺序阻塞 vs Aura 渐进并发</h2>
+    <span class="muted" id="demo-msg">真实后端 · 合成连发 5 句</span>
+    <button class="btn" id="demo-start" type="button">开始对比</button>
+    <button class="btn ghost" id="demo-close" type="button">关闭</button>
+  </div>
+  <div class="demo-metrics">
+    <div class="demo-metric"><b>左路首屏</b><span id="demo-metric-sync">—</span><small>规则+知识+AI 全完成</small></div>
+    <div class="demo-metric"><b>Aura 首屏</b><span id="demo-metric-aura">—</span><small>rules 快路径</small></div>
+    <div class="demo-metric"><b>首屏加速</b><span id="demo-metric-ratio">—</span><small>左 / 右</small></div>
+    <div class="demo-metric"><b>阻塞 / 首屏</b><span id="demo-metric-total">—</span><small>实测毫秒</small></div>
+    <div class="demo-metric"><b>RSS / 线程</b><span id="demo-metric-res">—</span><small>/proc 实测</small></div>
+    <div class="demo-metric"><b>WS lost</b><span id="demo-metric-ws">—</span><small>帧丢失</small></div>
+  </div>
+  <div class="demo-grid">
+    <article class="demo-pane sync">
+      <div class="demo-pane-head"><h3>传统顺序模式</h3><span class="demo-clock" id="demo-sync-clock">0.0s</span></div>
+      <div class="demo-sub">每句都等规则、检索、AI 全完成才返回；连发时整段卡住。</div>
+      <div class="demo-steps" id="demo-sync-steps"></div>
+      <div class="demo-total" id="demo-sync-total">首屏 — · 总耗时 —</div>
+    </article>
+    <article class="demo-pane aura">
+      <div class="demo-pane-head"><h3>Aura 渐进并发</h3><span class="demo-clock" id="demo-aura-clock">0.0s</span></div>
+      <div class="demo-sub">rules 先亮，kb 与 llm 由有界 worker 并发补上；新句自动取消旧任务。</div>
+      <div class="demo-steps" id="demo-aura-steps"></div>
+      <div class="demo-stale" id="demo-stale">已自动丢弃过期任务 0 条</div>
+      <div class="demo-total" id="demo-aura-total">首屏 — · 总耗时 —</div>
+    </article>
+  </div>
+  <div class="demo-foot" id="demo-foot">数据来自真实 intake、BM25+pgvector、LLM 兜底、有界 worker 队列与 /proc。</div>
+</div>
+
 <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
 <aside class="drawer" id="drawer" hidden aria-label="设置与管理">
   <header>
@@ -214,6 +284,7 @@
     <button data-view="supervisor" id="supervisor-nav" type="button" hidden>主管台</button>
     <button data-view="ops" id="ops-nav" type="button" hidden>运营看板</button>
     <button data-view="compare" id="compare-nav" type="button" hidden>Aura 对比</button>
+    <button data-view="demo" id="demo-nav" type="button" hidden>对比演示</button>
     <button data-view="search" type="button">检索测试</button>
     <button data-view="evo" type="button">演进</button>
   </div>
@@ -447,7 +518,8 @@
     activeSuggestion: 0,
     editing: false,
     drawer: "",
-    toastTimer: 0
+    toastTimer: 0,
+    demo: { run: "", poll: 0, token: "" }
   };
 
   function token() { return document.getElementById("token").value.trim(); }
@@ -546,6 +618,10 @@
     if (opsNav) opsNav.hidden = ui.me.role !== "admin";
     const compareNav = $("compare-nav");
     if (compareNav) compareNav.hidden = !isSupervisor();
+    const demoNav = $("demo-nav");
+    if (demoNav) demoNav.hidden = !isSupervisor();
+    const demoOpenBtn = $("demo-open");
+    if (demoOpenBtn) demoOpenBtn.hidden = !isSupervisor();
     if (!isSupervisor() && ui.supervisorSocket) {
       try { ui.supervisorSocket.close(); } catch (err) { /* closed */ }
       ui.supervisorSocket = null;
@@ -1136,6 +1212,171 @@
     setText("compare-msg", "来自 /api/v1/pipeline/stats、/api/v1/policy 与进程 /proc");
   }
 
+  // ---------- 同屏对比演示 ----------
+  function demoMs(v) {
+    return v === undefined || v === null ? "—" : (Number(v) || 0) + " ms";
+  }
+  function demoClock(ms) {
+    const v = Number(ms) || 0;
+    return (v / 1000).toFixed(v < 1000 ? 2 : 1) + "s";
+  }
+  function demoFind(evs, path, kind, seg) {
+    return evs.find((e) => e.path === path && e.kind === kind && Number(e.seg) === seg);
+  }
+  function demoOpen() {
+    if (!isSupervisor()) { showToast("需要主管或管理员"); return; }
+    closeDrawer();
+    $("demo-view").hidden = false;
+  }
+  function demoStop() {
+    if (ui.demo.poll && ui.demo.poll.abort) {
+      try { ui.demo.poll.abort(); } catch (err) { /* closed */ }
+    } else if (ui.demo.poll) {
+      clearInterval(ui.demo.poll);
+    }
+    ui.demo.poll = 0;
+  }
+  function demoClose() {
+    demoStop();
+    $("demo-view").hidden = true;
+  }
+  function demoEmpty() {
+    ["demo-sync-steps", "demo-aura-steps"].forEach((id) => { $(id).textContent = ""; });
+    ["demo-metric-sync", "demo-metric-aura", "demo-metric-ratio", "demo-metric-total", "demo-metric-res", "demo-metric-ws"]
+      .forEach((id) => setText(id, "—"));
+    setText("demo-sync-total", "首屏 — · 总耗时 —");
+    setText("demo-aura-total", "首屏 — · 总耗时 —");
+    setText("demo-stale", "已自动丢弃过期任务 0 条");
+    $("demo-stale").className = "demo-stale";
+    setText("demo-sync-clock", "0.0s");
+    setText("demo-aura-clock", "0.0s");
+  }
+  function renderDemo(data) {
+    const evs = data.events || [];
+    const sentences = data.sentences || [];
+    const sync = data.sync || {};
+    const prog = data.progressive || {};
+    const metrics = data.metrics || {};
+    const running = data.status === "running";
+    const elapsed = (data.started_ms && running) ? Math.max(0, Date.now() - Number(data.started_ms)) : Number(data.elapsed_ms || 0);
+    const progEvents = evs.filter((e) => e.path === "progressive");
+    const lastProgAt = progEvents.reduce((m, e) => Math.max(m, Number(e.at_ms) || 0), 0);
+    setText("demo-sync-clock", demoClock(running ? elapsed : (Number(sync.first_ms) || elapsed)));
+    setText("demo-aura-clock", demoClock(running ? lastProgAt : (Number(prog.first_ms) || lastProgAt)));
+    const syncBox = $("demo-sync-steps");
+    syncBox.textContent = "";
+    const auraBox = $("demo-aura-steps");
+    auraBox.textContent = "";
+    sentences.forEach((text, i) => {
+      const blocked = demoFind(evs, "sync", "blocked", i);
+      const rules = demoFind(evs, "sync", "rules", i);
+      const kb = demoFind(evs, "sync", "kb", i);
+      const llm = demoFind(evs, "sync", "llm", i);
+      const lrow = el("div", "demo-row " + (blocked ? "done" : "waiting"));
+      lrow.appendChild(el("span", "demo-idx", String(i + 1)));
+      lrow.appendChild(el("span", "demo-text", text));
+      lrow.appendChild(el("span", "demo-status", blocked ? demoMs(blocked.ms) : (running ? "阻塞等待…" : "—")));
+      if (blocked) {
+        const parts = el("div", "demo-parts");
+        parts.appendChild(el("span", "demo-part", "规则 " + demoMs(rules && rules.ms)));
+        parts.appendChild(el("span", "demo-part", "知识 " + demoMs(kb && kb.ms)));
+        parts.appendChild(el("span", "demo-part", "AI " + demoMs(llm && llm.ms)));
+        lrow.appendChild(parts);
+      }
+      syncBox.appendChild(lrow);
+
+      const prules = demoFind(evs, "progressive", "rules", i);
+      const pkb = demoFind(evs, "progressive", "kb", i);
+      const pkbStale = demoFind(evs, "progressive", "kb-stale", i);
+      const pllm = demoFind(evs, "progressive", "llm", i);
+      const pllmStale = demoFind(evs, "progressive", "llm-stale", i);
+      const hot = pkb || pllm;
+      const rrow = el("div", "demo-row " + (hot ? "hot" : (prules ? "" : "waiting")));
+      rrow.appendChild(el("span", "demo-idx", String(i + 1)));
+      rrow.appendChild(el("span", "demo-text", text));
+      rrow.appendChild(el("span", "demo-status", prules ? demoMs(prules.ms) : (running ? "等待…" : "—")));
+      if (prules) {
+        const parts = el("div", "demo-parts");
+        parts.appendChild(el("span", "demo-part ok", "规则 " + demoMs(prules.ms)));
+        if (pkb) parts.appendChild(el("span", "demo-part", "知识 +" + demoMs(pkb.ms)));
+        if (pllm) parts.appendChild(el("span", "demo-part", "AI +" + demoMs(pllm.ms)));
+        if (pkbStale) parts.appendChild(el("span", "demo-part stale", "丢弃过期 KB"));
+        if (pllmStale) parts.appendChild(el("span", "demo-part stale", "丢弃过期 AI"));
+        rrow.appendChild(parts);
+      }
+      auraBox.appendChild(rrow);
+    });
+    const stale = Number(prog.stale_dropped || metrics.stale_dropped || 0);
+    setText("demo-stale", "已自动丢弃过期任务 " + stale + " 条");
+    $("demo-stale").className = "demo-stale" + (stale > 0 ? " hot" : "");
+    setText("demo-metric-sync", demoMs(sync.first_ms));
+    setText("demo-metric-aura", demoMs(prog.first_ms));
+    const ratio = Number(sync.first_ms) > 0 && Number(prog.first_ms) > 0 ? Number(sync.first_ms) / Number(prog.first_ms) : 0;
+    setText("demo-metric-ratio", ratio ? ratio.toFixed(1) + "×" : "—");
+    setText("demo-metric-total", (Number(sync.total_ms) || 0) + " / " + (Number(prog.first_ms) || 0) + " ms");
+    setText("demo-metric-res", Math.round((Number(metrics.rss_kb) || 0) / 1024) + " MB / " + (Number(metrics.threads) || 0));
+    setText("demo-metric-ws", (Number(metrics.ws_lost) || 0) + " lost");
+    setText("demo-sync-total", "首屏 " + demoMs(sync.first_ms) + " · 总阻塞 " + demoMs(sync.total_ms));
+    setText("demo-aura-total", "首屏 " + demoMs(prog.first_ms) + " · 过期取消 " + stale + " 条");
+    setText("demo-msg", data.status === "error" ? ("失败：" + (data.error || "未知错误")) :
+      (running ? "运行中 · 真实后端" : "完成 · 真实后端"));
+    setText("demo-foot", "运行 " + (data.id || "—") + " · 来源 /api/v1/compare/runs · 真实 intake/KB/LLM/队列//proc");
+  }
+  async function startDemo() {
+    if (!isSupervisor()) { showToast("需要主管或管理员"); return; }
+    demoStop();
+    demoEmpty();
+    setText("demo-msg", "启动真实后端对比…");
+    const tok = token();
+    const ctl = new AbortController();
+    ui.demo.poll = ctl;
+    ui.demo.token = tok;
+    let res = null;
+    try {
+      res = await fetch("/api/v1/compare/stream", {
+        headers: { Authorization: "Bearer " + tok },
+        signal: ctl.signal
+      });
+    } catch (err) {
+      res = null;
+    }
+    if (!res || !res.ok || !res.body) {
+      setText("demo-msg", res ? ("无法启动对比（HTTP " + res.status + "）") : "无法启动对比");
+      demoStop();
+      return;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let cut = buf.indexOf("\n\n");
+        while (cut >= 0) {
+          const frame = buf.slice(0, cut);
+          buf = buf.slice(cut + 2);
+          const data = frame.split("\n")
+            .filter((line) => line.startsWith("data: "))
+            .map((line) => line.slice(6))
+            .join("\n");
+          if (data) {
+            try {
+              const snap = JSON.parse(data);
+              if (snap.id) ui.demo.run = snap.id;
+              renderDemo(snap);
+            } catch (err) { /* ignore malformed frame */ }
+          }
+          cut = buf.indexOf("\n\n");
+        }
+      }
+    } catch (err) {
+      if (!err || err.name !== "AbortError") setText("demo-msg", "对比流中断");
+    }
+    if (ui.demo.poll === ctl) ui.demo.poll = 0;
+  }
+
   // ---------- 抽屉 ----------
   function openDrawer(view) {
     ui.drawer = view || ui.drawer || "connection";
@@ -1149,6 +1390,7 @@
     ui.drawer = "";
   }
   function showDrawerView(name) {
+    if (name === "demo") { demoOpen(); return; }
     ui.drawer = name;
     document.querySelectorAll("#drawer-nav button").forEach((b) => b.classList.toggle("on", b.dataset.view === name));
     document.querySelectorAll(".drawer-view").forEach((v) => { v.hidden = v.dataset.view !== name; });
@@ -1711,6 +1953,7 @@
     if (e.key === "?") { e.preventDefault(); toggleHelp(); return; }
     if (e.key === "Escape") {
       if (!$("shortcut-help").hidden) { toggleHelp(false); return; }
+      if (!$("demo-view").hidden) { demoClose(); return; }
       if (!$("drawer").hidden) { closeDrawer(); return; }
       if (ui.editing) { ui.editing = false; ui.suggestionStamp = ""; renderSuggestions((ui.view && ui.view.suggestions) || [], true); return; }
     }
@@ -1768,6 +2011,9 @@
   $("coach-close").addEventListener("click", () => { $("coach-banner").hidden = true; });
   $("ops-refresh").addEventListener("click", loadOps);
   $("compare-refresh").addEventListener("click", loadCompare);
+  $("demo-open").addEventListener("click", demoOpen);
+  $("demo-start").addEventListener("click", startDemo);
+  $("demo-close").addEventListener("click", demoClose);
   $("ops-days").addEventListener("change", loadOps);
   $("feedback-days").addEventListener("change", loadFeedback);
   $("kb-format").addEventListener("change", () => { ui.kbPreviewStamp = ""; $("kb-ingest").disabled = true; });

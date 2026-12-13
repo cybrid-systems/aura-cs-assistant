@@ -1,0 +1,371 @@
+; 同屏对比演示：同一段合成客户连发，真实跑「传统顺序阻塞」与「Aura 渐进并发」。
+; 数据只来自本进程：intake 写库、kb 检索、llm 建议、pipeline 队列与 /proc。
+; 两条路径并发启动，前端轮询运行状态；事件带真实耗时，不预置假数字。
+(require "std/string" all:)
+(require "std/webhook" all:)
+(require "lib/util")
+(require "lib/db")
+(require "lib/intake")
+(require "lib/kb/recommend")
+(require "lib/llm")
+(require "lib/llm/suggest")
+(require "lib/pipeline")
+(require "lib/metrics")
+
+(define *compare-seq* (atomic:counter 0))
+
+(define (compare:sentences)
+  (list "我要投诉，退款一直没到账，已经第三次打电话了。"
+        "我要找媒体曝光你们，315 也会一起投诉。"
+        "订单号 A12345，空调不制冷，要求今天退款。"
+        "你们再不处理，我就走法律诉讼。"
+        "我是老客户，上次说 1-3 个工作日到账，现在还没退。"))
+
+(define (compare:proc-rss-kb)
+  (let ((t (try (read-file "/proc/self/statm") (catch (e) ""))))
+    (let ((xs (string-split t " ")))
+      (if (pair? (cdr xs))
+          (let ((n (string->number (car (cdr xs)))))
+            (if (number? n) (* 4 n) 0))
+          0))))
+
+(define (compare:proc-threads)
+  (let ((t (try (read-file "/proc/self/status") (catch (e) ""))))
+    (let loop ((lines (string-split t "\n")))
+      (cond ((null? lines) 0)
+            ((string-prefix? (car lines) "Threads:")
+             (let ((n (string->number
+                       (string-trim (substring (car lines) 8 (string-length (car lines)))))))
+               (if (number? n) (as-int n) 0)))
+            (else (loop (cdr lines)))))))
+
+(define (compare:metrics-now)
+  (hash "rules_sum" (metrics:value "pipeline_rules_ms_sum")
+        "rules_count" (metrics:value "pipeline_rules_ms_count")
+        "kb_sum" (metrics:value "pipeline_kb_ms_sum")
+        "kb_count" (metrics:value "pipeline_kb_ms_count")
+        "llm_sum" (metrics:value "pipeline_llm_ms_sum")
+        "llm_count" (metrics:value "pipeline_llm_ms_count")
+        "kb_stale" (metrics:value "kb_stale_dropped_total")
+        "llm_stale" (metrics:value "llm_stale_dropped_total")
+        "queue_dropped" (metrics:value "pipeline_queue_dropped_total")
+        "hub_fail" (metrics:value "hub_send_fail_total")
+        "push_frames" (metrics:value "push_frames_total")
+        "rss_kb" (compare:proc-rss-kb)
+        "threads" (compare:proc-threads)))
+
+(define (compare:delta now base key)
+  (let ((a (hash-ref now key 0)) (b (hash-ref base key 0)))
+    (if (and (number? a) (number? b) (>= a b)) (- a b) 0)))
+
+(define (compare:new-id)
+  (string-append "cmp-" (number->string (current-time-ms))
+                 "-" (number->string (atomic:add! *compare-seq* 1))))
+
+(define (compare:event! run path kind seg ms . at)
+  (let ((events (hash-ref run "events" (list)))
+        (when (if (pair? at) (car at) (current-time-ms))))
+    (hash-set! run "events"
+               (append events
+                       (list (hash "path" path "kind" kind "seg" seg
+                                   "ms" (if (number? ms) (as-int ms) 0)
+                                   "at_ms" (- (if (number? when) when (current-time-ms))
+                                              (hash-ref run "started_ms" 0))))))))
+
+(define (compare:collect-notes! run)
+  (let* ((tag (hash-ref run "id" ""))
+         (notes (pipeline:notes tag))
+         (seen (hash-ref run "notes_seen" 0))
+         (total (length notes))
+         (skip (if (<= seen total) seen total)))
+    (for-each
+      (lambda (n)
+        (compare:event! run "progressive"
+                        (hash-ref n "kind" "")
+                        (hash-ref n "seg" -1)
+                        (hash-ref n "ms" 0)
+                        (hash-ref n "at_ms" (current-time-ms))))
+      (list-tail notes skip))
+    (hash-set! run "notes_seen" total)
+    #t))
+
+(define (compare:append! run key value)
+  (hash-set! run key (append (hash-ref run key (list)) (list value))))
+
+(define (compare:has-event? run path kind seg)
+  (let loop ((es (hash-ref run "events" (list))))
+    (cond ((null? es) #f)
+          ((and (string=? (hash-ref (car es) "path" "") path)
+                (string=? (hash-ref (car es) "kind" "") kind)
+                (= (hash-ref (car es) "seg" -1) seg)) #t)
+          (else (loop (cdr es))))))
+
+(define (compare:settled? run n)
+  (let loop ((i 0))
+    (if (>= i n)
+        #t
+        (and (compare:has-event? run "progressive" "rules" i)
+             (or (compare:has-event? run "progressive" "kb" i)
+                 (compare:has-event? run "progressive" "kb-stale" i))
+             (if (compare:has-event? run "progressive" "kb" i)
+                 (or (compare:has-event? run "progressive" "llm" i)
+                     (compare:has-event? run "progressive" "llm-stale" i))
+                 #t)
+             (loop (+ i 1))))))
+
+(define (compare:sync-segment! pool tenant run call i text start)
+  (let* ((sync (hash-ref run "sync" (hash)))
+         (t0 (current-time-ms))
+         (row (try (intake:segment pool tenant call i "customer" text
+                                   (+ start (* i 1000)) (+ start (* i 1000) 800)
+                                   #t #t)
+                   (catch (e) #f)))
+         (rules-ms (- (current-time-ms) t0)))
+    (if (not row)
+        #f
+        (let* ((kb-t0 (current-time-ms))
+               (chunks (try (kb:on-customer-final! pool tenant call i text)
+                            (catch (e) (list))))
+               (kb-ms (- (current-time-ms) kb-t0))
+               (recent (try (llm:recent pool tenant call) (catch (e) (list))))
+               (llm-t0 (current-time-ms))
+               (sug (try (llm:suggest-data! pool tenant call i text
+                                            (if (pair? chunks) chunks (list))
+                                            recent)
+                         (catch (e) #f)))
+               (llm-ms (- (current-time-ms) llm-t0))
+               (total (- (current-time-ms) t0))
+               (http-ms (max 0 (- total rules-ms kb-ms llm-ms))))
+          (compare:append! sync "segments"
+                           (hash "seg" i "rules_ms" rules-ms "kb_ms" kb-ms
+                                 "llm_ms" llm-ms "http_ms" http-ms
+                                 "total_ms" total "suggestions" (if (hash? sug) 1 0)))
+          (compare:event! run "sync" "rules" i rules-ms)
+          (compare:event! run "sync" "kb" i kb-ms)
+          (compare:event! run "sync" "llm" i llm-ms)
+          (compare:event! run "sync" "blocked" i total)
+          (hash-set! sync "rules_ms" (+ (hash-ref sync "rules_ms" 0) rules-ms))
+          (hash-set! sync "kb_ms" (+ (hash-ref sync "kb_ms" 0) kb-ms))
+          (hash-set! sync "llm_ms" (+ (hash-ref sync "llm_ms" 0) llm-ms))
+          (hash-set! sync "http_ms" (+ (hash-ref sync "http_ms" 0) http-ms))
+          (hash-set! sync "total_ms" (+ (hash-ref sync "total_ms" 0) total))
+          (if (= i 0) (hash-set! sync "first_ms" total) #f)
+          #t))))
+
+(define (compare:progressive-segment! pool tenant run call i text start)
+  (let* ((prog (hash-ref run "progressive" (hash)))
+         (v (pipeline:version! call))
+         (t0 (current-time-ms))
+         (row (try (intake:segment pool tenant call i "customer" text
+                                   (+ start (* i 1000)) (+ start (* i 1000) 800)
+                                   #t #f)
+                   (catch (e) #f)))
+         (rules-ms (- (current-time-ms) t0)))
+    (compare:append! prog "segments"
+                     (hash "seg" i "version" v "rules_ms" rules-ms))
+    (compare:event! run "progressive" "rules" i rules-ms)
+    (hash-set! prog "rules_ms" (+ (hash-ref prog "rules_ms" 0) rules-ms))
+    (if (= i 0) (hash-set! prog "first_ms" rules-ms) #f)
+    (if row
+        (pipeline:enqueue-kb! pool tenant call i text v rules-ms
+                              (hash-ref run "id" ""))
+        #f)
+    #t))
+
+(define (compare:emit! run emit!)
+  (if emit!
+      (try (emit! (json-encode (compare:present run))) (catch (e) #f))
+      #f))
+
+; 单 fiber 依次驱动两条路径：先把 5 句喂给 Aura 快路径（40ms 连发），
+; 再逐句走传统阻塞路径；worker 的完成事件通过原子全局表带回，不跨 fiber
+; 共享可变 run 哈希，避免并发写损坏运行时堆。
+(define (compare:runner! pool tenant run emit!)
+  (let ((call-sync (hash-ref run "sync_call"))
+        (call-prog (hash-ref run "prog_call"))
+        (texts (hash-ref run "sentences" (list)))
+        (n (length (hash-ref run "sentences" (list))))
+        (start (hash-ref run "started_ms" 0)))
+    (let loop ((i 0))
+      (if (>= i n)
+          #f
+          (begin
+            (compare:progressive-segment! pool tenant run call-prog i (list-ref texts i) start)
+            (compare:emit! run emit!)
+            (fiber:sleep 40)
+            (loop (+ i 1)))))
+    (let loop ((i 0))
+      (if (>= i n)
+          #f
+          (begin
+            (compare:sync-segment! pool tenant run call-sync i (list-ref texts i) start)
+            (compare:collect-notes! run)
+            (if (and (not (hash-ref run "progressive_finished_ms" #f))
+                     (compare:settled? run n))
+                (hash-set! run "progressive_finished_ms" (current-time-ms))
+                #f)
+            (compare:emit! run emit!)
+            (loop (+ i 1)))))
+    (let loop ((k 0))
+      (compare:collect-notes! run)
+      (if (or (compare:settled? run n) (>= k 40))
+          (if (not (hash-ref run "progressive_finished_ms" #f))
+              (hash-set! run "progressive_finished_ms" (current-time-ms))
+              #f)
+          (begin (fiber:sleep 100) (loop (+ k 1)))))
+    (hash-set! run "sync_done" #t)
+    (hash-set! run "progressive_done" #t)
+    (compare:emit! run emit!)
+    (compare:maybe-finish! pool tenant run)
+    (compare:emit! run emit!)))
+
+(define (compare:avg sum count)
+  (if (and (number? count) (> count 0))
+      (as-int (quotient (as-int sum) (as-int count)))
+      0))
+
+(define (compare:summarize-run! run)
+  (let* ((sync (hash-ref run "sync" (hash)))
+         (prog (hash-ref run "progressive" (hash)))
+         (base (hash-ref run "baseline" (hash)))
+         (now (compare:metrics-now))
+         (stale 0)
+         (events (hash-ref run "events" (list)))
+         (kb-events 0) (llm-events 0) (llm-sum 0) (kb-sum 0) (prog-last 0))
+    (for-each
+      (lambda (e)
+        (if (string=? (hash-ref e "path" "") "progressive")
+            (begin
+              (set! prog-last (max prog-last (hash-ref e "at_ms" 0)))
+              (cond ((or (string=? (hash-ref e "kind" "") "kb-stale")
+                         (string=? (hash-ref e "kind" "") "llm-stale"))
+                     (set! stale (+ stale 1)))
+                    ((string=? (hash-ref e "kind" "") "kb")
+                     (set! kb-events (+ kb-events 1))
+                     (set! kb-sum (+ kb-sum (hash-ref e "ms" 0))))
+                    ((string=? (hash-ref e "kind" "") "llm")
+                     (set! llm-events (+ llm-events 1))
+                     (set! llm-sum (+ llm-sum (hash-ref e "ms" 0))))
+                    (else #f)))
+            #f))
+      events)
+    (hash-set! prog "kb_events" kb-events)
+    (hash-set! prog "llm_events" llm-events)
+    (hash-set! prog "kb_ms" (compare:avg kb-sum kb-events))
+    (hash-set! prog "llm_ms" (compare:avg llm-sum llm-events))
+    (hash-set! prog "stale_dropped" stale)
+    (hash-set! prog "total_ms" (max (hash-ref prog "first_ms" 0) prog-last))
+    (hash-set! run "sync" sync)
+    (hash-set! run "progressive" prog)
+    (hash-set! run "metrics"
+               (hash "rss_kb" (hash-ref now "rss_kb" 0)
+                     "threads" (hash-ref now "threads" 0)
+                     "ws_lost" (compare:delta now base "hub_fail")
+                     "ws_frames" (compare:delta now base "push_frames")
+                     "queue_dropped" (compare:delta now base "queue_dropped")
+                     "stale_dropped" stale
+                     "kb_avg_ms" (compare:avg (compare:delta now base "kb_sum")
+                                              (compare:delta now base "kb_count"))
+                     "llm_avg_ms" (compare:avg (compare:delta now base "llm_sum")
+                                               (compare:delta now base "llm_count"))))
+    (pipeline:notes-clear! (hash-ref run "id" ""))
+    (let ((first-sync (hash-ref sync "first_ms" 0))
+          (first-prog (hash-ref prog "first_ms" 0)))
+      (hash-set! run "ratio"
+                 (if (and (number? first-prog) (> first-prog 0))
+                     (/ (* 1.0 first-sync) first-prog)
+                     0)))
+    #t))
+
+(define (compare:close-call! pool tenant call)
+  (try
+    (db:with-tenant-fixed pool tenant
+      (lambda (c)
+        (db:exec c
+          "UPDATE call_sessions SET state = 'closed', ended_at_ms = $3 WHERE tenant_id = $1 AND call_id = $2"
+          (list tenant call (as-int (current-time-ms))))))
+    (catch (e) #f))
+  #t)
+
+(define (compare:maybe-finish! pool tenant run)
+  (if (string=? (hash-ref run "status" "") "running")
+      (begin
+        (compare:collect-notes! run)
+        (hash-set! run "finished_ms" (current-time-ms))
+        (compare:summarize-run! run)
+        (hash-set! run "elapsed_ms" (- (hash-ref run "finished_ms")
+                                       (hash-ref run "started_ms")))
+        (hash-set! run "status" "done")
+        (compare:close-call! pool tenant (hash-ref run "sync_call"))
+        (compare:close-call! pool tenant (hash-ref run "prog_call"))
+        #t)
+      #f))
+
+(define (compare:fail! run path e)
+  (hash-set! run "error" (if (string? e) e (string-append path " failed")))
+  (hash-set! run "status" "error")
+  (hash-set! run "finished_ms" (current-time-ms))
+  (hash-set! run "elapsed_ms" (- (hash-ref run "finished_ms") (hash-ref run "started_ms" 0))))
+
+; 同步跑完一次对比并返回最终快照；SSE 生产者把它作为单 fiber 执行，
+; 每次阶段推进都 emit 一个 JSON 快照。没有跨 fiber 共享的可变运行表。
+(define (compare:run-one! pool tenant emit!)
+  (let* ((id (compare:new-id))
+         (now (current-time-ms))
+         (run (hash "id" id "status" "running" "started_ms" now
+                    "sentences" (compare:sentences)
+                    "events" (list)
+                    "baseline" (compare:metrics-now)
+                    "sync_call" (string-append "cmp-sync-" id)
+                    "prog_call" (string-append "cmp-prog-" id)
+                    "sync" (hash "segments" (list) "rules_ms" 0 "kb_ms" 0
+                                 "llm_ms" 0 "http_ms" 0 "total_ms" 0 "first_ms" 0)
+                    "progressive" (hash "segments" (list) "rules_ms" 0 "kb_ms" 0
+                                        "llm_ms" 0 "total_ms" 0 "first_ms" 0
+                                        "stale_dropped" 0 "kb_events" 0 "llm_events" 0)
+                    "metrics" (hash)
+                    "ratio" 0)))
+    (compare:emit! run emit!)
+    (try (intake:start pool tenant (hash-ref run "sync_call") "compare" now) (catch (e) #f))
+    (try (intake:start pool tenant (hash-ref run "prog_call") "compare" now) (catch (e) #f))
+    (try (compare:runner! pool tenant run emit!)
+         (catch (e) (compare:fail! run "runner" e)))
+    (compare:emit! run emit!)
+    (compare:present run)))
+
+(define (compare:present run)
+  (if (not (hash? run)) #f
+      (let ((out (hash-copy run)))
+        (hash-set! out "events" (json-array (hash-ref run "events" (list))))
+        (hash-set! out "sentences" (json-array (hash-ref run "sentences" (list))))
+        (let ((sync (hash-ref run "sync" #f))
+              (prog (hash-ref run "progressive" #f)))
+          (if (hash? sync)
+              (let ((copy (hash-copy sync)))
+                (hash-set! copy "segments" (json-array (hash-ref sync "segments" (list))))
+                (hash-set! out "sync" copy))
+              #f)
+          (if (hash? prog)
+              (let ((copy (hash-copy prog)))
+                (hash-set! copy "segments" (json-array (hash-ref prog "segments" (list))))
+                (hash-set! out "progressive" copy))
+              #f))
+        out)))
+
+; ── HTTP：启动一次对比运行，轮询真实状态 ────────────────────────────
+
+(define *compare-pool* #f)
+(define (compare:http-bind! pool) (set! *compare-pool* pool))
+
+(define (h-compare-start req)
+  (json-out 200 (compare:run-one! *compare-pool* (hash-ref req "tenant")
+                                  (lambda (s) #f))))
+
+(define (h-compare-stream req)
+  (webhook:sse
+    (lambda (send!)
+      (compare:run-one! *compare-pool* (hash-ref req "tenant") send!))))
+
+(define (compare:install-routes! server api-guard)
+  (webhook:route! server "/api/v1/compare/runs" (list "POST") (api-guard h-compare-start))
+  (webhook:route! server "/api/v1/compare/stream" (list "GET") (api-guard h-compare-stream)))
