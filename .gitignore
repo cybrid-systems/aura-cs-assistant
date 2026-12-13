@@ -11,3 +11,7 @@ scripts/browser-e2e/node_modules/
 
 __pycache__/
 *.pyc
+
+tmp/demo-video/
+*.webm
+*.mp4

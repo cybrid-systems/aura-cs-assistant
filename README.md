@@ -176,6 +176,15 @@ AURA_ARENA_MOVING_COMPACT=0 aura test --preset prod --grant mutate:rebind,networ
 
 `check-console.sh` 校验静态页/无外部资源/Token 不进 URL、JS 语法、healthz/readyz、`/me` 角色、会话列表与 `mine=1`、建议 `refs`、KB 原文、KB 检索与 admin 录入、工单摘要、LLM 建议的 adopt/edit/dismiss 反馈、evo admin 权限、同屏对比双路径真实快照,以及带 `Sec-WebSocket-Protocol: bearer.<token>` 的 101 握手与子协议回显。
 
+### 对比 Demo 录屏
+
+```sh
+export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=aura
+AURA_BIN=/path/to/aura scripts/record-demo-video.sh
+```
+
+脚本在临时端口（默认 `18197`）和独立库 `cs_demo_video` 启动干净服务，自动走完三幕并输出 `tmp/demo-video/aura-stage4-demo.webm`；视频目录与 `.webm`/`.mp4` 已加入 `.gitignore`，不进仓库。手动录屏与三幕脚本见 `docs/demo-video-guide.md`。
+
 ### 知识库运营
 
 导入接口不引入 multipart：前端读取 `.md`/`.txt`/FAQ 文本后用 JSON 提交。`POST /api/v1/kb/import` 的 `dry_run=true` 与实际入库复用同一份分块结果，所以预览块数等于入库块数。Markdown 识别 1–6 级标题并写入 `kb_chunks.section_path`；FAQ 支持 `Q:/问：` 与 `A:/答：`，每个完整问答对成一篇文章和一个分块，问题进入标题与正文以提升 BM25。超长文件由前端拆分后分批提交，单次 content 上限 200000 字、分块上限 2000。
