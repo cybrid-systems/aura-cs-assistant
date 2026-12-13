@@ -157,6 +157,7 @@ AURA_BIN=/path/to/aura AURA_PATH="$PWD/vendor" scripts/check-llm.sh
 - 分阶段胶囊:建议区上方显示「规则 N ms → 知识 N ms → AI N ms」,数字来自 WS 帧/`last_stage` 的服务端实测,不写死。
 - 设置抽屉:令牌、手动通话号、readyz 明细、敏感词热更、混合检索、Admin 录入与自演进都在这里,默认隐藏;admin 控件按 `GET /api/v1/me` 的角色启用。
 - 「Aura 对比」抽屉(admin/supervisor):从 `/api/v1/pipeline/stats`、`/api/v1/policy` 和进程 `/proc` 读取规则/知识/AI 分阶段延迟、队列与过期丢弃、RSS/线程、策略版本、热生效/回滚耗时和最近影子回放;`scripts/compare-aura.sh` 可在终端一键输出同一组实测表。
+- 「对比演示」全屏视图(admin/supervisor):左栏跑传统顺序阻塞(每句等 rules + KB + LLM 全完成),右栏跑 Aura 渐进并发(rules 先亮,KB/LLM 由有界 worker 补齐);同一段 5 句合成投诉连发会真实触发 `stale_dropped`。`GET /api/v1/compare/stream` 用 SSE 从单 fiber 推送真实快照,`POST /api/v1/compare/runs` 返回最终快照;两栏耗时、首屏加速比、RSS/线程和 WS lost 全部来自后端实测。1920×1080 下单屏完整呈现,不滚动。
 - 工单:一键调用 `POST /api/v1/tickets/:call_id/summary`,展示五字段,可一键回填 `issue/summary` 草稿字段。
 - 角色来自 `GET /api/v1/me`(`tenant/agent/role`),后端仍二次校验 KB/evo/rules 的 admin 权限。
 
@@ -172,7 +173,7 @@ AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=.
 AURA_ARENA_MOVING_COMPACT=0 aura test --preset prod --grant mutate:rebind,network,ffi
 ```
 
-`check-console.sh` 校验静态页/无外部资源/Token 不进 URL、JS 语法、healthz/readyz、`/me` 角色、会话列表与 `mine=1`、建议 `refs`、KB 原文、KB 检索与 admin 录入、工单摘要、LLM 建议的 adopt/edit/dismiss 反馈、evo admin 权限,以及带 `Sec-WebSocket-Protocol: bearer.<token>` 的 101 握手与子协议回显。
+`check-console.sh` 校验静态页/无外部资源/Token 不进 URL、JS 语法、healthz/readyz、`/me` 角色、会话列表与 `mine=1`、建议 `refs`、KB 原文、KB 检索与 admin 录入、工单摘要、LLM 建议的 adopt/edit/dismiss 反馈、evo admin 权限、同屏对比双路径真实快照,以及带 `Sec-WebSocket-Protocol: bearer.<token>` 的 101 握手与子协议回显。
 
 ### 知识库运营
 

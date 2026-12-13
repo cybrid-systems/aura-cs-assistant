@@ -14,7 +14,7 @@ INSERT INTO policy_versions (tenant_id,version,sexpr,source,operator,created_at_
 INSERT INTO policy_audit (tenant_id,version,action,detail,operator,created_at_ms)
   VALUES ('ta',1,'save','check','ta',1);
 INSERT INTO policy_escalations (tenant_id,call_id,segment_index,rule_name,level,priority,tags,trace,created_at_ms)
-  VALUES ('ta','ca',0,'rls-rule','urgent',10,'x','[]',1);
+  VALUES ('ta','ca',0,'rls-rule','urgent',10,'x','[]',1) ON CONFLICT DO NOTHING;
 DO $$ BEGIN
   IF (SELECT count(*) FROM call_sessions WHERE tenant_id = 'tb') <> 0 THEN
     RAISE EXCEPTION 'RLS FAIL: tenant B visible under A';
@@ -43,7 +43,7 @@ DO $$ BEGIN
   END;
   BEGIN
     INSERT INTO policy_escalations (tenant_id,call_id,segment_index,rule_name,level,priority,tags,trace,created_at_ms)
-      VALUES ('tb','cb',0,'rls-rule','urgent',10,'x','[]',1);
+      VALUES ('tb','cb',0,'rls-rule','urgent',10,'x','[]',1) ON CONFLICT DO NOTHING;
     RAISE EXCEPTION 'RLS FAIL: cross-tenant escalation insert succeeded';
   EXCEPTION WHEN insufficient_privilege THEN
     RAISE NOTICE 'cross-tenant escalation insert denied';

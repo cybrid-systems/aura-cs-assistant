@@ -30,7 +30,7 @@ trap cleanup EXIT
 for _ in $(seq 1 120); do curl -fsS "http://127.0.0.1:$PORT/api/v1/readyz" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "http://127.0.0.1:$PORT/api/v1/healthz" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/" > /tmp/console-page.html
-for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer kb-manager kb-ingest kb-doc-list feedback-summary kb-gaps feedback-refresh supervisor-sessions risk-events qa-reports coach-banner ops-view ops-cards ops-chart ops-feedback; do
+for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer kb-manager kb-ingest kb-doc-list feedback-summary kb-gaps feedback-refresh supervisor-sessions risk-events qa-reports coach-banner ops-view ops-cards ops-chart ops-feedback demo-view demo-start demo-close demo-sync-steps demo-aura-steps demo-stale demo-metric-ratio; do
   grep -q "id=\"$id\"" /tmp/console-page.html || { echo "FAIL: missing $id" >&2; exit 1; }
 done
 if grep -Eq '<script[^>]+src=|<link[^>]+href="https?://' /tmp/console-page.html; then echo "FAIL: external asset" >&2; exit 1; fi
@@ -134,6 +134,15 @@ tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/sessions/$GAPCALL/segments" 
 # evo admin vs agent
 [ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/evo/proposals/generate" -H 'Content-Type: application/json' -d '{}' -o /dev/null -w '%{http_code}')" = 403 ]
 [ "$(tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/evo/proposals/generate" -H 'Content-Type: application/json' -d '{}' -o /dev/null -w '%{http_code}')" = 200 ]
+# 同屏对比：真实后端同步/渐进双路径，supervisor/admin 可启动，agent 403。
+[ "$(tok "$AGENT" -X POST "http://127.0.0.1:$PORT/api/v1/compare/runs" -H 'Content-Type: application/json' -d '{}' -o /dev/null -w '%{http_code}')" = 403 ]
+CMP=$(tok "$ADMIN" -X POST "http://127.0.0.1:$PORT/api/v1/compare/runs" -H 'Content-Type: application/json' -d '{}')
+[ "$(printf '%s' "$CMP" | jq -r .status)" = done ]
+printf '%s' "$CMP" | jq -e '.sync.first_ms >= 0 and .progressive.first_ms >= 0' >/dev/null
+printf '%s' "$CMP" | jq -e '.events | length >= 10' >/dev/null
+printf '%s' "$CMP" | jq -e '.metrics.ws_lost == 0' >/dev/null
+printf '%s' "$CMP" | jq -e '.progressive.stale_dropped >= 0' >/dev/null
+
 # WS with Sec-WebSocket-Protocol bearer token (not in URL)
 python3 - "$PORT" "$CALL" "$ADMIN" <<'PY'
 import socket,sys

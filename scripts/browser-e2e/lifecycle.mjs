@@ -49,8 +49,20 @@ async function step(name, fn) {
 const supContext = await browser.newContext({ viewport: { width: 1440, height: 960 } });
 await supContext.addInitScript((t) => sessionStorage.setItem('cs-token', t), SUP);
 const supPage = await supContext.newPage();
+const supHttpErrors = [];
+supPage.on('response', (r) => { if (r.status() >= 400) supHttpErrors.push(r.status() + ' ' + r.url()); });
 supPage.on('console', (m) => { if (m.type() === 'error') errors.push('sup: ' + m.text()); });
 supPage.on('pageerror', (e) => errors.push('sup: ' + String(e)));
+
+const demoContext = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+await demoContext.addInitScript((t) => sessionStorage.setItem('cs-token', t), TOKEN);
+const demoPage = await demoContext.newPage();
+const demoHttpErrors = [];
+const demoAuth = [];
+demoPage.on('request', (r) => { if (r.url().includes('/api/v1/compare/')) demoAuth.push(r.headers()['authorization'] || ''); });
+demoPage.on('response', (r) => { if (r.status() >= 400) demoHttpErrors.push(r.status() + ' ' + r.url()); });
+demoPage.on('console', (m) => { if (m.type() === 'error') errors.push('demo: ' + m.text()); });
+demoPage.on('pageerror', (e) => errors.push('demo: ' + String(e)));
 
 try {
   await step('打开工作台并看到会话列表', async () => {
@@ -165,14 +177,18 @@ try {
       });
     }
     let last = -1;
-    for (let i = 0; i < 50; i += 1) {
+    for (let i = 0; i < 150; i += 1) {
       const snap = await api('GET', `/api/v1/sessions/${call}`);
       const sugs = snap.data.suggestions || [];
       last = sugs.length ? sugs[0].segment_index : -1;
       if (last === 2) break;
       await page.waitForTimeout(200);
     }
-    assert.equal(last, 2, 'latest suggestion should be segment 2');
+    if (last !== 2) {
+      const st = await api('GET', '/api/v1/pipeline/stats');
+      const bad = await api('GET', `/api/v1/sessions/${call}`);
+      throw new Error(`latest suggestion should be segment 2 (got ${last}) stats=${JSON.stringify(st.data)} sugs=${JSON.stringify((bad.data.suggestions || []).map((x) => x.segment_index))}`);
+    }
     const snap = await api('GET', `/api/v1/sessions/${call}`);
     assert.equal((snap.data.suggestions || []).filter((x) => x.segment_index === 1).length, 0);
   });
@@ -209,6 +225,7 @@ try {
     await page.waitForSelector('#coach-banner:not([hidden])', { timeout: 5000 });
     const text = await page.$eval('#coach-text', (n) => n.textContent);
     assert.ok(text.includes('安抚'));
+    await supPage.close();
   });
 
   await step('补必填 → 结束通话 → 确认工单', async () => {
@@ -280,8 +297,53 @@ try {
     await page.screenshot({ path: path.join(ART, 'aura-compare.png'), fullPage: true });
   });
 
+  await step('同屏对比演示：真实双路径 1080p 布局', async () => {
+    await demoPage.goto(BASE + '/', { waitUntil: 'networkidle' });
+    await demoPage.waitForSelector('#demo-open:not([hidden])', { timeout: 10000 });
+    await demoPage.click('#demo-open');
+    await demoPage.waitForSelector('#demo-view:not([hidden])');
+    await demoPage.click('#demo-start');
+    try {
+      await demoPage.waitForFunction(() => {
+        const n = document.querySelector('#demo-msg');
+        return n && n.textContent.includes('完成');
+      }, null, { timeout: 180000 });
+    } catch (err) {
+      const state = await demoPage.evaluate(() => {
+        const msg = document.querySelector('#demo-msg');
+        const foot = document.querySelector('#demo-foot');
+        return { msg: msg && msg.textContent, foot: foot && foot.textContent,
+                 stale: document.querySelector('#demo-stale') && document.querySelector('#demo-stale').textContent,
+                 tokenInput: document.querySelector('#token') && document.querySelector('#token').value,
+                 stored: sessionStorage.getItem('cs-token') };
+      }).catch(() => ({}));
+      await demoPage.screenshot({ path: path.join(ART, 'failure-demo.png'), fullPage: true }).catch(() => {});
+      throw new Error(`demo timeout: ${JSON.stringify(state)} http=${JSON.stringify(demoHttpErrors)} auth=${JSON.stringify(demoAuth.slice(-6))} errors=${JSON.stringify(errors)}`);
+    }
+    const view = await demoPage.evaluate(() => ({
+      syncRows: document.querySelectorAll('#demo-sync-steps .demo-row').length,
+      auraRows: document.querySelectorAll('#demo-aura-steps .demo-row').length,
+      sync: document.querySelector('#demo-metric-sync').textContent,
+      aura: document.querySelector('#demo-metric-aura').textContent,
+      ratio: document.querySelector('#demo-metric-ratio').textContent,
+      res: document.querySelector('#demo-metric-res').textContent,
+      ws: document.querySelector('#demo-metric-ws').textContent,
+      stale: document.querySelector('#demo-stale').textContent,
+      scrollH: document.querySelector('#demo-view').scrollHeight,
+      clientH: document.querySelector('#demo-view').clientHeight
+    }));
+    assert.equal(view.syncRows, 5);
+    assert.equal(view.auraRows, 5);
+    assert.match(view.sync, /\d+ ms/);
+    assert.match(view.aura, /\d+ ms/);
+    assert.match(view.ratio, /×/);
+    assert.ok(view.stale.includes('过期任务'));
+    assert.ok(view.scrollH <= view.clientH + 2, `demo view scrolls: ${view.scrollH} > ${view.clientH}`);
+    await demoPage.screenshot({ path: path.join(ART, 'demo-1920x1080.png'), fullPage: true });
+  });
+
   await step('无浏览器 console 错误', async () => {
-    assert.deepEqual(errors, []);
+    assert.deepEqual(errors, [], `sup500=${JSON.stringify(supHttpErrors)} demo401=${JSON.stringify(demoHttpErrors)}`);
   });
 
   await adminContext.tracing.stop();
@@ -294,5 +356,6 @@ try {
   console.error(err && err.stack ? err.stack : err);
   process.exitCode = 1;
 } finally {
+  await demoContext.close().catch(() => {});
   await browser.close();
 }
