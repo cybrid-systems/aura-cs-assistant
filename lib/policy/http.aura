@@ -113,6 +113,21 @@
         (json-out 400 (hash "error" r))
         (json-out 200 (cdr r)))))
 
+(define (h-policy-seed-theater req)
+  (let ((r (try (policy:seed-theater! *policy-pool* (hash-ref req "tenant"))
+                (catch (e) (if (string? e) e "剧场样本生成失败")))))
+    (if (string? r)
+        (json-out 400 (hash "error" r))
+        (json-out 200 r))))
+
+(define (h-policy-typical req)
+  (let ((r (try (policy:typical-proposal! *policy-pool* (hash-ref req "tenant")
+                                          (hash-ref req "agent" ""))
+                (catch (e) (if (string? e) e "典型提案生成失败")))))
+    (if (string? r)
+        (json-out 400 (hash "error" r))
+        (json-out 200 (cdr r)))))
+
 (define (h-policy-audit req)
   (json-out 200 (hash "audit" (json-array (policy:audit-list *policy-pool* (hash-ref req "tenant"))))))
 
@@ -126,4 +141,6 @@
   (webhook:route! server "/api/v1/policy/versions/:version/apply" (list "POST") (api-guard h-policy-apply))
   (webhook:route! server "/api/v1/policy/versions/:version/rollback" (list "POST") (api-guard h-policy-rollback))
   (webhook:route! server "/api/v1/policy/proposals/generate" (list "POST") (api-guard h-policy-generate))
+  (webhook:route! server "/api/v1/policy/proposals/typical" (list "POST") (api-guard h-policy-typical))
+  (webhook:route! server "/api/v1/policy/scenarios/seed" (list "POST") (api-guard h-policy-seed-theater))
   (webhook:route! server "/api/v1/policy/audit" (list "GET") (api-guard h-policy-audit)))

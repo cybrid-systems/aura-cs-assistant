@@ -158,6 +158,7 @@ AURA_BIN=/path/to/aura AURA_PATH="$PWD/vendor" scripts/check-llm.sh
 - 设置抽屉:令牌、手动通话号、readyz 明细、敏感词热更、混合检索、Admin 录入与自演进都在这里,默认隐藏;admin 控件按 `GET /api/v1/me` 的角色启用。
 - 「Aura 对比」抽屉(admin/supervisor):从 `/api/v1/pipeline/stats`、`/api/v1/policy` 和进程 `/proc` 读取规则/知识/AI 分阶段延迟、队列与过期丢弃、RSS/线程、策略版本、热生效/回滚耗时和最近影子回放;`scripts/compare-aura.sh` 可在终端一键输出同一组实测表。
 - 「对比演示」全屏视图(admin/supervisor):左栏跑传统顺序阻塞(每句等 rules + KB + LLM 全完成),右栏跑 Aura 渐进并发(rules 先亮,KB/LLM 由有界 worker 补齐);同一段 5 句合成投诉连发会真实触发 `stale_dropped`。`GET /api/v1/compare/stream` 用 SSE 从单 fiber 推送真实快照,`POST /api/v1/compare/runs` 返回最终快照;两栏耗时、首屏加速比、RSS/线程和 WS lost 全部来自后端实测。1920×1080 下单屏完整呈现,不滚动。
+- 「演化剧场」全屏视图(admin/supervisor):等宽 S-expr 语法高亮 + 行级 Diff;一键跑完「提炼提案 → 50 通影子回放 → 零重启热生效 → 实时命中 → 秒级回滚」。提案来自 `POST /api/v1/policy/proposals/typical`,历史样本来自 `POST /api/v1/policy/scenarios/seed`(50 通纯合成高危投诉);回放/生效/回滚全部走既有 policy API,实时命中通过真实转写接口写入并读取 `escalations` 轨迹。每个耗时徽章都是后端返回的 `latency_ms`,1920×1080 无滚动。
 - 工单:一键调用 `POST /api/v1/tickets/:call_id/summary`,展示五字段,可一键回填 `issue/summary` 草稿字段。
 - 角色来自 `GET /api/v1/me`(`tenant/agent/role`),后端仍二次校验 KB/evo/rules 的 admin 权限。
 
@@ -228,6 +229,8 @@ AURA_ARENA_MOVING_COMPACT=0 aura test --preset prod --grant mutate:rebind,networ
 - `POST /api/v1/policy/versions/:version/apply` 热生效：把策略写回 `alert_rules`/`risk_rules`/`ticket_slots` 并原子替换进程内快照，返回实测 `latency_ms`。
 - `POST /api/v1/policy/versions/:version/rollback` 回滚到任意历史版本：复制目标 S-expr 生成新版本再热生效，不删除历史；一次事务内写版本并恢复规则，实测 `latency_ms` 稳定在 100 ms 内。
 - `POST /api/v1/policy/proposals/generate` 从 `llm_suggestions.feedback='edit'` 的改写文本和 `kb_miss_log` 缺口里提炼 2–6 字候选，生成待审版本（不自动生效）；同时生成一条 `auto-combo-*` 组合条件升级候选，影子回放确认后再生效。
+- `POST /api/v1/policy/proposals/typical` 基于当前活动策略生成一条 `typical-high-risk-*` 典型高危投诉组合规则候选（待审，不生效）。
+- `POST /api/v1/policy/scenarios/seed` 幂等写入 50 通纯合成高危投诉历史，供影子回放演示；不产生告警、工单或质检。
 
 匹配路径读同一份快照：`intake:hits` 用快照敏感词，`risk:rule-map` 用快照风险规则，`ticket/slot_rule` 用快照词槽覆盖。旧接口（`/api/v1/rules`、`/api/v1/risk/rules`、工单词槽保存）仍可用，写入后会同步生成一个 `api-sync` 版本，避免两套来源漂移。
 
@@ -238,7 +241,7 @@ AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=... s
 PGUSER=cs_app PGPASSWORD=... PGDATABASE=cs_rls scripts/check-rls.sh
 ```
 
-`check-policy.sh` 覆盖非法/可执行形式拒绝、自动提案、影子回放差异（含组合条件升级命中轨迹）、热生效命中、回滚后不再命中、版本历史与审计；`check-rls.sh` 覆盖 `policy_versions`/`policy_audit`/`policy_escalations` 的跨租户隔离。
+`check-policy.sh` 覆盖非法/可执行形式拒绝、自动提案、典型提案与 50 通合成历史回放、影子回放差异（含组合条件升级命中轨迹）、热生效命中（批量差异写入）、回滚后不再命中、版本历史与审计；`check-rls.sh` 覆盖 `policy_versions`/`policy_audit`/`policy_escalations` 的跨租户隔离。
 
 ### 渐进式实时辅助管线
 
