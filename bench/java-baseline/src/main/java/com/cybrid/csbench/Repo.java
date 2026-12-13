@@ -371,6 +371,28 @@ public class Repo {
         });
     }
 
+    /** Suggestions-only poll: the full snapshot re-queries segments, alerts,
+     * escalations, recommendations and ticket state on every 20 ms poll. */
+    public List<Map<String, Object>> suggestions(String tenant, String call) {
+        return db.withTenant(tenant, c -> c.query(
+                "SELECT id, segment_index, source, model, body, created_at_ms, feedback, " +
+                        "kb_refs::text, final_text FROM llm_suggestions WHERE tenant_id = ? AND call_id = ? " +
+                        "ORDER BY id DESC LIMIT 5",
+                (rs, i) -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", rs.getLong(1));
+                    m.put("segment_index", rs.getInt(2));
+                    m.put("source", rs.getString(3));
+                    m.put("model", rs.getString(4));
+                    m.put("text", rs.getString(5));
+                    m.put("created_at_ms", rs.getLong(6));
+                    m.put("feedback", rs.getString(7));
+                    m.put("refs", parseJson(rs.getString(8)));
+                    m.put("final_text", rs.getString(9));
+                    return m;
+                }, tenant, call));
+    }
+
     private String json(Object value) {
         try {
             return mapper.writeValueAsString(value);

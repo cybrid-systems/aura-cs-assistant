@@ -102,6 +102,14 @@ public class HttpApi {
                 : ResponseEntity.ok(view);
     }
 
+    @GetMapping("/api/v1/sessions/{call_id}/suggestions")
+    public ResponseEntity<?> suggestions(@RequestHeader(value = "Authorization", required = false) String authorization,
+                                         @PathVariable("call_id") String call) {
+        Config.Identity id = identity(authorization);
+        if (id == null) return unauthorized();
+        return ResponseEntity.ok(Map.of("suggestions", repo.suggestions(id.tenant, call)));
+    }
+
     @PostMapping("/api/v1/sessions/{call_id}/segments")
     public ResponseEntity<?> segment(@RequestHeader(value = "Authorization", required = false) String authorization,
                                      @PathVariable("call_id") String call,
