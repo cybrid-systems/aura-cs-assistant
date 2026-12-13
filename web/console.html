@@ -127,6 +127,45 @@
   .demo-stale.hot { background: #fee4e2; color: var(--bad); }
   .demo-total { margin: 0 12px 9px; padding: 6px 9px; border-radius: 8px; background: #f7fafc; border: 1px solid var(--line); font: 600 12px ui-monospace, monospace; color: var(--navy); }
   .demo-foot { color: var(--muted); font-size: 11px; text-align: center; }
+  .theater-shell { position: fixed; inset: 0; z-index: 46; background: var(--bg); display: flex; flex-direction: column; padding: 12px 16px 10px; gap: 8px; }
+  .theater-shell[hidden] { display: none; }
+  .theater-rail { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+  .theater-chip { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); color: var(--muted); font-size: 12px; }
+  .theater-chip b { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--soft); color: var(--navy); font: 700 11px ui-monospace, monospace; }
+  .theater-chip.on { border-color: #a8c5df; background: #f2f7fc; color: var(--navy); }
+  .theater-chip.on b { background: var(--navy); color: #fff; }
+  .theater-chip.done { border-color: #a7d8d1; background: #f1fbf8; color: var(--ok); }
+  .theater-chip.done b { background: var(--ok); color: #fff; }
+  .theater-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: 10px; flex: 1; min-height: 0; }
+  .theater-code { background: var(--card); border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .theater-code-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .theater-code-head b { font-size: 14px; flex: 1; }
+  .theater-code-head .muted { font-size: 11px; }
+  .th-tabs { display: flex; gap: 4px; padding: 6px 12px 0; }
+  .th-tabs button { padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; background: #fff; font-size: 11px; color: var(--muted); }
+  .th-tabs button.on { background: var(--navy); border-color: var(--navy); color: #fff; }
+  .sexpr { margin: 6px 0 0; padding: 8px 12px 14px; overflow: auto; white-space: pre; font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; color: #243447; }
+  .diff-line { display: block; padding: 0 6px; border-radius: 4px; }
+  .diff-line.add { background: #e8f7f0; }
+  .diff-line.del { background: #fdeceb; }
+  .diff-line .mark { display: inline-block; width: 12px; color: var(--muted); }
+  .tok-str { color: #0f766e; }
+  .tok-num { color: #b45309; }
+  .tok-kw { color: #1d4ed8; font-weight: 650; }
+  .tok-sym { color: #6b3fa0; }
+  .theater-side { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; min-height: 0; }
+  .theater-card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; min-height: 0; }
+  .theater-card.wide { grid-column: 1 / 3; }
+  .theater-card .top { display: flex; align-items: center; gap: 6px; }
+  .theater-card .top b { flex: 1; font-size: 13px; }
+  .theater-card .badge-lat { padding: 1px 7px; border-radius: 999px; background: #d1fae5; color: #065f46; font: 600 11px ui-monospace, monospace; }
+  .theater-card .msg { color: var(--muted); font-size: 11px; min-height: 15px; }
+  .theater-card .metric { display: flex; gap: 6px; flex-wrap: wrap; }
+  .theater-card .metric span { padding: 1px 7px; border-radius: 999px; background: var(--soft); color: var(--navy); font: 600 11px ui-monospace, monospace; }
+  .theater-card .sample { border-left: 3px solid #a8c5df; padding: 3px 6px; margin-top: 2px; background: #f7fafc; border-radius: 0 5px 5px 0; font-size: 11px; }
+  .theater-card .sample em { color: var(--bad); font-style: normal; font-weight: 650; }
+  .theater-card button { margin: 0; padding: 4px 8px; font-size: 12px; }
+  .theater-foot { color: var(--muted); font-size: 11px; text-align: center; }
   .drawer-backdrop { position: fixed; inset: 0; background: #10182066; z-index: 40; }
   .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 94vw); background: #fff; z-index: 41; display: flex; flex-direction: column; box-shadow: -12px 0 30px #10182033; }
   .drawer header { background: #fff; color: var(--ink); border-bottom: 1px solid var(--line); padding: 12px 16px; }
@@ -193,6 +232,7 @@
   <span class="badge" id="me-role"></span>
   <span class="badge" id="ws-state">WS 未连接</span>
   <span class="badge" id="ready-state">readyz ?</span>
+  <button class="icon-btn" id="theater-open" type="button" title="活规则演化剧场" hidden>演化剧场</button>
   <button class="icon-btn" id="demo-open" type="button" title="同屏对比演示" hidden>对比演示</button>
   <button class="icon-btn" id="open-drawer" type="button" title="设置与管理">设置</button>
   <button class="icon-btn" id="open-help" type="button" title="快捷键">?</button>
@@ -271,6 +311,65 @@
   <div class="demo-foot" id="demo-foot">数据来自真实 intake、BM25+pgvector、LLM 兜底、有界 worker 队列与 /proc。</div>
 </div>
 
+<div class="theater-shell" id="theater-view" hidden aria-label="活规则演化剧场">
+  <div class="demo-top">
+    <h2>活规则演化剧场：提案 → 影子回放 → 热生效 → 实时命中 → 秒级回滚</h2>
+    <span class="muted" id="th-msg">真实策略 API · 纯合成数据</span>
+    <button class="btn" id="th-run-all" type="button">一键跑完 5 步</button>
+    <button class="btn ghost" id="th-close" type="button">关闭</button>
+  </div>
+  <div class="theater-rail">
+    <div class="theater-chip" id="th-chip-1"><b>1</b>提炼提案</div>
+    <div class="theater-chip" id="th-chip-2"><b>2</b>50 通影子回放</div>
+    <div class="theater-chip" id="th-chip-3"><b>3</b>零重启热生效</div>
+    <div class="theater-chip" id="th-chip-4"><b>4</b>实时命中验证</div>
+    <div class="theater-chip" id="th-chip-5"><b>5</b>秒级回滚</div>
+  </div>
+  <div class="theater-grid">
+    <section class="theater-code">
+      <div class="theater-code-head"><b>S-expr 活规则</b><span class="muted" id="th-code-msg">当前活动策略</span></div>
+      <div class="th-tabs">
+        <button id="th-tab-diff" type="button" class="on">Diff</button>
+        <button id="th-tab-active" type="button">当前</button>
+        <button id="th-tab-candidate" type="button">候选</button>
+      </div>
+      <pre class="sexpr" id="th-code"></pre>
+    </section>
+    <section class="theater-side">
+      <div class="theater-card wide" id="th-card-1">
+        <div class="top"><b>① 提炼组合条件提案</b><span class="badge-lat" id="th-proposal-ver">—</span></div>
+        <div class="msg" id="th-proposal-msg">从当前策略生成一条典型高危投诉组合规则候选；同时准备 50 通纯合成历史。</div>
+        <div class="metric" id="th-proposal-metric"></div>
+        <button class="btn small" id="th-propose" type="button">一键提炼</button>
+      </div>
+      <div class="theater-card" id="th-card-2">
+        <div class="top"><b>② 50 通影子回放</b><span class="badge-lat" id="th-replay-added">—</span></div>
+        <div class="msg" id="th-replay-msg">只读重跑，不写业务表。</div>
+        <div id="th-replay-samples"></div>
+        <button class="btn small" id="th-replay" type="button" disabled>影子回放</button>
+      </div>
+      <div class="theater-card" id="th-card-3">
+        <div class="top"><b>③ 零重启热生效</b><span class="badge-lat" id="th-apply-ms">—</span></div>
+        <div class="msg" id="th-apply-msg">原子替换进程内快照。</div>
+        <button class="btn small" id="th-apply" type="button" disabled>热生效</button>
+      </div>
+      <div class="theater-card" id="th-card-4">
+        <div class="top"><b>④ 实时命中验证</b><span class="badge-lat" id="th-verify-rule">—</span></div>
+        <div class="msg" id="th-verify-msg">发一句真实合成客户对话。</div>
+        <div id="th-verify-trace"></div>
+        <button class="btn small" id="th-verify" type="button" disabled>验证命中</button>
+      </div>
+      <div class="theater-card" id="th-card-5">
+        <div class="top"><b>⑤ 秒级回滚</b><span class="badge-lat" id="th-rollback-ms">—</span></div>
+        <div class="msg" id="th-rollback-msg">回到提案前的活动版本。</div>
+        <div id="th-rollback-check"></div>
+        <button class="btn small" id="th-rollback" type="button" disabled>秒级回滚</button>
+      </div>
+    </section>
+  </div>
+  <div class="theater-foot" id="th-foot">所有数字来自 /api/v1/policy 与真实转写链路；S-expr 为等宽语法高亮，无外部 CDN。</div>
+</div>
+
 <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
 <aside class="drawer" id="drawer" hidden aria-label="设置与管理">
   <header>
@@ -285,6 +384,7 @@
     <button data-view="ops" id="ops-nav" type="button" hidden>运营看板</button>
     <button data-view="compare" id="compare-nav" type="button" hidden>Aura 对比</button>
     <button data-view="demo" id="demo-nav" type="button" hidden>对比演示</button>
+    <button data-view="theater" id="theater-nav" type="button" hidden>演化剧场</button>
     <button data-view="search" type="button">检索测试</button>
     <button data-view="evo" type="button">演进</button>
   </div>
@@ -519,7 +619,9 @@
     editing: false,
     drawer: "",
     toastTimer: 0,
-    demo: { run: "", poll: 0, token: "" }
+    demo: { run: "", poll: 0, token: "" },
+    theater: { activeVersion: 0, activeSexpr: "", baseVersion: 0, candidateVersion: 0,
+               candidateSexpr: "", candidateRule: "", codeMode: "diff", callSeq: 0, busy: false }
   };
 
   function token() { return document.getElementById("token").value.trim(); }
@@ -622,6 +724,10 @@
     if (demoNav) demoNav.hidden = !isSupervisor();
     const demoOpenBtn = $("demo-open");
     if (demoOpenBtn) demoOpenBtn.hidden = !isSupervisor();
+    const theaterNav = $("theater-nav");
+    if (theaterNav) theaterNav.hidden = !isSupervisor();
+    const theaterOpenBtn = $("theater-open");
+    if (theaterOpenBtn) theaterOpenBtn.hidden = !isSupervisor();
     if (!isSupervisor() && ui.supervisorSocket) {
       try { ui.supervisorSocket.close(); } catch (err) { /* closed */ }
       ui.supervisorSocket = null;
@@ -1377,6 +1483,291 @@
     if (ui.demo.poll === ctl) ui.demo.poll = 0;
   }
 
+  // ---------- 活规则演化剧场 ----------
+  const TH_KW = new Set(["policy-set","version","sensitive","risk","slot","guide",
+    "escalation-rules","rule","when","then","escalate","tag","priority",
+    "and","or","not","contains","contains-any","in"]);
+  function thEsc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function thHighlight(line) {
+    const re = /("(?:[^"\\]|\\.)*")|(#t|#f)|(-?\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_!?*<>=.\/-]*)/g;
+    let out = "", last = 0, m;
+    while ((m = re.exec(line)) !== null) {
+      out += thEsc(line.slice(last, m.index));
+      const tok = m[0];
+      let cls = "tok-sym";
+      if (m[1]) cls = "tok-str";
+      else if (m[2] || m[3]) cls = "tok-num";
+      else if (TH_KW.has(tok)) cls = "tok-kw";
+      out += `<span class="${cls}">${thEsc(tok)}</span>`;
+      last = re.lastIndex;
+    }
+    return out + thEsc(line.slice(last));
+  }
+  function thDiff(a, b) {
+    const A = String(a || "").split("\n"), B = String(b || "").split("\n");
+    const n = A.length, m = B.length;
+    const dp = Array.from({ length: n + 1 }, () => Array(m + 1).fill(0));
+    for (let i = n - 1; i >= 0; i -= 1) {
+      for (let j = m - 1; j >= 0; j -= 1) {
+        dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    const out = [];
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (A[i] === B[j]) { out.push({ t: "same", text: A[i] }); i += 1; j += 1; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) { out.push({ t: "del", text: A[i] }); i += 1; }
+      else { out.push({ t: "add", text: B[j] }); j += 1; }
+    }
+    while (i < n) { out.push({ t: "del", text: A[i] }); i += 1; }
+    while (j < m) { out.push({ t: "add", text: B[j] }); j += 1; }
+    return out;
+  }
+  function thStep(n, state) {
+    const el = $("th-chip-" + n);
+    if (el) el.className = "theater-chip" + (state ? " " + state : "");
+  }
+  function theaterCodeMode(mode) {
+    ui.theater.codeMode = mode;
+    ["diff", "active", "candidate"].forEach((m) => {
+      $("th-tab-" + m).classList.toggle("on", m === mode);
+    });
+    theaterRenderCode();
+  }
+  function theaterRenderCode() {
+    const th = ui.theater;
+    const box = $("th-code");
+    if (!th.activeSexpr && !th.candidateSexpr) {
+      box.textContent = "等待读取活动策略…";
+      return;
+    }
+    let lines = [];
+    if (th.codeMode === "active" || !th.candidateSexpr) {
+      lines = String(th.activeSexpr || "").split("\n").map((text) => ({ t: "same", text }));
+      setText("th-code-msg", "当前活动 v" + (th.activeVersion || "—"));
+    } else if (th.codeMode === "candidate") {
+      lines = String(th.candidateSexpr || "").split("\n").map((text) => ({ t: "same", text }));
+      setText("th-code-msg", "候选 v" + (th.candidateVersion || "—") + " · 未生效");
+    } else {
+      lines = thDiff(th.activeSexpr, th.candidateSexpr);
+      const add = lines.filter((x) => x.t === "add").length;
+      const del = lines.filter((x) => x.t === "del").length;
+      setText("th-code-msg", "Diff +" + add + " / −" + del + " 行");
+    }
+    box.innerHTML = lines.map((l) => {
+      const cls = l.t === "add" ? "diff-line add" : (l.t === "del" ? "diff-line del" : "diff-line");
+      const mark = l.t === "add" ? "+" : (l.t === "del" ? "−" : " ");
+      return `<span class="${cls}"><span class="mark">${mark}</span>${thHighlight(l.text || "")}</span>`;
+    }).join("");
+  }
+  function theaterResetRail() {
+    [1, 2, 3, 4, 5].forEach((n) => thStep(n, ""));
+  }
+  async function theaterLoadActive() {
+    const pol = await api("GET", "/api/v1/policy");
+    if (!pol.ok) {
+      setText("th-msg", "读取策略失败：" + ((pol.data && pol.data.error) || pol.status));
+      return false;
+    }
+    const active = pol.data.active || {};
+    ui.theater.activeVersion = Number(active.version) || 0;
+    ui.theater.activeSexpr = active.sexpr || "";
+    theaterRenderCode();
+    return true;
+  }
+  async function theaterOpen() {
+    if (!isSupervisor()) { showToast("需要主管或管理员"); return; }
+    closeDrawer();
+    demoClose();
+    $("theater-view").hidden = false;
+    theaterResetRail();
+    setText("th-msg", "读取活动策略…");
+    await theaterLoadActive();
+    setText("th-msg", "真实策略 API · 纯合成数据");
+  }
+  function theaterClose() {
+    $("theater-view").hidden = true;
+  }
+  function thBusy(on, text) {
+    ui.theater.busy = on;
+    $("th-run-all").disabled = on;
+    setText("th-msg", text || (on ? "运行中…" : "真实策略 API · 纯合成数据"));
+  }
+  async function theaterPropose() {
+    if (ui.theater.busy) return;
+    thBusy(true, "准备 50 通合成历史并提炼提案…");
+    thStep(1, "on");
+    try {
+      const seed = await api("POST", "/api/v1/policy/scenarios/seed", {});
+      if (!seed.ok) throw new Error((seed.data && seed.data.error) || "历史样本生成失败");
+      const t = await api("POST", "/api/v1/policy/proposals/typical", {});
+      if (!t.ok) throw new Error((t.data && t.data.error) || "提案生成失败");
+      ui.theater.baseVersion = ui.theater.activeVersion;
+      ui.theater.candidateVersion = Number(t.data.version) || 0;
+      ui.theater.candidateSexpr = t.data.sexpr || "";
+      ui.theater.candidateRule = t.data.rule || "";
+      setText("th-proposal-ver", "v" + ui.theater.candidateVersion);
+      setText("th-proposal-msg", "已生成候选规则 " + ui.theater.candidateRule + "；未生效。");
+      $("th-proposal-metric").textContent = "";
+      ["50 通合成历史", "规则 " + ui.theater.candidateRule].forEach((x) => {
+        const s = el("span", "", x);
+        $("th-proposal-metric").appendChild(s);
+      });
+      if (!ui.theater.activeSexpr) await theaterLoadActive();
+      theaterCodeMode("diff");
+      thStep(1, "done");
+      $("th-replay").disabled = false;
+      $("th-apply").disabled = true;
+      $("th-verify").disabled = true;
+      $("th-rollback").disabled = true;
+      setText("th-replay-msg", "候选 v" + ui.theater.candidateVersion + " 已就绪。");
+    } catch (err) {
+      thStep(1, "on");
+      setText("th-proposal-msg", "失败：" + err.message);
+    } finally {
+      thBusy(false);
+    }
+  }
+  async function theaterReplay() {
+    if (ui.theater.busy || !ui.theater.candidateVersion) return;
+    thBusy(true, "影子回放 50 通历史…");
+    thStep(2, "on");
+    try {
+      const r = await api("POST", "/api/v1/policy/versions/" + ui.theater.candidateVersion + "/replay", {});
+      if (!r.ok) throw new Error((r.data && r.data.error) || "回放失败");
+      const esc = r.data.escalation || {};
+      setText("th-replay-added", "+" + (esc.added || 0) + " / −" + (esc.removed || 0));
+      setText("th-replay-msg", (r.data.cases || 0) + " 通历史；新增命中 " + (esc.added || 0) + "，消除 " + (esc.removed || 0) + "。");
+      const box = $("th-replay-samples");
+      box.textContent = "";
+      (esc.examples || []).slice(0, 3).forEach((ex) => {
+        const d = el("div", "sample");
+        d.appendChild(el("div", "", "v" + ui.theater.candidateVersion + " · " + (ex.rule || "—") + " · " + (ex.level || "")));
+        d.appendChild(el("div", "muted", ex.text || ""));
+        const trace = (ex.trace || []).filter((t) => t.op && t.op !== "and" && t.op !== "or").slice(-2);
+        trace.forEach((t) => d.appendChild(el("div", "muted", "· " + (t.expr || "") + " = " + (t.ok ? "true" : "false"))));
+        box.appendChild(d);
+      });
+      thStep(2, "done");
+      $("th-apply").disabled = false;
+      setText("th-apply-msg", "候选 v" + ui.theater.candidateVersion + " 可热生效。");
+    } catch (err) {
+      setText("th-replay-msg", "失败：" + err.message);
+    } finally {
+      thBusy(false);
+    }
+  }
+  async function theaterApply() {
+    if (ui.theater.busy || !ui.theater.candidateVersion) return;
+    thBusy(true, "零重启热生效…");
+    thStep(3, "on");
+    try {
+      const r = await api("POST", "/api/v1/policy/versions/" + ui.theater.candidateVersion + "/apply", {});
+      if (!r.ok) throw new Error((r.data && r.data.error) || "热生效失败");
+      setText("th-apply-ms", (r.data.latency_ms || 0) + " ms · 零重启");
+      setText("th-apply-msg", "活动版本 v" + r.data.version + "，规则 " + r.data.escalation + " 条。");
+      thStep(3, "done");
+      $("th-verify").disabled = false;
+      setText("th-verify-msg", "发一句真实合成客户对话验证命中。");
+    } catch (err) {
+      setText("th-apply-msg", "失败：" + err.message);
+    } finally {
+      thBusy(false);
+    }
+  }
+  async function thSendSegment(call, index) {
+    const now = Date.now();
+    const seg = await api("POST", "/api/v1/sessions/" + encodeURIComponent(call) + "/segments", {
+      segment_index: index, speaker: "customer",
+      text: "我要投诉，退款还没到账，还要找媒体曝光。",
+      start_ms: now, end_ms: now + 1000, is_final: true
+    });
+    return seg;
+  }
+  async function theaterVerify() {
+    if (ui.theater.busy) return;
+    thBusy(true, "发送真实客户句并检查命中…");
+    thStep(4, "on");
+    try {
+      const call = "theater-live-" + Date.now();
+      const made = await api("POST", "/api/v1/sessions", {
+        call_id: call, agent_id: "theater", started_at_ms: Date.now()
+      });
+      if (!made.ok) throw new Error((made.data && made.data.error) || "创建通话失败");
+      const seg = await thSendSegment(call, 0);
+      if (!seg.ok) throw new Error((seg.data && seg.data.error) || "转写失败");
+      const hits = seg.data.escalations || [];
+      const box = $("th-verify-trace");
+      box.textContent = "";
+      if (hits.length) {
+        const h = hits[0];
+        setText("th-verify-rule", h.rule + " · " + h.level);
+        setText("th-verify-msg", "命中 " + hits.length + " 条组合规则。");
+        (h.trace || []).filter((t) => t.expr).slice(-4).forEach((t) => {
+          const d = el("div", "sample");
+          d.appendChild(el("div", "", (t.ok ? "✓ " : "✗ ") + (t.expr || "")));
+          if (t.left !== undefined) d.appendChild(el("div", "muted", "left=" + t.left + " right=" + t.right));
+          if (t.needles) d.appendChild(el("div", "muted", "needles=" + (t.needles || []).join(" / ")));
+          box.appendChild(d);
+        });
+        thStep(4, "done");
+        $("th-rollback").disabled = false;
+        setText("th-rollback-msg", "回滚到提案前 v" + ui.theater.baseVersion + "，再验证不误触发。");
+      } else {
+        setText("th-verify-rule", "未命中");
+        setText("th-verify-msg", "规则未命中：请检查敏感词与规则条件。");
+        $("th-rollback").disabled = false;
+      }
+    } catch (err) {
+      setText("th-verify-msg", "失败：" + err.message);
+    } finally {
+      thBusy(false);
+    }
+  }
+  async function theaterRollback() {
+    if (ui.theater.busy || !ui.theater.baseVersion) return;
+    thBusy(true, "秒级回滚…");
+    thStep(5, "on");
+    try {
+      const r = await api("POST", "/api/v1/policy/versions/" + ui.theater.baseVersion + "/rollback", {});
+      if (!r.ok) throw new Error((r.data && r.data.error) || "回滚失败");
+      setText("th-rollback-ms", (r.data.latency_ms || 0) + " ms · 已回滚");
+      setText("th-rollback-msg", "新版本 v" + r.data.version + "，回到 v" + r.data.rolled_back_to + "。");
+      const call = "theater-rollback-" + Date.now();
+      await api("POST", "/api/v1/sessions", { call_id: call, agent_id: "theater", started_at_ms: Date.now() });
+      const seg = await thSendSegment(call, 0);
+      const hits = (seg.data && seg.data.escalations) || [];
+      const box = $("th-rollback-check");
+      box.textContent = "";
+      const d = el("div", "sample");
+      d.appendChild(el("div", "", hits.length ? "✗ 仍命中" : "✓ 恢复原状，不再误触发"));
+      d.appendChild(el("div", "muted", "回滚后同句 escalations=" + hits.length));
+      box.appendChild(d);
+      ui.theater.activeVersion = Number(r.data.version) || ui.theater.activeVersion;
+      await theaterLoadActive();
+      theaterCodeMode("diff");
+      thStep(5, "done");
+    } catch (err) {
+      setText("th-rollback-msg", "失败：" + err.message);
+    } finally {
+      thBusy(false);
+    }
+  }
+  async function theaterRunAll() {
+    if (ui.theater.busy) return;
+    await theaterPropose();
+    await new Promise((r) => setTimeout(r, 600));
+    await theaterReplay();
+    await new Promise((r) => setTimeout(r, 600));
+    await theaterApply();
+    await new Promise((r) => setTimeout(r, 600));
+    await theaterVerify();
+    await new Promise((r) => setTimeout(r, 600));
+    await theaterRollback();
+  }
+
   // ---------- 抽屉 ----------
   function openDrawer(view) {
     ui.drawer = view || ui.drawer || "connection";
@@ -1391,6 +1782,7 @@
   }
   function showDrawerView(name) {
     if (name === "demo") { demoOpen(); return; }
+    if (name === "theater") { theaterOpen(); return; }
     ui.drawer = name;
     document.querySelectorAll("#drawer-nav button").forEach((b) => b.classList.toggle("on", b.dataset.view === name));
     document.querySelectorAll(".drawer-view").forEach((v) => { v.hidden = v.dataset.view !== name; });
@@ -1953,6 +2345,7 @@
     if (e.key === "?") { e.preventDefault(); toggleHelp(); return; }
     if (e.key === "Escape") {
       if (!$("shortcut-help").hidden) { toggleHelp(false); return; }
+      if (!$("theater-view").hidden) { theaterClose(); return; }
       if (!$("demo-view").hidden) { demoClose(); return; }
       if (!$("drawer").hidden) { closeDrawer(); return; }
       if (ui.editing) { ui.editing = false; ui.suggestionStamp = ""; renderSuggestions((ui.view && ui.view.suggestions) || [], true); return; }
@@ -2011,6 +2404,17 @@
   $("coach-close").addEventListener("click", () => { $("coach-banner").hidden = true; });
   $("ops-refresh").addEventListener("click", loadOps);
   $("compare-refresh").addEventListener("click", loadCompare);
+  $("theater-open").addEventListener("click", theaterOpen);
+  $("th-close").addEventListener("click", theaterClose);
+  $("th-run-all").addEventListener("click", theaterRunAll);
+  $("th-propose").addEventListener("click", theaterPropose);
+  $("th-replay").addEventListener("click", theaterReplay);
+  $("th-apply").addEventListener("click", theaterApply);
+  $("th-verify").addEventListener("click", theaterVerify);
+  $("th-rollback").addEventListener("click", theaterRollback);
+  $("th-tab-diff").addEventListener("click", () => theaterCodeMode("diff"));
+  $("th-tab-active").addEventListener("click", () => theaterCodeMode("active"));
+  $("th-tab-candidate").addEventListener("click", () => theaterCodeMode("candidate"));
   $("demo-open").addEventListener("click", demoOpen);
   $("demo-start").addEventListener("click", startDemo);
   $("demo-close").addEventListener("click", demoClose);

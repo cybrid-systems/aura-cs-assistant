@@ -30,7 +30,7 @@ trap cleanup EXIT
 for _ in $(seq 1 120); do curl -fsS "http://127.0.0.1:$PORT/api/v1/readyz" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "http://127.0.0.1:$PORT/api/v1/healthz" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/" > /tmp/console-page.html
-for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer kb-manager kb-ingest kb-doc-list feedback-summary kb-gaps feedback-refresh supervisor-sessions risk-events qa-reports coach-banner ops-view ops-cards ops-chart ops-feedback demo-view demo-start demo-close demo-sync-steps demo-aura-steps demo-stale demo-metric-ratio; do
+for id in llm-suggestions ticket-summary kb-tools evo-gen ws-state ready-state me-role sessions transcript drawer kb-manager kb-ingest kb-doc-list feedback-summary kb-gaps feedback-refresh supervisor-sessions risk-events qa-reports coach-banner ops-view ops-cards ops-chart ops-feedback demo-view demo-start demo-close demo-sync-steps demo-aura-steps demo-stale demo-metric-ratio theater-view theater-open th-run-all th-code th-propose th-replay th-apply th-verify th-rollback; do
   grep -q "id=\"$id\"" /tmp/console-page.html || { echo "FAIL: missing $id" >&2; exit 1; }
 done
 if grep -Eq '<script[^>]+src=|<link[^>]+href="https?://' /tmp/console-page.html; then echo "FAIL: external asset" >&2; exit 1; fi

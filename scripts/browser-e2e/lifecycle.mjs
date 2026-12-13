@@ -64,6 +64,12 @@ demoPage.on('response', (r) => { if (r.status() >= 400) demoHttpErrors.push(r.st
 demoPage.on('console', (m) => { if (m.type() === 'error') errors.push('demo: ' + m.text()); });
 demoPage.on('pageerror', (e) => errors.push('demo: ' + String(e)));
 
+const theaterContext = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+await theaterContext.addInitScript((t) => sessionStorage.setItem('cs-token', t), TOKEN);
+const theaterPage = await theaterContext.newPage();
+theaterPage.on('console', (m) => { if (m.type() === 'error') errors.push('theater: ' + m.text()); });
+theaterPage.on('pageerror', (e) => errors.push('theater: ' + String(e)));
+
 try {
   await step('打开工作台并看到会话列表', async () => {
     await page.goto(BASE + '/', { waitUntil: 'networkidle' });
@@ -342,6 +348,38 @@ try {
     await demoPage.screenshot({ path: path.join(ART, 'demo-1920x1080.png'), fullPage: true });
   });
 
+  await step('活规则演化剧场：提案 → 影子回放 → 热生效 → 实时命中 → 回滚', async () => {
+    await theaterPage.goto(BASE + '/', { waitUntil: 'networkidle' });
+    await theaterPage.waitForSelector('#theater-open:not([hidden])', { timeout: 10000 });
+    await theaterPage.click('#theater-open');
+    await theaterPage.waitForSelector('#theater-view:not([hidden])');
+    await theaterPage.waitForFunction(() => document.querySelector('#th-code').textContent.includes('escalation-rules'), null, { timeout: 10000 });
+    await theaterPage.click('#th-run-all');
+    await theaterPage.waitForFunction(() => document.querySelector('#th-chip-5').className.includes('done'), null, { timeout: 120000 });
+    const view = await theaterPage.evaluate(() => ({
+      proposal: document.querySelector('#th-proposal-ver').textContent,
+      replay: document.querySelector('#th-replay-added').textContent,
+      apply: document.querySelector('#th-apply-ms').textContent,
+      verify: document.querySelector('#th-verify-rule').textContent,
+      rollback: document.querySelector('#th-rollback-ms').textContent,
+      check: document.querySelector('#th-rollback-check').textContent,
+      code: document.querySelector('#th-code').textContent,
+      codeMsg: document.querySelector('#th-code-msg').textContent,
+      scrollH: document.querySelector('#theater-view').scrollHeight,
+      clientH: document.querySelector('#theater-view').clientHeight
+    }));
+    assert.match(view.proposal, /^v\d+$/);
+    assert.match(view.replay, /\+\d+ \/ −\d+/);
+    assert.match(view.apply, /\d+ ms/);
+    assert.ok(view.verify.includes('typical-high-risk'));
+    assert.match(view.rollback, /\d+ ms/);
+    assert.ok(view.check.includes('恢复原状'));
+    assert.ok(view.code.includes('typical-high-risk'));
+    assert.ok(view.codeMsg.includes('Diff'));
+    assert.ok(view.scrollH <= view.clientH + 2, `theater view scrolls: ${view.scrollH} > ${view.clientH}`);
+    await theaterPage.screenshot({ path: path.join(ART, 'theater-1920x1080.png'), fullPage: true });
+  });
+
   await step('无浏览器 console 错误', async () => {
     assert.deepEqual(errors, [], `sup500=${JSON.stringify(supHttpErrors)} demo401=${JSON.stringify(demoHttpErrors)}`);
   });
@@ -357,5 +395,6 @@ try {
   process.exitCode = 1;
 } finally {
   await demoContext.close().catch(() => {});
+  await theaterContext.close().catch(() => {});
   await browser.close();
 }

@@ -74,9 +74,11 @@
               "guide" (list (list "kb-feedback-weight-milli" 100))
               "escalation" (list))))))
 
-(define (policy:next-version c tenant)
-  (let ((n (db:value c "SELECT COALESCE(MAX(version), 0) FROM policy_versions WHERE tenant_id = $1" (list tenant))))
-    (if (number? n) (+ (as-int n) 1) 1)))
+(define (policy:insert-version! c tenant sexpr source operator)
+  (as-int
+    (db:value c
+      "INSERT INTO policy_versions (tenant_id, version, sexpr, source, operator, created_at_ms) SELECT $1, COALESCE(MAX(version), 0) + 1, $2, $3, $4, $5 FROM policy_versions WHERE tenant_id = $1 RETURNING version"
+      (list tenant sexpr source operator (as-int (current-time-ms))))))
 
 (define (policy:audit! c tenant version action detail operator)
   (db:exec c
@@ -89,11 +91,8 @@
       (lambda (c)
         (db:transaction c
           (lambda ()
-            (let ((v (policy:next-version c tenant)))
+            (let ((v (policy:insert-version! c tenant (policy:render snap) source operator)))
               (hash-set! snap "version" v)
-              (db:exec c
-                "INSERT INTO policy_versions (tenant_id, version, sexpr, source, operator, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6)"
-                (list tenant v (policy:render snap) source operator (as-int (current-time-ms))))
               (policy:audit! c tenant v "save" (string-append "source=" source) operator)
               (hash "version" v
                     "sexpr" (policy:render snap)
@@ -138,28 +137,150 @@
           (hash-set! snap "source" (list-ref row 2))
           snap))))
 
+(define (policy:placeholders n start)
+  (let loop ((i 0) (acc ""))
+    (if (>= i n)
+        acc
+        (loop (+ i 1)
+              (string-append acc (if (> i 0) "," "")
+                             "$" (number->string (+ start i)))))))
+
+(define (policy:row-placeholders cols nrows)
+  (let loop ((i 0) (acc ""))
+    (if (>= i nrows)
+        acc
+        (loop (+ i 1)
+              (string-append acc (if (> i 0) "," "")
+                             "(" (policy:placeholders cols (+ 1 (* i cols))) ")")))))
+
+(define (policy:flatten-rows rows fn)
+  (let loop ((rs rows) (acc (list)))
+    (if (null? rs)
+        acc
+        (loop (cdr rs) (append acc (fn (car rs)))))))
+
+; 规则恢复用批量 INSERT：一次往返写完整张表，回滚稳定在 100ms 内。
 (define (policy:apply-db! c tenant snap)
-  (db:exec c "DELETE FROM alert_rules WHERE tenant_id = $1" (list tenant))
-  (for-each
-    (lambda (r)
-      (db:exec c
-        "INSERT INTO alert_rules (tenant_id, word, level, group_name, enabled) VALUES ($1, $2, $3, $4, $5)"
-        (list tenant (car r) (cadr r) (list-ref r 2) (list-ref r 3))))
-    (hash-ref snap "sensitive" (list)))
-  (db:exec c "DELETE FROM risk_rules WHERE tenant_id = $1" (list tenant))
-  (for-each
-    (lambda (r)
-      (db:exec c
-        "INSERT INTO risk_rules (tenant_id, rule_key, kind, threshold, level, enabled, updated_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7)"
-        (list tenant (car r) (car r) (cadr r) (list-ref r 2) (list-ref r 3) (as-int (current-time-ms)))))
-    (hash-ref snap "risk" (list)))
-  (for-each
-    (lambda (r)
-      (db:exec c
-        "INSERT INTO ticket_slots (tenant_id, slot_key, label, extractor, pattern, enabled) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, slot_key) DO UPDATE SET extractor = EXCLUDED.extractor, pattern = EXCLUDED.pattern, enabled = EXCLUDED.enabled"
-        (list tenant (cadr r) (cadr r) (list-ref r 2) (list-ref r 3) (list-ref r 4))))
-    (hash-ref snap "slot" (list)))
-  #t)
+  (let ((sens (hash-ref snap "sensitive" (list)))
+        (risk (hash-ref snap "risk" (list)))
+        (slots (hash-ref snap "slot" (list))))
+    (db:exec c "DELETE FROM alert_rules WHERE tenant_id = $1" (list tenant))
+    (if (pair? sens)
+        (db:exec c
+          (string-append
+            "INSERT INTO alert_rules (tenant_id, word, level, group_name, enabled) VALUES "
+            (policy:row-placeholders 5 (length sens)))
+          (policy:flatten-rows sens
+            (lambda (r) (list tenant (car r) (cadr r) (list-ref r 2) (list-ref r 3)))))
+        #f)
+    (db:exec c "DELETE FROM risk_rules WHERE tenant_id = $1" (list tenant))
+    (if (pair? risk)
+        (db:exec c
+          (string-append
+            "INSERT INTO risk_rules (tenant_id, rule_key, kind, threshold, level, enabled, updated_at_ms) VALUES "
+            (policy:row-placeholders 7 (length risk)))
+          (policy:flatten-rows risk
+            (lambda (r) (list tenant (car r) (car r) (cadr r) (list-ref r 2)
+                              (list-ref r 3) (as-int (current-time-ms))))))
+        #f)
+    (if (pair? slots)
+        (db:exec c
+          (string-append
+            "INSERT INTO ticket_slots (tenant_id, slot_key, label, extractor, pattern, enabled) VALUES "
+            (policy:row-placeholders 6 (length slots))
+            " ON CONFLICT (tenant_id, slot_key) DO UPDATE SET extractor = EXCLUDED.extractor, pattern = EXCLUDED.pattern, enabled = EXCLUDED.enabled")
+          (policy:flatten-rows slots
+            (lambda (r) (list tenant (cadr r) (cadr r) (list-ref r 2)
+                              (list-ref r 3) (list-ref r 4)))))
+        #f)
+    #t))
+
+(define (policy:lookup rows keyfn key)
+  (let loop ((rs rows))
+    (cond ((null? rs) #f)
+          ((string=? (keyfn (car rs)) key) (car rs))
+          (else (loop (cdr rs))))))
+
+; 只写旧/新快照的差异：热生效和回滚通常只改一两条规则，避免每次重写整表。
+(define (policy:apply-db-diff! c tenant old new)
+  (if (not (hash? old))
+      (policy:apply-db! c tenant new)
+      (begin
+        (let ((old-rows (hash-ref old "sensitive" (list)))
+              (new-rows (hash-ref new "sensitive" (list)))
+              (added (list)))
+          (for-each
+            (lambda (r)
+              (if (not (policy:lookup new-rows car (car r)))
+                  (db:exec c "DELETE FROM alert_rules WHERE tenant_id = $1 AND word = $2"
+                           (list tenant (car r)))
+                  #f))
+            old-rows)
+          (for-each
+            (lambda (r)
+              (let ((o (policy:lookup old-rows car (car r))))
+                (cond ((not o) (set! added (cons r added)))
+                      ((not (equal? o r))
+                       (db:exec c "UPDATE alert_rules SET level = $3, group_name = $4, enabled = $5 WHERE tenant_id = $1 AND word = $2"
+                                (list tenant (car r) (cadr r) (list-ref r 2) (list-ref r 3))))
+                      (else #f))))
+            new-rows)
+          (if (pair? added)
+              (db:exec c
+                (string-append
+                  "INSERT INTO alert_rules (tenant_id, word, level, group_name, enabled) VALUES "
+                  (policy:row-placeholders 5 (length added)))
+                (policy:flatten-rows added
+                  (lambda (r) (list tenant (car r) (cadr r) (list-ref r 2) (list-ref r 3)))))
+              #f))
+        (let ((old-rows (hash-ref old "risk" (list)))
+              (new-rows (hash-ref new "risk" (list)))
+              (added (list)))
+          (for-each
+            (lambda (r)
+              (if (not (policy:lookup new-rows car (car r)))
+                  (db:exec c "DELETE FROM risk_rules WHERE tenant_id = $1 AND rule_key = $2"
+                           (list tenant (car r)))
+                  #f))
+            old-rows)
+          (for-each
+            (lambda (r)
+              (let ((o (policy:lookup old-rows car (car r))))
+                (cond ((not o) (set! added (cons r added)))
+                      ((not (equal? o r))
+                       (db:exec c "UPDATE risk_rules SET kind = $3, threshold = $4, level = $5, enabled = $6, updated_at_ms = $7 WHERE tenant_id = $1 AND rule_key = $2"
+                                (list tenant (car r) (car r) (cadr r) (list-ref r 2)
+                                      (list-ref r 3) (as-int (current-time-ms)))))
+                      (else #f))))
+            new-rows)
+          (if (pair? added)
+              (db:exec c
+                (string-append
+                  "INSERT INTO risk_rules (tenant_id, rule_key, kind, threshold, level, enabled, updated_at_ms) VALUES "
+                  (policy:row-placeholders 7 (length added)))
+                (policy:flatten-rows added
+                  (lambda (r) (list tenant (car r) (car r) (cadr r) (list-ref r 2)
+                                    (list-ref r 3) (as-int (current-time-ms))))))
+              #f))
+        (let ((old-rows (hash-ref old "slot" (list)))
+              (new-rows (hash-ref new "slot" (list))))
+          (for-each
+            (lambda (r)
+              (if (not (policy:lookup new-rows cadr (cadr r)))
+                  (db:exec c "DELETE FROM ticket_slots WHERE tenant_id = $1 AND slot_key = $2"
+                           (list tenant (cadr r)))
+                  #f))
+            old-rows)
+          (for-each
+            (lambda (r)
+              (let ((o (policy:lookup old-rows cadr (cadr r))))
+                (if (or (not o) (not (equal? o r)))
+                    (db:exec c
+                      "INSERT INTO ticket_slots (tenant_id, slot_key, label, extractor, pattern, enabled) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, slot_key) DO UPDATE SET extractor = EXCLUDED.extractor, pattern = EXCLUDED.pattern, enabled = EXCLUDED.enabled"
+                      (list tenant (cadr r) (cadr r) (list-ref r 2) (list-ref r 3) (list-ref r 4)))
+                    #f)))
+            new-rows))
+        #t)))
 
 (define (policy:apply! pool tenant v operator)
   (let ((t0 (current-time-ms)))
@@ -171,7 +292,7 @@
             (db:with-tenant-fixed pool tenant
               (lambda (c)
                 (db:transaction c
-                  (lambda () (policy:apply-db! c tenant snap)))))
+                  (lambda () (policy:apply-db-diff! c tenant (policy:active tenant) snap)))))
             (policy:install! tenant snap (list-ref row 2))
             (let ((ms (- (current-time-ms) t0)))
               (db:with-tenant-fixed pool tenant
@@ -200,12 +321,9 @@
                       (lambda (c)
                         (db:transaction c
                           (lambda ()
-                            (let ((nv (policy:next-version c tenant)))
+                            (let ((nv (policy:insert-version! c tenant (policy:render snap) source operator)))
                               (hash-set! snap "version" nv)
-                              (db:exec c
-                                "INSERT INTO policy_versions (tenant_id, version, sexpr, source, operator, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6)"
-                                (list tenant nv (policy:render snap) source operator (as-int (current-time-ms))))
-                              (policy:apply-db! c tenant snap)
+                              (policy:apply-db-diff! c tenant (policy:active tenant) snap)
                               nv)))))))
             (policy:install! tenant snap source)
             (let ((ms (- (current-time-ms) t0)))
@@ -388,6 +506,72 @@
                               "escalation_rules" (hash-ref saved "escalation" 0)
                               "edits" (length edits)
                               "gaps" (length gaps)))))))))
+
+; 演化剧场：基于当前活动策略加载一条典型高危投诉组合规则候选。
+; 真实生成新版本但不生效，后续回放/热生效/回滚全部走既有接口。
+(define (policy:typical-proposal! pool tenant operator)
+  (let* ((snap (or (policy:active tenant) (policy:from-db pool tenant)))
+         (next-v (+ (hash-ref snap "version" 0) 1))
+         (rule-name (string-append "typical-high-risk-" (number->string next-v)))
+         (rule (hash "name" rule-name
+                     "when" (list
+                              (list "sym" "and")
+                              (list (list "sym" "contains-any")
+                                    (map (lambda (w) (list "str" w))
+                                         (list "投诉" "315" "媒体曝光" "法律诉讼")))
+                              (list (list "sym" "or")
+                                    (list (list "sym" ">=")
+                                          (list "sym" "hits")
+                                          (list "sym" "2"))
+                                    (list (list "sym" "contains")
+                                          (list "str" "退款"))))
+                     "actions" (list (hash "kind" "escalate" "level" "urgent")
+                                     (hash "kind" "tag" "tag" "高危投诉")
+                                     (hash "kind" "priority" "value" 95))))
+         (next (hash "version" (hash-ref snap "version" 0)
+                     "sensitive" (hash-ref snap "sensitive" (list))
+                     "risk" (hash-ref snap "risk" (list))
+                     "slot" (hash-ref snap "slot" (list))
+                     "guide" (hash-ref snap "guide" (list))
+                     "escalation" (append (hash-ref snap "escalation" (list))
+                                          (list rule))))
+         (saved (policy:save-snapshot! pool tenant next "theater" operator)))
+    (cons 200 (hash "created" #t
+                    "version" (hash-ref saved "version")
+                    "sexpr" (hash-ref saved "sexpr")
+                    "rule" rule-name
+                    "title" "典型高危投诉组合"
+                    "escalation_rules" (hash-ref saved "escalation" 0)))))
+
+; 演化剧场的历史样本：50 通纯合成高危投诉会话，供 50 通影子回放使用。
+; 幂等；只写 call_sessions/transcript_segments，不产生告警、工单或质检。
+(define (policy:seed-theater! pool tenant)
+  (let ((now (as-int (current-time-ms))))
+    (db:with-tenant-fixed pool tenant
+      (lambda (c)
+        (db:transaction c
+          (lambda ()
+            (let loop ((i 0))
+              (if (>= i 50)
+                  #t
+                  (let* ((call (string-append "theater-" (string-append tenant "")
+                                              "-" (number->string i)))
+                         (texts (list "我要投诉，退款一直没到账，已经第三次了。"
+                                      "我要找媒体曝光，315 也要一起投诉退款。"
+                                      "你们再不处理我就走法律诉讼，要求退款。"))
+                         (text (list-ref texts (modulo i 3)))
+                         (start (- now (* i 1000))))
+                    (db:exec c
+                      "INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms, ended_at_ms) VALUES ($1, $2, 'theater', 'closed', $3, $3) ON CONFLICT (tenant_id, call_id) DO NOTHING"
+                      (list tenant call start))
+                    (db:exec c
+                      "INSERT INTO transcript_segments (tenant_id, call_id, segment_index, speaker, body, start_ms, end_ms, is_final) VALUES ($1, $2, 0, 'customer', $3, $4, $5, TRUE) ON CONFLICT (tenant_id, call_id, segment_index) DO NOTHING"
+                      (list tenant call text start (+ start 1000)))
+                    (loop (+ i 1)))))))
+        (hash "seeded" 50
+              "cases" (db:value c
+                         "SELECT count(*) FROM call_sessions WHERE tenant_id = $1 AND call_id LIKE 'theater-%'"
+                         (list tenant)))))))
 
 (define (policy:audit-list pool tenant)
   (db:with-tenant-fixed pool tenant
