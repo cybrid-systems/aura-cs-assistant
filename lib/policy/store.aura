@@ -71,7 +71,8 @@
               "sensitive" (map (lambda (r) (list (list-ref r 0) (list-ref r 1) (list-ref r 2) (list-ref r 3))) words)
               "risk" (map (lambda (r) (list (list-ref r 0) (list-ref r 1) (list-ref r 2) (list-ref r 3))) rules)
               "slot" (map (lambda (r) (list "*" (list-ref r 0) (list-ref r 1) (list-ref r 2) (list-ref r 3))) slots)
-              "guide" (list (list "kb-feedback-weight-milli" 100)))))))
+              "guide" (list (list "kb-feedback-weight-milli" 100))
+              "escalation" (list))))))
 
 (define (policy:next-version c tenant)
   (let ((n (db:value c "SELECT COALESCE(MAX(version), 0) FROM policy_versions WHERE tenant_id = $1" (list tenant))))
@@ -99,7 +100,8 @@
                     "source" source
                     "sensitive" (length (hash-ref snap "sensitive" (list)))
                     "risk" (length (hash-ref snap "risk" (list)))
-                    "slot" (length (hash-ref snap "slot" (list)))))))))))
+                    "slot" (length (hash-ref snap "slot" (list)))
+                    "escalation" (length (hash-ref snap "escalation" (list)))))))))))
 
 (define (policy:save-snapshot! pool tenant snap source operator)
   (policy:save-text! pool tenant (policy:render snap) source operator))
@@ -184,31 +186,44 @@
                             "latency_ms" ms
                             "sensitive" (length (hash-ref snap "sensitive" (list)))
                             "risk" (length (hash-ref snap "risk" (list)))
-                            "slot" (length (hash-ref snap "slot" (list)))))))))))
+                            "slot" (length (hash-ref snap "slot" (list)))
+                            "escalation" (length (hash-ref snap "escalation" (list)))))))))))
 
 (define (policy:rollback! pool tenant target operator)
-  (let ((row (db:with-tenant-fixed pool tenant (lambda (c) (policy:version-row c tenant target)))))
-    (if (not row)
-        (cons 404 "没有这个策略版本")
-        (let* ((saved (policy:save-text! pool tenant (list-ref row 1)
-                                         (string-append "rollback:" (number->string target)) operator))
-               (v (hash-ref saved "version"))
-               (applied (policy:apply! pool tenant v operator)))
-          (if (not (= (car applied) 200))
-              applied
-              (let ((ms (hash-ref (cdr applied) "latency_ms")))
-                (db:with-tenant-fixed pool tenant
-                  (lambda (c)
-                    (db:transaction c
-                      (lambda ()
-                        (policy:audit! c tenant v "rollback"
-                                       (string-append "target=" (number->string target)
-                                                      " latency_ms=" (number->string ms))
-                                       operator)))))
-                (cons 200 (hash "version" v
-                                "rolled_back_to" target
-                                "latency_ms" ms
-                                "source" (hash-ref saved "source")))))))))
+  (let ((t0 (current-time-ms)))
+    (let ((row (db:with-tenant-fixed pool tenant (lambda (c) (policy:version-row c tenant target)))))
+      (if (not row)
+          (cons 404 "没有这个策略版本")
+          (let* ((snap (policy:load-text (list-ref row 1)))
+                 (source (string-append "rollback:" (number->string target)))
+                 (v (db:with-tenant-fixed pool tenant
+                      (lambda (c)
+                        (db:transaction c
+                          (lambda ()
+                            (let ((nv (policy:next-version c tenant)))
+                              (hash-set! snap "version" nv)
+                              (db:exec c
+                                "INSERT INTO policy_versions (tenant_id, version, sexpr, source, operator, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6)"
+                                (list tenant nv (policy:render snap) source operator (as-int (current-time-ms))))
+                              (policy:apply-db! c tenant snap)
+                              nv)))))))
+            (policy:install! tenant snap source)
+            (let ((ms (- (current-time-ms) t0)))
+              (db:with-tenant-fixed pool tenant
+                (lambda (c)
+                  (db:transaction c
+                    (lambda ()
+                      (policy:audit! c tenant v "apply"
+                                     (string-append "hot install latency_ms=" (number->string ms))
+                                     operator)
+                      (policy:audit! c tenant v "rollback"
+                                     (string-append "target=" (number->string target)
+                                                    " latency_ms=" (number->string ms))
+                                     operator)))))
+              (cons 200 (hash "version" v
+                              "rolled_back_to" target
+                              "latency_ms" ms
+                              "source" source))))))))
 
 (define (policy:seed-tenant! pool tenant)
   (let ((n (db:with-tenant-fixed pool tenant
@@ -238,6 +253,14 @@
 ; 旧接口（规则/风险/工单词槽）改动后，把库里的事实同步成一个新策略版本。
 (define (policy:refresh-from-db! pool tenant operator)
   (let ((snap (policy:from-db pool tenant)))
+    ; 旧规则 API 只镜像词表/阈值/词槽；组合条件升级规则仍以活动快照为准，
+    ; 不能让一次 rules/risk/ticket 写入把它们静默丢掉。
+    (let ((live (policy:active tenant)))
+      (if live
+          (begin
+            (hash-set! snap "escalation" (hash-ref live "escalation" (list)))
+            (hash-set! snap "guide" (hash-ref live "guide" (list))))
+          #f))
     (let ((saved (policy:save-text! pool tenant (policy:render snap) "api-sync" operator)))
       (hash-set! snap "version" (hash-ref saved "version"))
       (policy:install! tenant snap "api-sync")
@@ -337,16 +360,32 @@
                      (loop (cdr xs) (+ n 1) (cons (cdr (car xs)) acc))))))
       (if (null? top)
           (cons 200 (hash "created" #f "reason" "没有足够的新候选"))
-          (let ((next-snap (hash "version" (hash-ref snap "version" 0)
-                                 "sensitive" (append sensitive
-                                                      (map (lambda (w) (list w "important" "auto" #t)) top))
-                                 "risk" (hash-ref snap "risk" (list))
-                                 "slot" (hash-ref snap "slot" (list))
-                                 "guide" (hash-ref snap "guide" (list)))))
+          (let* ((next-v (+ (hash-ref snap "version" 0) 1))
+                 (rule-name (string-append "auto-combo-" (number->string next-v)))
+                 (rule (hash "name" rule-name
+                             "when" (list (list "sym" "and")
+                                          (list (list "sym" "contains-any")
+                                                (map (lambda (w) (list "str" w)) top))
+                                          (list (list "sym" ">=")
+                                                (list "sym" "text-length")
+                                                (list "sym" "6")))
+                             "actions" (list (hash "kind" "escalate" "level" "urgent")
+                                             (hash "kind" "tag" "tag" "auto-combo")
+                                             (hash "kind" "priority" "value" 75))))
+                 (next-snap (hash "version" (hash-ref snap "version" 0)
+                                  "sensitive" (append sensitive
+                                                       (map (lambda (w) (list w "important" "auto" #t)) top))
+                                  "risk" (hash-ref snap "risk" (list))
+                                  "slot" (hash-ref snap "slot" (list))
+                                  "guide" (hash-ref snap "guide" (list))
+                                  "escalation" (append (hash-ref snap "escalation" (list))
+                                                       (list rule)))))
             (let ((saved (policy:save-snapshot! pool tenant next-snap "feedback" operator)))
               (cons 200 (hash "created" #t
                               "version" (hash-ref saved "version")
                               "candidates" (json-array top)
+                              "escalation_rule" rule-name
+                              "escalation_rules" (hash-ref saved "escalation" 0)
                               "edits" (length edits)
                               "gaps" (length gaps)))))))))
 

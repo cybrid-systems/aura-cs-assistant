@@ -13,6 +13,8 @@ INSERT INTO policy_versions (tenant_id,version,sexpr,source,operator,created_at_
   VALUES ('ta',1,'(policy-set (version 1))','check','ta',1) ON CONFLICT DO NOTHING;
 INSERT INTO policy_audit (tenant_id,version,action,detail,operator,created_at_ms)
   VALUES ('ta',1,'save','check','ta',1);
+INSERT INTO policy_escalations (tenant_id,call_id,segment_index,rule_name,level,priority,tags,trace,created_at_ms)
+  VALUES ('ta','ca',0,'rls-rule','urgent',10,'x','[]',1);
 DO $$ BEGIN
   IF (SELECT count(*) FROM call_sessions WHERE tenant_id = 'tb') <> 0 THEN
     RAISE EXCEPTION 'RLS FAIL: tenant B visible under A';
@@ -22,6 +24,9 @@ DO $$ BEGIN
   END IF;
   IF (SELECT count(*) FROM policy_audit WHERE tenant_id = 'tb') <> 0 THEN
     RAISE EXCEPTION 'RLS FAIL: tenant B policy audit visible under A';
+  END IF;
+  IF (SELECT count(*) FROM policy_escalations WHERE tenant_id = 'tb') <> 0 THEN
+    RAISE EXCEPTION 'RLS FAIL: tenant B policy escalation visible under A';
   END IF;
   BEGIN
     INSERT INTO call_sessions (tenant_id,call_id,agent_id,state,started_at_ms) VALUES ('tb','cb','ag','active',1);
@@ -36,6 +41,13 @@ DO $$ BEGIN
   EXCEPTION WHEN insufficient_privilege THEN
     RAISE NOTICE 'cross-tenant policy insert denied';
   END;
+  BEGIN
+    INSERT INTO policy_escalations (tenant_id,call_id,segment_index,rule_name,level,priority,tags,trace,created_at_ms)
+      VALUES ('tb','cb',0,'rls-rule','urgent',10,'x','[]',1);
+    RAISE EXCEPTION 'RLS FAIL: cross-tenant escalation insert succeeded';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'cross-tenant escalation insert denied';
+  END;
 END $$;
 COMMIT;
 SELECT set_config('app.tenant_id','',false);
@@ -48,6 +60,9 @@ DO $$ BEGIN
   END IF;
   IF (SELECT count(*) FROM policy_audit) <> 0 THEN
     RAISE EXCEPTION 'RLS FAIL: policy audit visible with no tenant setting';
+  END IF;
+  IF (SELECT count(*) FROM policy_escalations) <> 0 THEN
+    RAISE EXCEPTION 'RLS FAIL: policy escalation visible with no tenant setting';
   END IF;
 END $$;
 SELECT rolname, rolsuper FROM pg_roles WHERE rolname = current_user;

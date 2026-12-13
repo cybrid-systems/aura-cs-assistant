@@ -46,6 +46,73 @@
       (string-append (substring s 0 n) "…")
       (if (string? s) s "")))
 
+(define (policy:esc-level-count hits level)
+  (let loop ((hs hits) (n 0))
+    (if (null? hs) n
+        (loop (cdr hs)
+              (if (string=? (list-ref (car hs) 3) level) (+ n 1) n)))))
+
+(define (policy:esc-of snap rows seg text speaker)
+  (let ((hits (alert:hits-rows rows text)))
+    (policy:evaluate-escalations
+      snap
+      (hash "text" text
+            "segment" seg
+            "hits" (length hits)
+            "urgent-hits" (policy:esc-level-count hits "urgent")
+            "text-length" (string-length text)
+            "speaker" speaker))))
+
+(define (policy:esc-rule-names hits)
+  (map (lambda (h) (hash-ref h "rule" "")) hits))
+
+(define (policy:esc-first hits name)
+  (let loop ((hs hits))
+    (cond ((null? hs) #f)
+          ((string=? (hash-ref (car hs) "rule" "") name) (car hs))
+          (else (loop (cdr hs))))))
+
+(define (policy:esc-examples kind case seg text old new)
+  (let loop ((ns (policy:esc-rule-names new)) (acc (list)))
+    (if (null? ns) acc
+        (let ((hit (policy:esc-first new (car ns))))
+          (loop (cdr ns)
+                (if (policy:has-escalation? (car ns) old)
+                    acc
+                    (cons (hash "kind" kind
+                                "call_id" (hash-ref case "call_id" "")
+                                "segment_index" seg
+                                "rule" (car ns)
+                                "level" (if hit (hash-ref hit "level" "") "")
+                                "priority" (if hit (hash-ref hit "priority" 0) 0)
+                                "actions" (if hit (hash-ref hit "actions" (list)) (list))
+                                "trace" (if hit (hash-ref hit "trace" (list)) (list))
+                                "text" (policy:clip text 120))
+                          acc)))))))
+
+(define (policy:escalation-changes cases tenant old new)
+  (let loop ((cs cases) (added 0) (removed 0) (examples (list)))
+    (if (null? cs)
+        (hash "added" added "removed" removed "examples" (reverse examples))
+        (let* ((case (car cs))
+               (segments (hash-ref case "segments" (list))))
+          (let inner ((ss segments) (a added) (r removed) (ex examples))
+            (if (null? ss)
+                (loop (cdr cs) a r ex)
+                (let ((s (car ss)))
+                  (if (not (string=? (hash-ref s "speaker" "") "customer"))
+                      (inner (cdr ss) a r ex)
+                      (let* ((text (hash-ref s "text" ""))
+                             (seg (hash-ref s "segment_index" 0))
+                             (o (policy:esc-of old (policy:rows-of old tenant) seg text "customer"))
+                             (n (policy:esc-of new (policy:rows-of new tenant) seg text "customer"))
+                             (n2 (policy:esc-examples "added" case seg text o n))
+                             (r2 (policy:esc-examples "removed" case seg text n o)))
+                        (inner (cdr ss)
+                               (+ a (length n2))
+                               (+ r (length r2))
+                               (append ex n2 r2)))))))))))
+
 (define (policy:cases pool tenant limit)
   (db:with-tenant-fixed pool tenant
     (lambda (c)
@@ -179,7 +246,9 @@
                                         " added=" (number->string (hash-ref (hash-ref report "sensitive") "added" 0))
                                         " removed=" (number->string (hash-ref (hash-ref report "sensitive") "removed" 0))
                                         " risk=" (number->string (hash-ref (hash-ref report "risk") "changes" 0))
-                                        " slot=" (number->string (hash-ref (hash-ref report "slot") "changed" 0)))
+                                        " slot=" (number->string (hash-ref (hash-ref report "slot") "changed" 0))
+                                        " esc+=" (number->string (hash-ref (hash-ref report "escalation") "added" 0))
+                                        " esc-=" (number->string (hash-ref (hash-ref report "escalation") "removed" 0)))
                          operator))))))
 
 (define (policy:shadow! pool tenant from-v to-v operator)
@@ -213,6 +282,7 @@
                              (loop (cdr cs) (car deltas) (cadr deltas) (list-ref deltas 2))))))
                (risk (policy:risk-changes cases old new))
                (slot (policy:slot-changes cases tenant old new))
+               (esc (policy:escalation-changes cases tenant old new))
                (report (hash "from_version" from-v
                              "to_version" to-v
                              "cases" (length cases)
@@ -220,6 +290,9 @@
                                                "examples" (json-array (policy:take (hash-ref sens "examples") 5)))
                              "risk" (hash "changes" (length risk) "examples" (json-array (policy:take risk 5)))
                              "slot" (hash "changed" (length slot) "examples" (json-array (policy:take slot 5)))
+                             "escalation" (hash "added" (hash-ref esc "added" 0)
+                                                "removed" (hash-ref esc "removed" 0)
+                                                "examples" (json-array (policy:take (hash-ref esc "examples") 5)))
                              "writes" 0)))
           (policy:audit-shadow! pool tenant from-v to-v operator report)
           report))))

@@ -43,6 +43,12 @@ SEXPR=$(printf '%s' "$ACTIVE" | jq -r '.active.sexpr')
       -d '{"sexpr":"(policy-set (version 1) (eval (set! x 1)))"}')" = 400 ]
 [ "$(code "$ADMIN" -X POST "$BASE/api/v1/policy" -H 'Content-Type: application/json' \
       -d '{"sexpr":"(policy-set (version 1) (sensitive (投诉 important sensitive #t)))"}')" = 400 ]
+[ "$(code "$ADMIN" -X POST "$BASE/api/v1/policy" -H 'Content-Type: application/json' \
+      -d '{"sexpr":"(policy-set (version 1) (escalation-rules (rule x (when (exec \"rm\")) (then (escalate \"urgent\")))))"}')" = 400 ]
+[ "$(code "$ADMIN" -X POST "$BASE/api/v1/policy" -H 'Content-Type: application/json' \
+      -d '{"sexpr":"(policy-set (version 1) (escalation-rules (rule x (when (contains \"投诉\")) (then (delete \"all\")))))"}')" = 400 ]
+[ "$(code "$ADMIN" -X POST "$BASE/api/v1/policy" -H 'Content-Type: application/json' \
+      -d '{"sexpr":"(policy-set (version 1) (escalation-rules (rule x (when (>= foo 1)) (then (escalate \"urgent\")))))"}')" = 400 ]
 # 主管可读，坐席不可读。
 [ "$(code "$SUP" "$BASE/api/v1/policy")" = 200 ]
 [ "$(code "$AGENT" "$BASE/api/v1/policy")" = 403 ]
@@ -60,6 +66,7 @@ SQL
 GEN=$(tok "$ADMIN" -X POST "$BASE/api/v1/policy/proposals/generate" -H 'Content-Type: application/json' -d '{}')
 [ "$(printf '%s' "$GEN" | jq -r '.created')" = true ]
 [ "$(printf '%s' "$GEN" | jq -r '.candidates | length >= 1')" = true ]
+[ "$(printf '%s' "$GEN" | jq -r '.escalation_rule | startswith("auto-combo-")')" = true ]
 GENV=$(printf '%s' "$GEN" | jq -r '.version')
 [ "$GENV" -gt "$CUR" ]
 
@@ -75,6 +82,10 @@ import re, sys
 s, v = sys.argv[1], int(sys.argv[2])
 s = re.sub(r'\(version \d+\)', f'(version {v + 1})', s, count=1)
 s = s.replace('  )\n  (risk', '    ("围堵" important auto #t)\n  )\n  (risk', 1)
+rule = ('    (rule high-risk-combo\n'
+        '      (when (and (contains-any ("围堵" "投诉" "媒体曝光")) (>= text-length 6)))\n'
+        '      (then (escalate "urgent") (tag "高危组合") (priority 90)))\n')
+s = s.replace('  (escalation-rules\n  )', '  (escalation-rules\n' + rule + '  )', 1)
 print(s, end='')
 PY
 )
@@ -86,25 +97,42 @@ REPLAY=$(tok "$ADMIN" -X POST "$BASE/api/v1/policy/versions/$NEWV/replay" -H 'Co
 [ "$(printf '%s' "$REPLAY" | jq -r '.writes')" = 0 ]
 [ "$(printf '%s' "$REPLAY" | jq -r '.sensitive.added >= 1')" = true ]
 [ "$(printf '%s' "$REPLAY" | jq -r '.sensitive.examples | type')" = array ]
+[ "$(printf '%s' "$REPLAY" | jq -r '.escalation.added >= 1')" = true ]
+[ "$(printf '%s' "$REPLAY" | jq -r '.escalation.examples[0].rule')" = high-risk-combo ]
+[ "$(printf '%s' "$REPLAY" | jq -r '.escalation.examples[0].trace | length > 0')" = true ]
 
 APPLY=$(tok "$ADMIN" -X POST "$BASE/api/v1/policy/versions/$NEWV/apply" -H 'Content-Type: application/json' -d '{}')
 [ "$(printf '%s' "$APPLY" | jq -r '.version')" = "$NEWV" ]
 [ "$(printf '%s' "$APPLY" | jq -r '.latency_ms >= 0')" = true ]
+[ "$(printf '%s' "$APPLY" | jq -r '.escalation >= 1')" = true ]
 echo "apply latency_ms=$(printf '%s' "$APPLY" | jq -r '.latency_ms')"
 
 # 热生效：下一条转写直接命中新词。
 SEG=$(tok "$ADMIN" -X POST "$BASE/api/v1/sessions/$CALL/segments" -H 'Content-Type: application/json' \
-  -d '{"segment_index":1,"speaker":"customer","text":"继续围堵","start_ms":2000,"end_ms":3000,"is_final":true}')
+  -d '{"segment_index":1,"speaker":"customer","text":"继续围堵门店","start_ms":2000,"end_ms":3000,"is_final":true}')
 [ "$(printf '%s' "$SEG" | jq -r '[.alerts[].word] | index("围堵") != null')" = true ]
+[ "$(printf '%s' "$SEG" | jq -r '.escalations[0].rule')" = high-risk-combo ]
+[ "$(printf '%s' "$SEG" | jq -r '.escalations[0].level')" = urgent ]
+[ "$(printf '%s' "$SEG" | jq -r '.escalations[0].trace | length > 0')" = true ]
+[ "$(printf '%s' "$SEG" | jq -r '.escalation_ms >= 0')" = true ]
+SNAP=$(tok "$ADMIN" "$BASE/api/v1/sessions/$CALL")
+[ "$(printf '%s' "$SNAP" | jq -r '[.escalations[].rule] | index("high-risk-combo") != null')" = true ]
 
+# 预热一次回滚，再测真实回滚耗时；冷启动的预处理开销不计入稳态。
+tok "$ADMIN" -X POST "$BASE/api/v1/policy/versions/$CUR/rollback" -H 'Content-Type: application/json' -d '{}' >/dev/null
+APPLY2=$(tok "$ADMIN" -X POST "$BASE/api/v1/policy/versions/$NEWV/apply" -H 'Content-Type: application/json' -d '{}')
+[ "$(printf '%s' "$APPLY2" | jq -r '.version')" = "$NEWV" ]
 ROLL=$(tok "$ADMIN" -X POST "$BASE/api/v1/policy/versions/$CUR/rollback" -H 'Content-Type: application/json' -d '{}')
 ROLLV=$(printf '%s' "$ROLL" | jq -r '.version')
 [ "$ROLLV" -gt "$NEWV" ]
 [ "$(printf '%s' "$ROLL" | jq -r '.rolled_back_to')" = "$CUR" ]
-echo "rollback latency_ms=$(printf '%s' "$ROLL" | jq -r '.latency_ms')"
+ROLLMS=$(printf '%s' "$ROLL" | jq -r '.latency_ms')
+[ "$ROLLMS" -lt 100 ]
+echo "rollback latency_ms=$ROLLMS"
 SEG2=$(tok "$ADMIN" -X POST "$BASE/api/v1/sessions/$CALL/segments" -H 'Content-Type: application/json' \
-  -d '{"segment_index":2,"speaker":"customer","text":"还要围堵","start_ms":3000,"end_ms":4000,"is_final":true}')
+  -d '{"segment_index":2,"speaker":"customer","text":"还要继续围堵门店","start_ms":3000,"end_ms":4000,"is_final":true}')
 [ "$(printf '%s' "$SEG2" | jq -r '[.alerts[].word] | index("围堵") == null')" = true ]
+[ "$(printf '%s' "$SEG2" | jq -r '.escalations | length')" = 0 ]
 
 AUDIT=$(tok "$ADMIN" "$BASE/api/v1/policy/audit")
 [ "$(printf '%s' "$AUDIT" | jq -r '[.audit[].action] | index("replay") != null')" = true ]

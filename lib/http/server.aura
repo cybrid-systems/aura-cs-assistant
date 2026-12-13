@@ -245,24 +245,27 @@
                               (v (if (and final? (string=? speaker "customer"))
                                      (pipeline:version! call) 0)))
                           (metrics:observe! "pipeline_rules_ms" rules-ms)
-                          (if (pipeline:sync-mode?)
-                              (begin
-                                (if (and final? (string=? speaker "customer"))
-                                    (begin
-                                      (kb:on-customer-final! *pool* tenant call seg text)
-                                      (if (llm:available?)
-                                          (llm-suggest-async *pool* tenant call seg text)
-                                          (llm:suggest! *pool* tenant call seg text)))
-                                    #f)
-                                (live:push! *pool* tenant call))
-                              (begin
-                                (pipeline:push-live! tenant call
-                                                     (pipeline:stage "rules" seg v rules-ms 0 0))
-                                (if final?
-                                    (if (string=? speaker "customer")
-                                        (pipeline:enqueue-kb! *pool* tenant call seg text v rules-ms)
-                                        (pipeline:enqueue-ticket! *pool* tenant call rules-ms))
-                                    #f)))))
+                          (metrics:observe! "pipeline_escalation_ms" (hash-ref row "escalation_ms" 0))
+                          (let ((stage (pipeline:stage "rules" seg v rules-ms 0 0)))
+                            (hash-set! stage "escalations" (hash-ref row "escalations" (list)))
+                            (hash-set! stage "escalation_ms" (hash-ref row "escalation_ms" 0))
+                            (if (pipeline:sync-mode?)
+                                (begin
+                                  (if (and final? (string=? speaker "customer"))
+                                      (begin
+                                        (kb:on-customer-final! *pool* tenant call seg text)
+                                        (if (llm:available?)
+                                            (llm-suggest-async *pool* tenant call seg text)
+                                            (llm:suggest! *pool* tenant call seg text)))
+                                      #f)
+                                  (live:push! *pool* tenant call stage))
+                                (begin
+                                  (pipeline:push-live! tenant call stage)
+                                  (if final?
+                                      (if (string=? speaker "customer")
+                                          (pipeline:enqueue-kb! *pool* tenant call seg text v rules-ms)
+                                          (pipeline:enqueue-ticket! *pool* tenant call rules-ms))
+                                      #f))))))
                       #f)
                   (json-out 200 row))))))))))
 
@@ -358,6 +361,8 @@
           "kb_ms_avg" (metric-avg "pipeline_kb_ms")
           "llm_ms_avg" (metric-avg "pipeline_llm_ms")
           "rules_samples" (metrics:value "pipeline_rules_ms_count")
+          "escalation_ms_avg" (metric-avg "pipeline_escalation_ms")
+          "escalation_samples" (metrics:value "pipeline_escalation_ms_count")
           "kb_samples" (metrics:value "pipeline_kb_ms_count")
           "llm_samples" (metrics:value "pipeline_llm_ms_count")
           "queue_depth" (metrics:value "pipeline_queue_depth")

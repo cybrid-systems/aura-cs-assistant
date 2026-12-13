@@ -206,17 +206,27 @@ AURA_ARENA_MOVING_COMPACT=0 aura test --preset prod --grant mutate:rebind,networ
   (sensitive ("投诉" important sensitive #t) ("315" urgent risk #t))
   (risk (agent-timeout 20 important #t) (long-call 900 hint #t))
   (slot (service "phone" regex "(1[3-9][0-9]{9})" #t))
-  (guide (kb-feedback-weight-milli 100)))
+  (guide (kb-feedback-weight-milli 100))
+  (escalation-rules
+    (rule high-risk-combo
+      (when (and (contains "投诉")
+                 (>= hits 2)
+                 (contains-any ("315" "媒体曝光" "法律诉讼"))))
+      (then (escalate "urgent") (tag "高危组合") (priority 90)))))
 ```
 
-解析器（`lib/policy/sexpr.aura`）不调用 `eval`，只接受 `policy-set` 下的 `version/sensitive/risk/slot/guide`；符号/数字/布尔/带引号字符串之外的原子、未加引号的词和任何 `eval`/`mutate` 形式都会 400。接口（admin/supervisor）：
+解析器（`lib/policy/sexpr.aura`）不调用 `eval`，只接受 `policy-set` 下的 `version/sensitive/risk/slot/guide/escalation-rules`；符号/数字/布尔/带引号字符串之外的原子、未加引号的词和任何 `eval`/`mutate` 形式都会 400。
+
+`escalation-rules` 是组合条件活规则：谓词只允许 `and/or/not/=/!=/>=/<=/>/</contains/contains-any/in`，字段只允许 `text/segment/hits/urgent-hits/text-length/speaker`，动作只允许 `escalate/tag/priority`；单条规则最多 8 层嵌套、96 个节点、8 个动作、32 条规则。非法算子、未知字段、超深嵌套和可执行形式在保存阶段直接拒绝。实时 `rules` 阶段用进程内快照求值，命中结果带规则名、动作和逐叶 `trace`（字段值/布尔结果），同时写 `policy_escalations`（FORCE RLS）供回放和审计查看。
+
+接口（admin/supervisor）：
 
 - `GET /api/v1/policy`、`GET /api/v1/policy/versions`、`GET /api/v1/policy/versions/:version`、`GET /api/v1/policy/audit`。
 - `POST /api/v1/policy` 提交/编辑策略，生成待审版本。
-- `POST /api/v1/policy/versions/:version/replay` 影子回放：用最近 50 通合成会话在内存里分别跑旧/新快照，返回敏感词新增/消除命中、SLA/长通话触发差异、词槽字段变化和样例；只写 `policy_audit`，不写业务表。
+- `POST /api/v1/policy/versions/:version/replay` 影子回放：用最近 50 通合成会话在内存里分别跑旧/新快照，返回敏感词新增/消除命中、SLA/长通话触发差异、词槽字段变化、组合条件升级规则新增/消除命中与逐叶轨迹和样例；只写 `policy_audit`，不写业务表。
 - `POST /api/v1/policy/versions/:version/apply` 热生效：把策略写回 `alert_rules`/`risk_rules`/`ticket_slots` 并原子替换进程内快照，返回实测 `latency_ms`。
-- `POST /api/v1/policy/versions/:version/rollback` 回滚到任意历史版本：复制目标 S-expr 生成新版本再热生效，不删除历史。
-- `POST /api/v1/policy/proposals/generate` 从 `llm_suggestions.feedback='edit'` 的改写文本和 `kb_miss_log` 缺口里提炼 2–6 字候选，生成待审版本（不自动生效）。
+- `POST /api/v1/policy/versions/:version/rollback` 回滚到任意历史版本：复制目标 S-expr 生成新版本再热生效，不删除历史；一次事务内写版本并恢复规则，实测 `latency_ms` 稳定在 100 ms 内。
+- `POST /api/v1/policy/proposals/generate` 从 `llm_suggestions.feedback='edit'` 的改写文本和 `kb_miss_log` 缺口里提炼 2–6 字候选，生成待审版本（不自动生效）；同时生成一条 `auto-combo-*` 组合条件升级候选，影子回放确认后再生效。
 
 匹配路径读同一份快照：`intake:hits` 用快照敏感词，`risk:rule-map` 用快照风险规则，`ticket/slot_rule` 用快照词槽覆盖。旧接口（`/api/v1/rules`、`/api/v1/risk/rules`、工单词槽保存）仍可用，写入后会同步生成一个 `api-sync` 版本，避免两套来源漂移。
 
@@ -227,7 +237,7 @@ AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=... s
 PGUSER=cs_app PGPASSWORD=... PGDATABASE=cs_rls scripts/check-rls.sh
 ```
 
-`check-policy.sh` 覆盖非法/可执行形式拒绝、自动提案、影子回放差异、热生效命中、回滚后不再命中、版本历史与审计；`check-rls.sh` 覆盖 `policy_versions`/`policy_audit` 的跨租户隔离。
+`check-policy.sh` 覆盖非法/可执行形式拒绝、自动提案、影子回放差异（含组合条件升级命中轨迹）、热生效命中、回滚后不再命中、版本历史与审计；`check-rls.sh` 覆盖 `policy_versions`/`policy_audit`/`policy_escalations` 的跨租户隔离。
 
 ### 渐进式实时辅助管线
 
