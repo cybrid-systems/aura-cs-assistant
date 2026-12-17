@@ -31,6 +31,14 @@
 (define (json-array xs)
   (if (null? xs) (vector) xs))
 
+; Parse a JSON string of row arrays into a list of lists (SQL json_agg fast path).
+(define (json-rows s)
+  (let ((v (try (json-parse s) (catch (e) (list)))))
+    (map (lambda (r) (if (vector? r) (vector->list r) r))
+         (cond ((list? v) v)
+               ((vector? v) (vector->list v))
+               (else (list))))))
+
 ; 状态码放在响应上。转写正文里的 status 仍表示 stored / duplicate。
 (define (json-out status obj)
   (hash "status" status

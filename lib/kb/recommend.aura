@@ -113,13 +113,14 @@
           "doc_id" doc
           "chunk_index" idx)))
 
-(define (vector-hits c tenant vec top-k)
+(define (vector-hits c tenant vec top-k . binary-param)
   (if (or (not (vector? vec)) (embed:blank? vec))
       (list)
-      (map vec-hit
-           (db:all c
-             "SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category, (c.embedding <=> $2) FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id WHERE c.tenant_id = $1 AND vector_dims(c.embedding) = $4 ORDER BY c.embedding <=> $2 LIMIT $3"
-             (list tenant (pg-vector-binary vec) top-k (vector-length vec))))))
+      (let ((vp (if (pair? binary-param) (car binary-param) (pg-vector-binary vec))))
+        (map vec-hit
+             (db:all c
+               "SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category, (c.embedding <=> $2) FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id WHERE c.tenant_id = $1 AND vector_dims(c.embedding) = $4 ORDER BY c.embedding <=> $2 LIMIT $3"
+               (list tenant vp top-k (vector-length vec)))))))
 
 (define (public-hit hit)
   (hash "doc_id" (hash-ref hit "doc_id" "")
@@ -135,10 +136,33 @@
 ; connection is checked out: holding a connection through ONNX inference
 ; starved the 8-slot pool under concurrent searches and made unrelated
 ; requests (sessions, rules, live pushes) time out behind them.
+(define *query-vec-cache* (hash))
+(define *vec-binary-cache* (hash))
+
 (define (kb:query-vector query)
   (if (or (not (string? query)) (null? (kb:features query)))
       #f
-      (embed:text query)))
+      (let ((hit (hash-ref *query-vec-cache* query #f)))
+        (if hit
+            hit
+            (let ((vec (embed:text query)))
+              (if (< (hash-length *query-vec-cache*) 256)
+                  (set! *query-vec-cache* (hash-set *query-vec-cache* query vec))
+                  #f)
+              vec)))))
+
+; Cache the encoded pgvector parameter for repeated identical query text.
+(define (cached-vector-param query vec)
+  (if (not (string? query))
+      (pg-vector-binary vec)
+      (let ((hit (hash-ref *vec-binary-cache* query #f)))
+        (if hit
+            hit
+            (let ((vp (pg-vector-binary vec)))
+              (if (< (hash-length *vec-binary-cache*) 256)
+                  (set! *vec-binary-cache* (hash-set *vec-binary-cache* query vp))
+                  #f)
+              vp)))))
 
 (define (kb:rank-conn c tenant query top-k vec)
   (kb:ensure-vector! c)
@@ -154,7 +178,7 @@
              (t-load (current-time-ms))
              (bm (if (null? docs) (list) (kb:prepared-rank query prep k)))
              (t-bm25 (current-time-ms))
-             (vh (vector-hits c tenant vec k))
+             (vh (vector-hits c tenant vec k (cached-vector-param query vec)))
              (t-vec (current-time-ms))
              (fused (if (null? docs) (list) (kb:fuse bm vh k)))
              (t-fuse (current-time-ms)))

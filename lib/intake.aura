@@ -171,32 +171,37 @@
                                 "escalation_ms" (hash-ref esc "ms" 0)
                                 "risk_events" events)))))))))))))
 
+; Issue #82: 8 SELECT 的逐行文本解码太慢。PostgreSQL 先聚合为一个 JSON text 列，
+; Aura 只解码 1 个字符串并用原生 json-parse 还原数组，仍保持 1 个脚本 RTT。
+(define (intake:live-sql tenant call after-seg after-alert)
+  (let ((t (db:sql-quote tenant))
+        (k (db:sql-quote call))
+        (after-seg-n (number->string (as-int after-seg)))
+        (after-alert-n (number->string (as-int after-alert))))
+    (string-append
+     "SELECT "
+     "COALESCE((SELECT json_agg(json_build_array(state, started_at_ms, ended_at_ms)) FROM call_sessions WHERE tenant_id = " t " AND call_id = " k "), '[]')::text, "
+     "COALESCE((SELECT json_agg(json_build_array(segment_index, speaker, body, start_ms, end_ms, is_final) ORDER BY segment_index) FROM transcript_segments WHERE tenant_id = " t " AND call_id = " k " AND segment_index > " after-seg-n "), '[]')::text, "
+     "COALESCE((SELECT json_agg(json_build_array(id, segment_index, anchor_index, word, level, speaker, at_ms) ORDER BY id) FROM alerts WHERE tenant_id = " t " AND call_id = " k " AND id > " after-alert-n "), '[]')::text, "
+     "COALESCE((SELECT json_agg(json_build_array(state, template_key, engine, updated_at_ms, confirmed_at_ms)) FROM ticket_drafts WHERE tenant_id = " t " AND call_id = " k "), '[]')::text, "
+     "COALESCE((SELECT json_agg(json_build_array(field_key, value, source, confidence, low_confidence, anchor_index, auto_value) ORDER BY field_key) FROM ticket_draft_fields WHERE tenant_id = " t " AND call_id = " k "), '[]')::text, "
+     "COALESCE((SELECT json_agg(json_build_array(id, segment_index, rule_name, level, priority, tags, trace::text, created_at_ms) ORDER BY id DESC) FROM (SELECT id, segment_index, rule_name, level, priority, tags, trace, created_at_ms FROM policy_escalations WHERE tenant_id = " t " AND call_id = " k " ORDER BY id DESC LIMIT 20) esc), '[]')::text, "
+     "COALESCE((SELECT json_agg(json_build_array(r.id, r.doc_id, r.chunk_index, r.title, r.snippet, r.source, r.bm25_score, r.vec_score, r.score, r.segment_index, f.action) ORDER BY r.score DESC, r.id) FROM kb_recommendations r LEFT JOIN kb_feedback f ON f.tenant_id = r.tenant_id AND f.rec_id = r.id WHERE r.tenant_id = " t " AND r.call_id = " k "), '[]')::text, "
+     "COALESCE((SELECT json_agg(json_build_array(q.id, q.segment_index, q.source, q.model, q.body, q.created_at_ms, q.feedback, q.kb_refs::text, q.final_text) ORDER BY q.id DESC) FROM (SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs, final_text FROM llm_suggestions WHERE tenant_id = " t " AND call_id = " k " ORDER BY id DESC LIMIT 5) q), '[]')::text")))
+
 (define (intake:live pool tenant call after-seg after-alert)
-  (let* ((t (db:sql-quote tenant))
-         (k (db:sql-quote call))
-         (after-seg-n (number->string (as-int after-seg)))
-         (after-alert-n (number->string (as-int after-alert)))
-         (sqls
-          (list
-           (string-append "SELECT state, started_at_ms, ended_at_ms FROM call_sessions WHERE tenant_id = " t " AND call_id = " k)
-           (string-append "SELECT segment_index, speaker, body, start_ms, end_ms, is_final FROM transcript_segments WHERE tenant_id = " t " AND call_id = " k " AND segment_index > " after-seg-n " ORDER BY segment_index")
-           (string-append "SELECT id, segment_index, anchor_index, word, level, speaker, at_ms FROM alerts WHERE tenant_id = " t " AND call_id = " k " AND id > " after-alert-n " ORDER BY id")
-           (string-append "SELECT state, template_key, engine, updated_at_ms, confirmed_at_ms FROM ticket_drafts WHERE tenant_id = " t " AND call_id = " k)
-           (string-append "SELECT field_key, value, source, confidence, low_confidence, anchor_index, auto_value FROM ticket_draft_fields WHERE tenant_id = " t " AND call_id = " k)
-           (string-append "SELECT id, segment_index, rule_name, level, priority, tags, trace, created_at_ms FROM policy_escalations WHERE tenant_id = " t " AND call_id = " k " ORDER BY id DESC LIMIT 20")
-           (string-append "SELECT r.id, r.doc_id, r.chunk_index, r.title, r.snippet, r.source, r.bm25_score, r.vec_score, r.score, r.segment_index, f.action FROM kb_recommendations r LEFT JOIN kb_feedback f ON f.tenant_id = r.tenant_id AND f.rec_id = r.id WHERE r.tenant_id = " t " AND r.call_id = " k " ORDER BY r.score DESC, r.id")
-           (string-append "SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs::text, final_text FROM llm_suggestions WHERE tenant_id = " t " AND call_id = " k " ORDER BY id DESC LIMIT 5")))
-         (rs (db:tenant-script-results pool tenant sqls)))
-    (if (< (length rs) 8)
+  (let* ((rs (db:tenant-script-rows pool tenant (intake:live-sql tenant call after-seg after-alert))))
+    (if (or (null? rs) (< (length (car rs)) 8))
         (error "intake:live: snapshot script returned fewer results")
-        (let* ((sess-rows (list-ref rs 0))
-               (segs (list-ref rs 1))
-               (als (list-ref rs 2))
-               (header-rows (list-ref rs 3))
-               (field-rows (list-ref rs 4))
-               (esc-rows (list-ref rs 5))
-               (rec-rows (list-ref rs 6))
-               (sug-rows (list-ref rs 7)))
+        (let* ((r (car rs))
+               (sess-rows (json-rows (list-ref r 0)))
+               (segs (json-rows (list-ref r 1)))
+               (als (json-rows (list-ref r 2)))
+               (header-rows (json-rows (list-ref r 3)))
+               (field-rows (json-rows (list-ref r 4)))
+               (esc-rows (json-rows (list-ref r 5)))
+               (rec-rows (json-rows (list-ref r 6)))
+               (sug-rows (json-rows (list-ref r 7))))
           (if (null? sess-rows)
               #f
               (let* ((sess (car sess-rows))

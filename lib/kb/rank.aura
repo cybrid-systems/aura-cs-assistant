@@ -117,6 +117,20 @@
             (add-df! df (list-ref (car ps) 3))
             (loop (cdr ps) (+ n 1) (+ sum (list-ref (car ps) 2))))))))
 
+; Issue #82: compute norm once per document and idf once per query term instead
+; of inside every nested term loop.
+(define (bm25-fast terms counts dl avgdl n-docs idfs k1-norm)
+  (let ((norm (+ k1-norm (* kb:bm25-k1 kb:bm25-b (/ dl (if (> avgdl 0) avgdl 1.0))))))
+    (let loop ((ts terms) (score 0.0))
+      (if (null? ts)
+          score
+          (let ((tf (hash-ref counts (car ts) 0)))
+            (if (<= tf 0)
+                (loop (cdr ts) score)
+                (let ((idf (hash-ref idfs (car ts) 0.0)))
+                  (loop (cdr ts)
+                        (+ score (* idf (/ (* tf (+ kb:bm25-k1 1.0)) (+ tf norm))))))))))))
+
 (define (kb:prepared-rank query prep top-k)
   (let* ((terms (unique-terms (kb:features (if (string? query) query ""))))
          (prepared (car prep))
@@ -125,17 +139,27 @@
          (avg (list-ref prep 3)))
     (if (or (null? terms) (null? prepared))
         (list)
-        (take-k
-          (sort-hits
-            (let collect ((rs prepared) (acc (list)))
-              (if (null? rs)
-                  acc
-                  (let* ((row (car rs))
-                         (doc (car row))
-                         (score (bm25-one terms (list-ref row 1) (list-ref row 2) avg n df)))
-                    (collect (cdr rs)
-                             (if (> score 0) (cons (bm25-hit doc score) acc) acc))))))
-          top-k))))
+        (let ((idfs (let ((h (hash)))
+                      (let loop ((ts terms))
+                        (if (null? ts)
+                            h
+                            (let ((dfi (hash-ref df (car ts) 0)))
+                              (hash-set! h (car ts)
+                                         (log (+ 1.0 (/ (+ (- n dfi) 0.5) (+ dfi 0.5)))))
+                              (loop (cdr ts)))))))
+              (k1-norm (* kb:bm25-k1 (- 1.0 kb:bm25-b))))
+          (take-k
+            (sort-hits
+              (let collect ((rs prepared) (acc (list)))
+                (if (null? rs)
+                    acc
+                    (let* ((row (car rs))
+                           (doc (car row))
+                           (score (bm25-fast terms (list-ref row 1) (list-ref row 2)
+                                             avg n idfs k1-norm)))
+                      (collect (cdr rs)
+                               (if (> score 0) (cons (bm25-hit doc score) acc) acc))))))
+            top-k)))))
 
 (define (kb:bm25-rank query docs top-k)
   (kb:prepared-rank query (kb:prepare-docs docs) top-k))

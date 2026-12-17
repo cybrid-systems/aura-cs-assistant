@@ -320,9 +320,11 @@
                (t (db:sql-quote tenant))
                (k (db:sql-quote call))
                (sql (string-append
-                     "SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs::text, final_text FROM llm_suggestions WHERE tenant_id = "
-                     t " AND call_id = " k " ORDER BY id DESC LIMIT 5"))
-               (rows (try (db:tenant-script-rows *pool* tenant sql) (catch (e) (list)))))
+                     "SELECT COALESCE((SELECT json_agg(json_build_array(q.id, q.segment_index, q.source, q.model, q.body, q.created_at_ms, q.feedback, q.kb_refs::text, q.final_text) ORDER BY q.id DESC) FROM (SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs, final_text FROM llm_suggestions WHERE tenant_id = "
+                     t " AND call_id = " k " ORDER BY id DESC LIMIT 5) q), '[]')::text"))
+               (rows (try (let* ((rs (db:tenant-script-rows *pool* tenant sql)))
+                            (if (null? rs) (list) (json-rows (car (car rs)))))
+                          (catch (e) (list)))))
           (json-out 200
             (hash "suggestions"
                   (json-array (llm:list-call-from-rows rows))))))))

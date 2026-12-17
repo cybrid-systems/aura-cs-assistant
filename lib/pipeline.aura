@@ -409,7 +409,7 @@
   (set! *notes-fiber* (fiber:spawn pipeline:notes-worker))
   (set! *kb-fibers*
         (let loop ((i 0) (acc (list)))
-          (if (>= i (env-num "CS_PIPELINE_KB_WORKERS" 6)) (reverse acc)
+          (if (>= i (env-num "CS_PIPELINE_KB_WORKERS" 4)) (reverse acc)
               (loop (+ i 1) (cons (fiber:spawn pipeline:kb-worker) acc)))))
   (set! *llm-fibers*
         (let loop ((i 0) (acc (list)))
@@ -421,7 +421,7 @@
               (loop (+ i 1) (cons (fiber:spawn pipeline:live-worker) acc)))))
   (set! *ticket-fibers*
         (let loop ((i 0) (acc (list)))
-          (if (>= i (env-num "CS_PIPELINE_TICKET_WORKERS" 2)) (reverse acc)
+          (if (>= i (env-num "CS_PIPELINE_TICKET_WORKERS" 1)) (reverse acc)
               (loop (+ i 1) (cons (fiber:spawn pipeline:ticket-worker) acc)))))
   #t)
 
@@ -432,10 +432,10 @@
                         (if (>= i n) #t
                             (begin (try (channel:send ch 'stop) (catch (e) #f))
                                    (loop (+ i 1))))))))
-    (if *kb-ch* (send-stops *kb-ch* (env-num "CS_PIPELINE_KB_WORKERS" 6)) #f)
+    (if *kb-ch* (send-stops *kb-ch* (env-num "CS_PIPELINE_KB_WORKERS" 4)) #f)
     (if *llm-ch* (send-stops *llm-ch* (env-num "CS_PIPELINE_LLM_WORKERS" 4)) #f)
     (if *live-ch* (send-stops *live-ch* (env-num "CS_PIPELINE_LIVE_WORKERS" 2)) #f)
-    (if *ticket-ch* (send-stops *ticket-ch* (env-num "CS_PIPELINE_TICKET_WORKERS" 2)) #f))
+    (if *ticket-ch* (send-stops *ticket-ch* (env-num "CS_PIPELINE_TICKET_WORKERS" 1)) #f))
   (set! *notes-on* #f)
   (if *notes-ch* (try (channel:send *notes-ch* 'stop) (catch (e) #f)) #f)
   (for-each (lambda (f) (try (fiber:join f) (catch (e) #f)))
