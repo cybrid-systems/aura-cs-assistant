@@ -494,3 +494,50 @@ sweep 0.89 s、mark 0.88 s，单次 total P50 9.1 ms / max 55.8 ms。
   （`ir-calls=30093/tw=2512`），非递归函数 `ir-calls=0/tw=39937`。
 - [#5925](https://github.com/cybrid-systems/aura/issues/5925)：补充默认 GC 下
   361 次 STW / 5.16 s、roots 2.70 s 与重复轮次 24 GB OOM 证据。
+
+## 同机 Java vs Aura 复测（2026-12-17，Aura 9f76110ae）
+
+在 aura `main` `9f76110ae`（#6019/#6021/#6022 修复：scheduler/GC 锁争用、Pair/Cell TLAB、
+bytes 缓存、webhook 路由 trie 与 intern 缓存）上，用同一脚本、同一 PostgreSQL 19 +
+pgvector、同一 512 维 ONNX 模型、mock LLM 与 6 会话 + 6 检索 + 50 路 WS 负载重跑 3 轮：
+
+```sh
+LD_LIBRARY_PATH=/tmp/ortlib PG_BIN=/tmp/pg18env/bin PGPORT=55476 \
+  PGUSER=parallels PGPASSWORD=postgres BENCH_DB=cs_bench_dev ROUNDS=3 \
+  AURA_BIN=/home/parallels/code/aura/build/aura \
+  bash scripts/bench-java-vs-aura.sh
+```
+
+### 3 轮中位数
+
+| 指标 | Java 基线 | Aura 9f76110ae | Aura/Java |
+|---|---:|---:|---:|
+| 冷启动到 `/health` 就绪 (ms) | 1,215 | 821 | Aura 快 1.48× |
+| 多进程 RSS 峰值 (KB) | 684,420 | 492,592 | Aura 0.72× |
+| 总线程峰值 | 114 | 23 | Aura 0.20× |
+| keep-alive `/health` P50 (ms) | 0.6 | 10.1 | 16.8× |
+| 会话创建 P50 (ms) | 1.0 | 64.0 | 64× |
+| 转写 HTTP P50 / P95 (ms) | 2.6 / 40.3 | 80.0 / 166.0 | 31× / 4.1× |
+| 端到端建议可见 P50 / P95 (ms) | 34.7 / 48.2 | 2,803.1 / 3,173.5 | 81× / 66× |
+| 快照 P50 (ms) | 1.2 | 168.5 | 140× |
+| 混合检索 P50 (ms) | 27.7 | 250.8 | 9.1× |
+| WS 丢失帧（50 路） | 0 | 0 | — |
+| 规则变更生效 (ms) | 2,495 | 894 | Aura 快 2.8× |
+| 规则回滚 (ms) | 2,809 | 415 | Aura 快 6.8× |
+| 规则影子回放新增命中 | n/a | 50/50 | — |
+
+3 轮 HTTP 成功率均 100%、WS lost 均 0、无错误。Aura 3 轮原始范围：
+RSS **492,344–501,548 KB**、线程 **23**、`/health` P50 **9.93–10.16 ms**、
+检索 P50 **240.8–255.4 ms**。Java 3 轮范围：RSS **680,540–695,748 KB**、
+线程 **109–116**、`/health` P50 **0.64–0.64 ms**、检索 P50 **27.7–28.1 ms**。
+
+相对 #77 同一口径中位数（`/health` 131.8 → 10.1 ms、会话 197.1 → 64.0 ms、
+转写 416.6 → 80.0 ms、检索 956.0 → 250.8 ms、快照 811.2 → 168.5 ms、
+RSS 2,049,360 → 492,592 KB、线程 117 → 23），Aura 本轮固定 HTTP/DB/解释器
+开销显著收敛，且默认 scheduler 在 50 路 WS 下稳定跑完 3 轮。能力对照仍保持：
+Aura 在冷启动、内存/线程、热规则变更与回滚上占优；Java 基线在同负载 HTTP、
+会话/转写/快照和混合检索尾延迟上仍明显更快，差距主要来自 Aura 的解释执行与
+`aura-pg` list/bytes wire 编码路径，而不是 PG 查询本身。
+
+原始数据与汇总见 `bench/java-baseline/out/`（已 gitignore）：`summary.json`、
+`summary.md`、`aura-r{1,2,3}.json`、`java-r{1,2,3}.json`、`env.json`、`rules.jsonl`。
