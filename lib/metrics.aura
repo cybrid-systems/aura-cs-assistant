@@ -46,7 +46,8 @@
         "kb_feedback_cache_hit_total" "kb_feedback_cache_miss_total"
         "kb_coalesced_total" "kb_pipeline_error_total"
         "pipeline_ticket_wait_ms_count" "pipeline_ticket_wait_ms_sum"
-        "ticket_runtime_cache_hit_total" "ticket_runtime_cache_miss_total"))
+        "ticket_runtime_cache_hit_total" "ticket_runtime_cache_miss_total"
+        "ticket_queue_dropped_total" "db_roundtrips_total" "db_ping_total"))
 
 (define *cells*
   (let loop ((ns metric-names) (h (hash)))

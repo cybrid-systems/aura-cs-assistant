@@ -1,6 +1,7 @@
-; 出站 HTTP。需要鉴权头时走 std/net 的 http-request。
-; 尾部的 'response 返回状态码、响应头和正文。传输失败是以 http-request: 开头的错误。
-(require "std/net" all:)
+; 出站 HTTP。用 std/socket 的 fiber 感知 TCP(不在 libcurl 里阻塞调度 worker),
+; 返回 {status, headers, body}。传输失败是以 http-request: 开头的错误。
+(require "std/bytes" all:)
+(require "std/socket" all:)
 (require "std/string" all:)
 (require "lib/util")
 
@@ -16,14 +17,130 @@
         ((eq? v #f) "")
         (else "")))
 
+(define (http:url-parts url)
+  (let* ((rest (if (string-prefix? url "http://")
+                   (substring url 7 (string-length url))
+                   url))
+         (slash (string-index rest "/" 0))
+         (authority (if (>= slash 0) (substring rest 0 slash) rest))
+         (path (if (>= slash 0) (substring rest slash (string-length rest)) "/"))
+         (colon (string-index authority ":" 0))
+         (host (if (>= colon 0) (substring authority 0 colon) authority))
+         (port (if (>= colon 0)
+                   (as-int (string->number (substring authority (+ colon 1)
+                                                      (string-length authority))))
+                   80)))
+    (list host port (if (string=? path "") "/" path))))
+
+(define (http:find-header-end b)
+  (let ((n (bytes-length b)))
+    (let loop ((i 0))
+      (if (> (+ i 4) n)
+          -1
+          (if (and (= (bytes-ref b i) 13) (= (bytes-ref b (+ i 1)) 10)
+                   (= (bytes-ref b (+ i 2)) 13) (= (bytes-ref b (+ i 3)) 10))
+              i
+              (loop (+ i 1)))))))
+
+(define (http:parse-head head)
+  (let* ((lines (string-split head "\r\n"))
+         (status-line (if (pair? lines) (car lines) ""))
+         (parts (string-split status-line " "))
+         (status (if (and (>= (length parts) 2)
+                          (number? (string->number (list-ref parts 1))))
+                     (as-int (string->number (list-ref parts 1)))
+                     0))
+         (headers (hash)))
+    (let loop ((ls (if (pair? lines) (cdr lines) (list))))
+      (if (null? ls)
+          (list status headers)
+          (let* ((line (car ls))
+                 (colon (string-index line ":" 0)))
+            (if (> colon 0)
+                (let ((k (string-downcase (string-trim (substring line 0 colon))))
+                      (v (string-trim (substring line (+ colon 1) (string-length line)))))
+                  (hash-set! headers k v)
+                  (loop (cdr ls)))
+                (loop (cdr ls))))))))
+
+(define (http:response-from buf he end)
+  (let* ((head (bytes->string (bytes-slice buf 0 he)))
+         (parsed (http:parse-head head))
+         (status (car parsed))
+         (headers (cadr parsed))
+         (body (bytes->string (bytes-slice buf (+ he 4) end))))
+    (if (= status 0)
+        "http-request: bad response"
+        (hash "status" status "headers" headers "body" body))))
+
+(define (http:read-response sock deadline)
+  (let loop ((buf (make-bytes 0)))
+    (let ((now (monotonic-ms)))
+      (if (>= now deadline)
+          "http-request: timeout"
+          (let ((got (try (tcp-recv-bytes-timeout sock 65536
+                                                  (max 1 (min 200 (- deadline now))))
+                          (catch (e) #f))))
+            (cond
+              ((bytes? got)
+               (let* ((next (bytes-append buf got))
+                      (he (http:find-header-end next)))
+                 (if (< he 0)
+                     (loop next)
+                     (let* ((head (bytes->string (bytes-slice next 0 he)))
+                            (parsed (http:parse-head head))
+                            (cl (hash-ref (cadr parsed) "content-length" #f))
+                            (need (if (and (string? cl)
+                                           (number? (string->number cl)))
+                                      (+ he 4 (as-int (string->number cl)))
+                                      -1)))
+                       (if (and (> need 0) (>= (bytes-length next) need))
+                           (http:response-from next he need)
+                           (loop next))))))
+              ((or (null? got) (eq? got #f))
+               (let ((he (http:find-header-end buf)))
+                 (if (>= he 0)
+                     (http:response-from buf he (bytes-length buf))
+                     (if (> (bytes-length buf) 0)
+                         "http-request: bad response"
+                         "http-request: truncated"))))
+              ((eq? got 'timeout) (loop buf))
+              (else (loop buf))))))))
+
 (define (http:request method url body headers timeout-sec)
-  (let ((sec (if (and (number? timeout-sec) (>= timeout-sec 1)) (as-int timeout-sec) 30)))
-    (try (http-request method url
-                       (if (string? body) body "")
-                       (if (hash? headers) headers (hash))
-                       sec
-                       'response)
-         (catch (e) (if (string? e) (string-append "http-request: " e) "http-request: failed")))))
+  (let* ((sec (if (and (number? timeout-sec) (>= timeout-sec 1)) (as-int timeout-sec) 30))
+         (parts (http:url-parts url))
+         (host (car parts))
+         (port (cadr parts))
+         (path (caddr parts))
+         (body (if (string? body) body ""))
+         (hdrs (if (hash? headers) (hash-copy headers) (hash)))
+         (deadline (+ (monotonic-ms) (* sec 1000))))
+    (if (not (hash-has-key? hdrs "Host"))
+        (hash-set! hdrs "Host" (if (= port 80) host (string-append host ":" (number->string port))))
+        #f)
+    (hash-set! hdrs "Connection" "close")
+    (hash-set! hdrs "Content-Length" (number->string (bytes-length (string->bytes body))))
+    (let ((header-text
+           (let loop ((ks (hash-keys hdrs)) (acc ""))
+             (if (null? ks)
+                 acc
+                 (let ((v (hash-ref hdrs (car ks) "")))
+                   (loop (cdr ks)
+                         (string-append acc (car ks) ": " (if (string? v) v "") "\r\n")))))))
+      (let ((sock (try (tcp-connect host port) (catch (e) #f))))
+        (if (not (number? sock))
+            "http-request: connect failed"
+            (let ((r (try
+                      (begin
+                        (tcp-send sock
+                                  (string-append (string-upcase method) " " path " HTTP/1.1\r\n"
+                                                 header-text "\r\n" body))
+                        (http:read-response sock deadline))
+                      (catch (e)
+                        (if (string? e) (string-append "http-request: " e) "http-request: failed")))))
+              (try (tcp-close sock) (catch (e) #f))
+              r))))))
 
 (define (http:status raw)
   (cond ((and (hash? raw) (number? (hash-ref raw "status" #f)))

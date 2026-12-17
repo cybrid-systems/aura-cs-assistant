@@ -19,6 +19,9 @@
 (define *live-ch* #f)
 (define *live-depth* (atomic:counter 0))
 (define *live-fibers* (list))
+(define *ticket-ch* #f)
+(define *ticket-depth* (atomic:counter 0))
+(define *ticket-fibers* (list))
 (define *versions* (hash))
 (define *versions-lock* (atomic:counter 0))
 ; KB 合并：同一 call 只保留最新 final；队列里只放一个唤醒任务。
@@ -116,10 +119,10 @@
                  #f))
       #f))
 
-(define (pipeline:push-live! tenant call stage)
+(define (pipeline:push-live! tenant call stage . delta)
   (pipeline:enqueue! *live-ch* *live-depth*
                      (env-num "CS_PIPELINE_LIVE_QUEUE" 4096)
-                     (list tenant call stage)
+                     (list tenant call stage (if (pair? delta) (car delta) #f))
                      "live_queue_dropped_total"))
 
 (define (pipeline:live-worker)
@@ -132,7 +135,9 @@
               (begin
                 (atomic:add! *live-depth* -1)
                 (try (db:with-tenant (car task)
-                       (lambda () (live:push! *pipeline-pool* (car task) (cadr task) (list-ref task 2))))
+                       (lambda () (live:push! *pipeline-pool* (car task) (cadr task)
+                                               (list-ref task 2)
+                                               (if (>= (length task) 4) (list-ref task 3) #f))))
                      (catch (e) #f))
                 (loop)))))))
 
@@ -167,13 +172,40 @@
 (define (pipeline:refresh-ticket! tenant call)
   (db:with-tenant-fixed *pipeline-pool* tenant
     (lambda (c)
-      (db:transaction c (lambda () (ticket:refresh! c tenant call))))))
+      (db:transaction c
+        (lambda ()
+          (ticket:refresh! c tenant call)
+          (ticket:present c tenant call))))))
 
 (define (pipeline:enqueue-ticket! pool tenant call rules-ms)
-  (pipeline:enqueue! *kb-ch* *kb-depth*
-                     (env-num "CS_PIPELINE_KB_QUEUE" 1024)
-                     (list tenant call 0 "" 0 rules-ms "" (as-int (current-time-ms)))
-                     "kb_queue_dropped_total"))
+  (pipeline:enqueue! *ticket-ch* *ticket-depth*
+                     (env-num "CS_PIPELINE_TICKET_QUEUE" 1024)
+                     (list tenant call (as-int (current-time-ms)))
+                     "ticket_queue_dropped_total"))
+
+(define (pipeline:ticket-worker)
+  (let loop ()
+    (if (not *pipeline-on*)
+        #f
+        (let ((task (try (channel:recv *ticket-ch*) (catch (e) 'stop))))
+          (if (or (not *pipeline-on*) (eq? task 'stop) (not (list? task)))
+              #f
+              (begin
+                (atomic:add! *ticket-depth* -1)
+                (let* ((tenant (car task)) (call (cadr task))
+                       (enq (if (>= (length task) 3) (list-ref task 2) 0))
+                       (t0 (current-time-ms)))
+                  (if (> enq 0)
+                      (metrics:observe! "pipeline_ticket_wait_ms" (- t0 enq))
+                      #f)
+                  (let* ((tt (current-time-ms))
+                         (ticket (try (pipeline:refresh-ticket! tenant call) (catch (e) #f))))
+                    (metrics:observe! "pipeline_ticket_ms" (- (current-time-ms) tt))
+                    (if (hash? ticket)
+                        (try (live:push! *pipeline-pool* tenant call #f (hash "ticket" ticket))
+                             (catch (e) #f))
+                        #f)))
+                (loop)))))))
 
 (define (pipeline:kb-run-item! item)
   (let* ((tenant (hash-ref item "tenant")) (call (hash-ref item "call"))
@@ -190,9 +222,9 @@
                #t)
         (begin
           (let* ((tk (current-time-ms))
-                 (hits (try (kb:on-customer-final! *pipeline-pool* tenant call seg text
-                                                   (lambda () (pipeline:current? call version)))
-                            (catch (e) #f))))
+ (hits (try (kb:on-customer-final! *pipeline-pool* tenant call seg text
+ (lambda () (pipeline:current? call version)))
+ (catch (e) #f))))
             (metrics:observe! "pipeline_kb_search_ms" (- (current-time-ms) tk))
             (if (or (eq? hits 'stale) (not (pipeline:current? call version)))
                 (begin (metrics:inc! "kb_stale_dropped_total")
@@ -202,16 +234,14 @@
                        (stage (pipeline:stage "kb" seg version rules-ms kb-ms 0)))
                   (metrics:observe! "pipeline_kb_ms" kb-ms)
                   (pipeline:note! tag "kb" seg kb-ms)
-                  (live:push! *pipeline-pool* tenant call stage)
+                  (live:push! *pipeline-pool* tenant call stage
+                              (hash "recommendations" (if (list? hits) hits (list))))
                   ; 没有 Key 时 llm:suggest-data! 会写本地模板兜底，
                   ; 慢路径仍要进入队列，坐席端才能看到降级建议。
                   (pipeline:enqueue-llm! *pipeline-pool* tenant call seg text version
                                          (if (pair? hits) hits (list)) rules-ms kb-ms tag)
-                  ; 工单刷新放在建议入队之后：建议可见不等待工单，工单仍会在本任务内刷新并推送。
-                  (let ((tt (current-time-ms)))
-                    (try (pipeline:refresh-ticket! tenant call) (catch (e) #f))
-                    (metrics:observe! "pipeline_ticket_ms" (- (current-time-ms) tt))
-                    (live:push! *pipeline-pool* tenant call))
+                  ; 工单刷新独立 worker，不再占用 KB worker 的队列时延。
+                  (pipeline:enqueue-ticket! *pipeline-pool* tenant call rules-ms)
                   #t)))))))
 
 (define (kb-clear-call! call)
@@ -346,8 +376,9 @@
                                 (metrics:observe! "pipeline_llm_ms" llm-ms)
                                 (pipeline:note! tag "llm" seg llm-ms)
                                 (live:push! *pipeline-pool* tenant call
-                                            (pipeline:stage "llm" seg version rules-ms kb-ms llm-ms))))))))
-                (loop)))))))
+                                            (pipeline:stage "llm" seg version rules-ms kb-ms llm-ms)
+                                            (hash "suggestions" (list sug))))))))
+                (loop))))))))
 
 (define (pipeline:forget-call! call)
   (if (not *kb-map-lock*)
@@ -372,12 +403,13 @@
   (set! *kb-ch* (channel:create (as-int (env-num "CS_PIPELINE_KB_QUEUE" 1024))))
   (set! *llm-ch* (channel:create (as-int (env-num "CS_PIPELINE_LLM_QUEUE" 1024))))
   (set! *live-ch* (channel:create (as-int (env-num "CS_PIPELINE_LIVE_QUEUE" 4096))))
+  (set! *ticket-ch* (channel:create (as-int (env-num "CS_PIPELINE_TICKET_QUEUE" 1024))))
   (set! *notes-ch* (channel:create 1024))
   (set! *notes-on* #t)
   (set! *notes-fiber* (fiber:spawn pipeline:notes-worker))
   (set! *kb-fibers*
         (let loop ((i 0) (acc (list)))
-          (if (>= i (env-num "CS_PIPELINE_KB_WORKERS" 2)) (reverse acc)
+          (if (>= i (env-num "CS_PIPELINE_KB_WORKERS" 6)) (reverse acc)
               (loop (+ i 1) (cons (fiber:spawn pipeline:kb-worker) acc)))))
   (set! *llm-fibers*
         (let loop ((i 0) (acc (list)))
@@ -387,6 +419,10 @@
         (let loop ((i 0) (acc (list)))
           (if (>= i (env-num "CS_PIPELINE_LIVE_WORKERS" 2)) (reverse acc)
               (loop (+ i 1) (cons (fiber:spawn pipeline:live-worker) acc)))))
+  (set! *ticket-fibers*
+        (let loop ((i 0) (acc (list)))
+          (if (>= i (env-num "CS_PIPELINE_TICKET_WORKERS" 2)) (reverse acc)
+              (loop (+ i 1) (cons (fiber:spawn pipeline:ticket-worker) acc)))))
   #t)
 
 (define (pipeline:stop!)
@@ -396,14 +432,15 @@
                         (if (>= i n) #t
                             (begin (try (channel:send ch 'stop) (catch (e) #f))
                                    (loop (+ i 1))))))))
-    (if *kb-ch* (send-stops *kb-ch* (env-num "CS_PIPELINE_KB_WORKERS" 2)) #f)
+    (if *kb-ch* (send-stops *kb-ch* (env-num "CS_PIPELINE_KB_WORKERS" 6)) #f)
     (if *llm-ch* (send-stops *llm-ch* (env-num "CS_PIPELINE_LLM_WORKERS" 4)) #f)
-    (if *live-ch* (send-stops *live-ch* (env-num "CS_PIPELINE_LIVE_WORKERS" 2)) #f))
+    (if *live-ch* (send-stops *live-ch* (env-num "CS_PIPELINE_LIVE_WORKERS" 2)) #f)
+    (if *ticket-ch* (send-stops *ticket-ch* (env-num "CS_PIPELINE_TICKET_WORKERS" 2)) #f))
   (set! *notes-on* #f)
   (if *notes-ch* (try (channel:send *notes-ch* 'stop) (catch (e) #f)) #f)
   (for-each (lambda (f) (try (fiber:join f) (catch (e) #f)))
-            (append *kb-fibers* *llm-fibers* *live-fibers*
+            (append *kb-fibers* *llm-fibers* *live-fibers* *ticket-fibers*
                     (if *notes-fiber* (list *notes-fiber*) (list))))
-  (set! *kb-fibers* (list)) (set! *llm-fibers* (list)) (set! *live-fibers* (list))
+  (set! *kb-fibers* (list)) (set! *llm-fibers* (list)) (set! *live-fibers* (list)) (set! *ticket-fibers* (list))
   (set! *notes-fiber* #f)
   #t)

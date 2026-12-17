@@ -6,7 +6,7 @@ out = "out"
 # 运行模式：aura run --preset prod --grant mutate:rebind,network,ffi
 # Aura 用包含 a76213c 的 main（#5904：prod 接受 ffi）：
 # rebind 工作区、ws:adopt!、http-request 的 'response。
-# aura-pg、aura-onnx 固定到 main 的 git 提交。aura-onnx 锁到 badf7dd，aura-pg 锁到 4232e0c。
+# aura-pg、aura-onnx 固定到 main 的 git 提交。aura-onnx 锁到 badf7dd，aura-pg 锁到 15408f1。
 [dependencies]
 aura = "nightly"
 aura-pg = { git = "https://github.com/cybrid-systems/aura-pg", version = "^0.1" }

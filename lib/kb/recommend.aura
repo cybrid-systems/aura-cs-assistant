@@ -182,20 +182,82 @@
     (if (null? hits) (metrics:inc! "kb_empty_total") #f)
     hits))
 
-(define (insert-hit! c tenant call seg hit)
-  (db:exec c
-    "INSERT INTO kb_recommendations (tenant_id, call_id, doc_id, chunk_index, title, snippet, source, bm25_score, vec_score, score, segment_index, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (tenant_id, call_id, doc_id, chunk_index) DO NOTHING"
-    (list tenant call
-          (hash-ref hit "doc_id")
-          (hash-ref hit "chunk_index")
-          (hash-ref hit "title")
-          (hash-ref hit "snippet")
-          (hash-ref hit "source")
-          (hash-ref hit "bm25_score")
-          (hash-ref hit "vec_score")
-          (hash-ref hit "score")
-          seg
-          (as-int (current-time-ms)))))
+(define (kb-rec-key doc idx)
+  (string-append doc "#" (number->string (as-int idx))))
+
+; Issue #80: batch all top-k recommendation inserts into one SQL statement so
+; a final event pays one write round trip instead of 3+.
+(define (insert-hits! c tenant call seg hits)
+  (if (not (pair? hits))
+      (list)
+      (let* ((now (as-int (current-time-ms)))
+             (n (length hits))
+             (placeholders
+              (let loop ((i 0) (acc ""))
+                (if (>= i n) acc
+                    (let* ((base (* i 12))
+                           (row (let cols ((j 1) (r "("))
+                                  (if (> j 12)
+                                      (string-append r ")")
+                                      (cols (+ j 1)
+                                            (string-append r (if (= j 1) "" ",")
+                                                           "$" (number->string (+ base j))))))))
+                      (loop (+ i 1) (if (string=? acc "") row
+                                        (string-append acc "," row)))))))
+             (params
+              (let loop ((hs hits) (acc (list)))
+                (if (null? hs) acc
+                    (let ((h (car hs)))
+                      (loop (cdr hs)
+                            (append acc
+                                    (list tenant call
+                                          (hash-ref h "doc_id")
+                                          (hash-ref h "chunk_index")
+                                          (hash-ref h "title")
+                                          (hash-ref h "snippet")
+                                          (hash-ref h "source")
+                                          (hash-ref h "bm25_score")
+                                          (hash-ref h "vec_score")
+                                          (hash-ref h "score")
+                                          seg now)))))))
+             (sql (string-append
+                   "INSERT INTO kb_recommendations (tenant_id, call_id, doc_id, chunk_index, title, snippet, source, bm25_score, vec_score, score, segment_index, created_at_ms) VALUES "
+                   placeholders
+                   " ON CONFLICT (tenant_id, call_id, doc_id, chunk_index) DO UPDATE SET doc_id = EXCLUDED.doc_id RETURNING id, doc_id, chunk_index, title, snippet, source, bm25_score, vec_score, score, segment_index"))
+             (rows (db:all c sql params))
+             (by (let ((h (hash)))
+                   (let loop ((rs rows))
+                     (if (null? rs)
+                         h
+                         (let ((r (car rs)))
+                           (hash-set! h (kb-rec-key (text-or (list-ref r 1)) (list-ref r 2)) r)
+                           (loop (cdr rs))))))))
+        (map (lambda (h)
+               (let ((r (hash-ref by (kb-rec-key (hash-ref h "doc_id" "") (hash-ref h "chunk_index" 0)) #f)))
+                 (if r
+                     (hash "id" (num-or (list-ref r 0))
+                           "doc_id" (text-or (list-ref r 1))
+                           "chunk_index" (num-or (list-ref r 2))
+                           "title" (text-or (list-ref r 3))
+                           "snippet" (text-or (list-ref r 4))
+                           "source" (text-or (list-ref r 5))
+                           "bm25_score" (num-or (list-ref r 6))
+                           "vec_score" (num-or (list-ref r 7))
+                           "score" (num-or (list-ref r 8))
+                           "segment_index" (num-or (list-ref r 9))
+                           "feedback" "")
+                     (hash "id" 0
+                           "doc_id" (hash-ref h "doc_id" "")
+                           "chunk_index" (hash-ref h "chunk_index" 0)
+                           "title" (hash-ref h "title" "")
+                           "snippet" (hash-ref h "snippet" "")
+                           "source" (hash-ref h "source" "")
+                           "bm25_score" (hash-ref h "bm25_score" 0)
+                           "vec_score" (hash-ref h "vec_score" 0)
+                           "score" (hash-ref h "score" 0)
+                           "segment_index" seg
+                           "feedback" ""))))
+             hits))))
 
 (define (kb:miss-threshold)
   (/ (env-num "CS_KB_MISS_SCORE_MILLI" 35) 1000.0))
@@ -289,12 +351,7 @@
                              'stale
                              (begin
                                (kb:log-miss! c tenant call seg text hits)
-                               (let loop ((hs hits))
-                                 (if (null? hs)
-                                     hits
-                                     (begin
-                                       (insert-hit! c tenant call seg (car hs))
-                                       (loop (cdr hs))))))))))))))
+                               (insert-hits! c tenant call seg hits))))))))))
     (metrics:observe! "kb_final_embed_ms" (- t-db t-embed))
     (metrics:observe! "kb_final_db_ms" (- (current-time-ms) t-db))
     hits))
@@ -321,11 +378,14 @@
         "segment_index" (num-or (list-ref row 9))
         "feedback" (feedback-text (list-ref row 10))))
 
+(define (kb:list-call-from-rows rows)
+  (map rec-row->hash rows))
+
 (define (kb:list-call c tenant call)
-  (map rec-row->hash
-       (db:all c
-         "SELECT r.id, r.doc_id, r.chunk_index, r.title, r.snippet, r.source, r.bm25_score, r.vec_score, r.score, r.segment_index, f.action FROM kb_recommendations r LEFT JOIN kb_feedback f ON f.tenant_id = r.tenant_id AND f.rec_id = r.id WHERE r.tenant_id = $1 AND r.call_id = $2 ORDER BY r.score DESC, r.id"
-         (list tenant call))))
+  (kb:list-call-from-rows
+   (db:all c
+     "SELECT r.id, r.doc_id, r.chunk_index, r.title, r.snippet, r.source, r.bm25_score, r.vec_score, r.score, r.segment_index, f.action FROM kb_recommendations r LEFT JOIN kb_feedback f ON f.tenant_id = r.tenant_id AND f.rec_id = r.id WHERE r.tenant_id = $1 AND r.call_id = $2 ORDER BY r.score DESC, r.id"
+     (list tenant call))))
 
 (define (kb:call-exists? c tenant call)
   (string? (db:value c "SELECT state FROM call_sessions WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))

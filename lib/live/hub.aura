@@ -42,6 +42,21 @@
   (hub-unlock! *subs-lock*)
   #t)
 
+(define (hub:has-subscribers? tenant call)
+  (let ((t (string-append tenant ""))
+        (c (string-append call "")))
+    (hub-lock! *subs-lock*)
+    (let ((r (try
+              (let loop ((xs *subs*))
+                (cond ((null? xs) #f)
+                      ((and (string=? (hash-ref (car xs) "tenant") t)
+                            (string=? (hash-ref (car xs) "call") c))
+                       #t)
+                      (else (loop (cdr xs)))))
+              (catch (e) #f))))
+      (hub-unlock! *subs-lock*)
+      r)))
+
 (define (hub:send-one! s payload)
   (hub-lock! (hash-ref s "lock"))
   (let ((r (try ((hash-ref s "send") payload) (catch (e) #f))))

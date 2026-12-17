@@ -382,7 +382,16 @@
                   (hash-ref cfg "pg-port")
                   (hash-ref cfg "pg-user")
                   (hash-ref cfg "pg-database")
-                  (hash-ref cfg "pg-password")))))
+                  (hash-ref cfg "pg-password")))
+    (list (cons 'health-check 'lazy) (cons 'health-check-ms 5000))))
+
+(define (db:refresh-pool-metrics! pool)
+  (if pool
+      (let ((ms (pg-pool-metrics pool)))
+        (metrics:set! "db_roundtrips_total" (cdr (assq 'roundtrips ms)))
+        (metrics:set! "db_ping_total" (cdr (assq 'pings ms)))
+        #t)
+      #f))
 
 (define (db:close pool) (pg-pool-close pool))
 
@@ -435,12 +444,14 @@
         (metrics:observe! "db_conn_wait_ms" (- (current-time-ms) t-wait))
         (db:ensure-clean! c)
         (let ((t-txn (current-time-ms)))
-          (let ((v (db:transaction c
-                     (lambda ()
-                       (db:exec c
-                         "SELECT set_config('app.tenant_id', $1, true), set_config('app.admin', '0', true)"
-                         (list (string-append tenant "")))
-                       (proc c)))))
+          (let ((v (if (string=? (pg-status c) "T")
+                       (begin
+                         (db:exec c
+                           "SELECT set_config('app.tenant_id', $1, true), set_config('app.admin', '0', true)"
+                           (list (string-append tenant "")))
+                         (proc c))
+                       ; Issue #26: BEGIN + SET LOCAL in one simple-query round trip.
+                       (pg-transaction-context c tenant #f (lambda () (proc c))))))
             (metrics:observe! "db_txn_ms" (- (current-time-ms) t-txn))
             v))))))
 
@@ -450,12 +461,13 @@
   (pg-with-connection pool
     (lambda (c)
       (db:ensure-clean! c)
-      (db:transaction c
-        (lambda ()
-          (db:exec c
-            "SELECT set_config('app.tenant_id', '', true), set_config('app.admin', '1', true)"
-            (list))
-          (proc c))))))
+      (if (string=? (pg-status c) "T")
+          (begin
+            (db:exec c
+              "SELECT set_config('app.tenant_id', '', true), set_config('app.admin', '1', true)"
+              (list))
+            (proc c))
+          (pg-transaction-context c "" #t (lambda () (proc c)))))))
 
 (define (db:apply-context! c)
   (db:exec c
@@ -472,20 +484,63 @@
   (pg-with-connection pool
     (lambda (c)
       (db:ensure-clean! c)
-      (if (or (db:current-admin)
-              (not (string=? (string-append (db:current-tenant) "") "")))
-          (db:transaction c
-            (lambda ()
-              (db:apply-context! c)
-              (proc c)))
-          (proc c)))))
+      (let ((tenant (string-append (db:current-tenant) ""))
+            (admin (db:current-admin)))
+        (if (or admin (not (string=? tenant "")))
+            (if (string=? (pg-status c) "T")
+                (begin (db:apply-context! c) (proc c))
+                (pg-transaction-context c tenant (if admin #t #f) (lambda () (proc c))))
+            (proc c))))))
 
 (define (db:with-admin pool proc)
   (db:with-admin* (lambda () (db:with pool proc))))
 
+; Issue #26/#79: quote a value as a PostgreSQL literal for scripted read paths.
+(define (db:sql-quote v) (pg-quote-literal v))
+
+(define (db:script-body sqls)
+  (let loop ((xs sqls) (acc ""))
+    (if (null? xs)
+        acc
+        (loop (cdr xs)
+              (if (string=? acc "")
+                  (car xs)
+                  (string-append acc ";\n" (car xs)))))))
+
+; Run several read-only statements under one tenant transaction in one
+; simple-query round trip. Returns each statement's row list (only results
+; with a RowDescription; BEGIN/SET/COMMIT are skipped). Used by intake:live
+; and the suggestions endpoint so they do not pay 12/5 sequential RTTs.
+(define (db:tenant-script-results pool tenant sqls)
+  (let ((t-wait (current-time-ms)))
+    (pg-with-connection pool
+      (lambda (c)
+        (metrics:observe! "db_conn_wait_ms" (- (current-time-ms) t-wait))
+        (db:ensure-clean! c)
+        (let* ((script (string-append
+                        "BEGIN; SET LOCAL app.tenant_id = " (db:sql-quote (string-append tenant "")) "; SET LOCAL app.admin = '0'; "
+                        (db:script-body sqls) ";\nCOMMIT;"))
+               (t-txn (current-time-ms))
+               (results (try (pg-query c script)
+                             (catch (e)
+                               (try (pg-query c "ROLLBACK") (catch (e2) #f))
+                               (raise e)))))
+          (metrics:observe! "db_txn_ms" (- (current-time-ms) t-txn))
+          (let loop ((rs results) (acc (list)))
+            (if (null? rs)
+                (reverse acc)
+                (let ((r (car rs)))
+                  (if (pair? (pg-fields r))
+                      (loop (cdr rs) (cons (pg-rows r) acc))
+                      (loop (cdr rs) acc))))))))))
+
 (define (db:exec c sql params) (pg-execute c sql params))
 
 (define (db:all c sql params) (pg-rows (pg-execute c sql params)))
+
+(define (db:tenant-script-rows pool tenant sql)
+  (let ((rs (db:tenant-script-results pool tenant (list sql))))
+    (if (null? rs) (list) (car rs))))
 
 (define (db:one c sql params)
   (let ((rows (db:all c sql params)))

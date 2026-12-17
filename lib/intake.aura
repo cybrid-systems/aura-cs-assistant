@@ -75,32 +75,45 @@
                                   "at_ms" at)
                             acc))))))))
 
+(define (intake:start-row tenant call agent t0 row)
+  (hash "call_id" call
+        "agent_id" (list-ref row 0)
+        "state" (list-ref row 1)
+        "started_at_ms" (list-ref row 2)))
+
+(define (intake:start-sql tenant call agent t0)
+  (string-append
+   "INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) VALUES ("
+   (db:sql-quote tenant) ", " (db:sql-quote call) ", " (db:sql-quote agent)
+   ", 'active', " (number->string (as-int t0))
+   ") ON CONFLICT (tenant_id, call_id) DO UPDATE SET tenant_id = EXCLUDED.tenant_id RETURNING agent_id, state, started_at_ms"))
+
 (define (intake:start pool tenant call agent t0 . refresh)
   (let ((do-refresh (if (pair? refresh) (car refresh) #t)))
-  (db:with-tenant-fixed pool tenant
-    (lambda (c)
-      (let ((row (db:transaction c
-                   (lambda ()
-                     (db:exec c
-                       "INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) VALUES ($1, $2, $3, 'active', $4) ON CONFLICT (tenant_id, call_id) DO NOTHING"
-                       (list tenant call agent t0))
-                     (let ((row (db:one c
-                                  "SELECT agent_id, state, started_at_ms FROM call_sessions WHERE tenant_id = $1 AND call_id = $2"
-                                  (list tenant call))))
-                       (hash "call_id" call
-                             "agent_id" (list-ref row 0)
-                             "state" (list-ref row 1)
-                             "started_at_ms" (list-ref row 2)))))))
-        ; 工单草稿是派生数据：refresh 失败不能连同一条事务一起把会话插入回滚，
-        ; 也不该把已中止的事务留给连接池（25P02）。db:with 已按租户上下文开了
-        ; 事务，这里用 savepoint 隔离。HTTP 启动路径不在这里刷新；首个 final 由管线刷新。
-        (if do-refresh
-            (let ((tt (current-time-ms)))
-              (db:savepoint-try c "ticket_refresh"
-                                (lambda () (ticket:refresh! c tenant call)))
-              (metrics:observe! "intake_ticket_ms" (- (current-time-ms) tt)))
-            #f)
-        row)))))
+    (if (not do-refresh)
+        ; Issue #26/#79: INSERT+SELECT merged into RETURNING, and the
+        ; transaction/context/statement/commit run in one scripted RTT.
+        (let ((rows (db:tenant-script-rows pool tenant (intake:start-sql tenant call agent t0))))
+          (if (null? rows)
+              #f
+              (intake:start-row tenant call agent t0 (car rows))))
+        (db:with-tenant-fixed pool tenant
+          (lambda (c)
+            (let ((row (db:transaction c
+                         (lambda ()
+                           (let ((row (db:one c (intake:start-sql tenant call agent t0) (list))))
+                             (if row
+                                 (intake:start-row tenant call agent (if (number? t0) t0 0) row)
+                                 #f))))))
+              ; 工单草稿是派生数据：refresh 失败不能连同一条事务一起把会话插入回滚，
+              ; 也不该把已中止的事务留给连接池（25P02）。
+              (if do-refresh
+                  (let ((tt (current-time-ms)))
+                    (db:savepoint-try c "ticket_refresh"
+                                      (lambda () (ticket:refresh! c tenant call)))
+                    (metrics:observe! "intake_ticket_ms" (- (current-time-ms) tt)))
+                  #f)
+              row))))))
 
 (define (intake:end pool tenant call ended)
   (db:with-tenant-fixed pool tenant
@@ -159,34 +172,51 @@
                                 "risk_events" events)))))))))))))
 
 (define (intake:live pool tenant call after-seg after-alert)
-  (db:with-tenant-fixed pool tenant
-    (lambda (c)
-      (let ((sess (db:one c
-                    "SELECT state, started_at_ms, ended_at_ms FROM call_sessions WHERE tenant_id = $1 AND call_id = $2"
-                    (list tenant call))))
-        (if (not sess)
-            #f
-            (let ((segs (db:all c
-                          "SELECT segment_index, speaker, body, start_ms, end_ms, is_final FROM transcript_segments WHERE tenant_id = $1 AND call_id = $2 AND segment_index > $3 ORDER BY segment_index"
-                          (list tenant call after-seg)))
-                  (als (db:all c
-                         "SELECT id, segment_index, anchor_index, word, level, speaker, at_ms FROM alerts WHERE tenant_id = $1 AND call_id = $2 AND id > $3 ORDER BY id"
-                         (list tenant call after-alert)))
-                  (view (hash "call_id" call
-                              "state" (list-ref sess 0)
-                              "started_at_ms" (list-ref sess 1)
-                              "segments" (map seg->hash segs)
-                              "alerts" (map alert->hash als))))
-              (if (number? (list-ref sess 2))
-                  (hash-set! view "ended_at_ms" (list-ref sess 2))
-                  #f)
-              (let ((ticket (try (ticket:present c tenant call (list-ref sess 0))
-                                 (catch (e) #f))))
-                (if (hash? ticket) (hash-set! view "ticket" ticket) #f))
-              (hash-set! view "escalations" (json-array (policy:escalations-for c tenant call)))
-              (hash-set! view "recommendations" (kb:list-call c tenant call))
-              (hash-set! view "suggestions" (llm:list-call c tenant call))
-              view))))))
+  (let* ((t (db:sql-quote tenant))
+         (k (db:sql-quote call))
+         (after-seg-n (number->string (as-int after-seg)))
+         (after-alert-n (number->string (as-int after-alert)))
+         (sqls
+          (list
+           (string-append "SELECT state, started_at_ms, ended_at_ms FROM call_sessions WHERE tenant_id = " t " AND call_id = " k)
+           (string-append "SELECT segment_index, speaker, body, start_ms, end_ms, is_final FROM transcript_segments WHERE tenant_id = " t " AND call_id = " k " AND segment_index > " after-seg-n " ORDER BY segment_index")
+           (string-append "SELECT id, segment_index, anchor_index, word, level, speaker, at_ms FROM alerts WHERE tenant_id = " t " AND call_id = " k " AND id > " after-alert-n " ORDER BY id")
+           (string-append "SELECT state, template_key, engine, updated_at_ms, confirmed_at_ms FROM ticket_drafts WHERE tenant_id = " t " AND call_id = " k)
+           (string-append "SELECT field_key, value, source, confidence, low_confidence, anchor_index, auto_value FROM ticket_draft_fields WHERE tenant_id = " t " AND call_id = " k)
+           (string-append "SELECT id, segment_index, rule_name, level, priority, tags, trace, created_at_ms FROM policy_escalations WHERE tenant_id = " t " AND call_id = " k " ORDER BY id DESC LIMIT 20")
+           (string-append "SELECT r.id, r.doc_id, r.chunk_index, r.title, r.snippet, r.source, r.bm25_score, r.vec_score, r.score, r.segment_index, f.action FROM kb_recommendations r LEFT JOIN kb_feedback f ON f.tenant_id = r.tenant_id AND f.rec_id = r.id WHERE r.tenant_id = " t " AND r.call_id = " k " ORDER BY r.score DESC, r.id")
+           (string-append "SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs::text, final_text FROM llm_suggestions WHERE tenant_id = " t " AND call_id = " k " ORDER BY id DESC LIMIT 5")))
+         (rs (db:tenant-script-results pool tenant sqls)))
+    (if (< (length rs) 8)
+        (error "intake:live: snapshot script returned fewer results")
+        (let* ((sess-rows (list-ref rs 0))
+               (segs (list-ref rs 1))
+               (als (list-ref rs 2))
+               (header-rows (list-ref rs 3))
+               (field-rows (list-ref rs 4))
+               (esc-rows (list-ref rs 5))
+               (rec-rows (list-ref rs 6))
+               (sug-rows (list-ref rs 7)))
+          (if (null? sess-rows)
+              #f
+              (let* ((sess (car sess-rows))
+                     (view (hash "call_id" call
+                                 "state" (list-ref sess 0)
+                                 "started_at_ms" (list-ref sess 1)
+                                 "segments" (map seg->hash segs)
+                                 "alerts" (map alert->hash als))))
+                (if (number? (list-ref sess 2))
+                    (hash-set! view "ended_at_ms" (list-ref sess 2))
+                    #f)
+                (let ((ticket (try (ticket:present-from-rows tenant call (list-ref sess 0)
+                                                              (if (null? header-rows) #f (car header-rows))
+                                                              field-rows)
+                                   (catch (e) #f))))
+                  (if (hash? ticket) (hash-set! view "ticket" ticket) #f))
+                (hash-set! view "escalations" (json-array (map policy:escalation-row->hash esc-rows)))
+                (hash-set! view "recommendations" (kb:list-call-from-rows rec-rows))
+                (hash-set! view "suggestions" (llm:list-call-from-rows sug-rows))
+                view))))))
 
 (define (sess-row->hash row)
   (hash "call_id" (list-ref row 0)

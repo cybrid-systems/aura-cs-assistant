@@ -187,7 +187,9 @@
               (t0 (jnum obj "started_at_ms")))
           (if (or (not (valid-id? call 64)) (not (valid-id? agent 64)) (not (nonneg? t0)))
               (json-out 400 (hash "error" "缺少 call_id、agent_id 或 started_at_ms"))
-              (json-out 200 (intake:start *pool* (hash-ref req "tenant") call agent t0 #f)))))))
+              (begin
+                (live:forget-call! (hash-ref req "tenant") call)
+                (json-out 200 (intake:start *pool* (hash-ref req "tenant") call agent t0 #f))))))))
 
 (define (h-end req)
   (let ((call (call-param req))
@@ -203,7 +205,8 @@
                     (if row
                         (begin
                           (pipeline:forget-call! call)
-                          (live:push-async! *pool* (hash-ref req "tenant") call)
+                          (live:push-async! *pool* (hash-ref req "tenant") call
+                                            #f (hash "state" "closed" "ended_at_ms" ended))
                           (json-out 200 row))
                         (json-out 404 (hash "error" "没有这通通话"))))))))))
 
@@ -251,7 +254,11 @@
                                      (pipeline:version! call) 0)))
                           (metrics:observe! "pipeline_rules_ms" rules-ms)
                           (metrics:observe! "pipeline_escalation_ms" (hash-ref row "escalation_ms" 0))
-                          (let ((stage (pipeline:stage "rules" seg v rules-ms 0 0)))
+                          (let* ((stage (pipeline:stage "rules" seg v rules-ms 0 0))
+                                 (seg-row (hash "segment_index" seg "speaker" speaker "text" text
+                                                "start_ms" start-ms "end_ms" end-ms "is_final" final?))
+                                 (delta (hash "segment" seg-row
+                                              "alerts" (hash-ref row "alerts" (list)))))
                             (hash-set! stage "escalations" (hash-ref row "escalations" (list)))
                             (hash-set! stage "escalation_ms" (hash-ref row "escalation_ms" 0))
                             (if (pipeline:sync-mode?)
@@ -263,9 +270,10 @@
                                             (llm-suggest-async *pool* tenant call seg text)
                                             (llm:suggest! *pool* tenant call seg text)))
                                       #f)
-                                  (live:push! *pool* tenant call stage))
+                                  (if final? (live:forget-call! tenant call) #f)
+                                  (live:push! *pool* tenant call stage delta))
                                 (begin
-                                  (pipeline:push-live! tenant call stage)
+                                  (pipeline:push-live! tenant call stage delta)
                                   (if final?
                                       (if (string=? speaker "customer")
                                           (pipeline:enqueue-kb! *pool* tenant call seg text v rules-ms)
@@ -308,12 +316,16 @@
   (let ((call (call-param req)))
     (if (not call)
         (json-out 400 (hash "error" "缺少 call_id"))
-        (let ((tenant (hash-ref req "tenant")))
+        (let* ((tenant (hash-ref req "tenant"))
+               (t (db:sql-quote tenant))
+               (k (db:sql-quote call))
+               (sql (string-append
+                     "SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs::text, final_text FROM llm_suggestions WHERE tenant_id = "
+                     t " AND call_id = " k " ORDER BY id DESC LIMIT 5"))
+               (rows (try (db:tenant-script-rows *pool* tenant sql) (catch (e) (list)))))
           (json-out 200
             (hash "suggestions"
-                  (json-array
-                    (db:with-tenant-fixed *pool* tenant
-                      (lambda (c) (llm:list-call c tenant call))))))))))
+                  (json-array (llm:list-call-from-rows rows))))))))
 
 (define (h-events req)
   (let ((call (call-param req))
@@ -432,6 +444,7 @@
     (json-out (if ok 200 503) (hash "ok" ok "checks" checks))))
 
 (define (h-metrics req)
+  (db:refresh-pool-metrics! *pool*)
   (hash "status" 200
         "body" (metrics:render)
         "headers" (hash "Content-Type" "text/plain; version=0.0.4; charset=utf-8"
