@@ -170,12 +170,7 @@
           ok))))
 
 (define (pipeline:refresh-ticket! tenant call)
-  (db:with-tenant-fixed *pipeline-pool* tenant
-    (lambda (c)
-      (db:transaction c
-        (lambda ()
-          (ticket:refresh! c tenant call)
-          (ticket:present c tenant call))))))
+  (ticket:refresh-view! *pipeline-pool* tenant call))
 
 (define (pipeline:enqueue-ticket! pool tenant call rules-ms)
   (pipeline:enqueue! *ticket-ch* *ticket-depth*
@@ -421,7 +416,7 @@
               (loop (+ i 1) (cons (fiber:spawn pipeline:live-worker) acc)))))
   (set! *ticket-fibers*
         (let loop ((i 0) (acc (list)))
-          (if (>= i (env-num "CS_PIPELINE_TICKET_WORKERS" 1)) (reverse acc)
+          (if (>= i (env-num "CS_PIPELINE_TICKET_WORKERS" 2)) (reverse acc)
               (loop (+ i 1) (cons (fiber:spawn pipeline:ticket-worker) acc)))))
   #t)
 
@@ -435,7 +430,7 @@
     (if *kb-ch* (send-stops *kb-ch* (env-num "CS_PIPELINE_KB_WORKERS" 4)) #f)
     (if *llm-ch* (send-stops *llm-ch* (env-num "CS_PIPELINE_LLM_WORKERS" 4)) #f)
     (if *live-ch* (send-stops *live-ch* (env-num "CS_PIPELINE_LIVE_WORKERS" 2)) #f)
-    (if *ticket-ch* (send-stops *ticket-ch* (env-num "CS_PIPELINE_TICKET_WORKERS" 1)) #f))
+    (if *ticket-ch* (send-stops *ticket-ch* (env-num "CS_PIPELINE_TICKET_WORKERS" 2)) #f))
   (set! *notes-on* #f)
   (if *notes-ch* (try (channel:send *notes-ch* 'stop) (catch (e) #f)) #f)
   (for-each (lambda (f) (try (fiber:join f) (catch (e) #f)))

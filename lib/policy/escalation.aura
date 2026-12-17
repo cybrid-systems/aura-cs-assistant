@@ -28,21 +28,46 @@
          (ms (- (current-time-ms) t0)))
     (hash "hits" hits "ms" ms)))
 
-(define (policy:record-hit! c tenant call seg hit)
-  (db:exec c
-    "INSERT INTO policy_escalations (tenant_id, call_id, segment_index, rule_name, level, priority, tags, trace, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (tenant_id, call_id, segment_index, rule_name) DO NOTHING"
-    (list tenant call seg
-          (hash-ref hit "rule" "")
-          (hash-ref hit "level" "")
-          (hash-ref hit "priority" 0)
-          (hash-ref hit "tag_text" "")
-          (json-encode (hash-ref hit "trace" (list)))
-          (as-int (current-time-ms)))))
+(define (policy:cols-sql base cols)
+  (let loop ((j 1) (acc ""))
+    (if (> j cols)
+        (string-append "(" acc ")")
+        (loop (+ j 1)
+              (string-append acc (if (= j 1) "" ",")
+                             "$" (number->string (+ base j)))))))
 
 (define (policy:record-escalations! c tenant call seg hits)
-  (for-each (lambda (h) (policy:record-hit! c tenant call seg h))
-            (if (list? hits) hits (list)))
-  #t)
+  (let ((hs (if (list? hits) hits (list))))
+    (if (null? hs)
+        #t
+        (let* ((n (length hs))
+               (placeholders
+                (let loop ((i 0) (acc ""))
+                  (if (>= i n)
+                      acc
+                      (loop (+ i 1)
+                            (string-append acc (if (= i 0) "" ",")
+                                           (policy:cols-sql (* i 9) 9))))))
+               (params
+                (let loop ((xs hs) (acc (list)))
+                  (if (null? xs)
+                      acc
+                      (let ((h (car xs)))
+                        (loop (cdr xs)
+                              (append acc
+                                      (list tenant call seg
+                                            (hash-ref h "rule" "")
+                                            (hash-ref h "level" "")
+                                            (hash-ref h "priority" 0)
+                                            (hash-ref h "tag_text" "")
+                                            (json-encode (hash-ref h "trace" (list)))
+                                            (as-int (current-time-ms)))))))))
+               (sql (string-append
+                     "INSERT INTO policy_escalations (tenant_id, call_id, segment_index, rule_name, level, priority, tags, trace, created_at_ms) VALUES "
+                     placeholders
+                     " ON CONFLICT (tenant_id, call_id, segment_index, rule_name) DO NOTHING")))
+          (db:exec c sql params)
+          #t))))
 
 (define (policy:escalation-row->hash r)
   (let* ((raw (list-ref r 6))

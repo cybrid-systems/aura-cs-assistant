@@ -34,6 +34,23 @@
           (ac:release! handle)
           (dedupe-hits found rows)))))
 
+; Cache the automaton per tenant/policy row set. Policy changes swap in a new
+; row list, so the cached handle is rebuilt on the next segment; old handles
+; are left for the finalizer rather than released while another fiber may
+; still be matching with them.
+(define *ac-cache* (hash))
+(define (alert:hits-rows-cached tenant rows text)
+  (if (or (null? rows) (not (string? text)) (string=? text ""))
+      (list)
+      (let* ((key (if (string? tenant) tenant (string-append tenant "")))
+             (entry (hash-ref *ac-cache* key #f)))
+        (if (and entry (equal? (car entry) rows))
+            (dedupe-hits (ac:find-all (cdr entry) text) rows)
+            (let* ((handle (ac:build (map alert:word rows)))
+                   (found (ac:find-all handle text)))
+              (set! *ac-cache* (hash-set *ac-cache* key (cons rows handle)))
+              (dedupe-hits found rows))))))
+
 (define (alert:rows-for tenant rows)
   (let loop ((rs rows) (acc (list)))
     (if (null? rs)

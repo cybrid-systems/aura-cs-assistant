@@ -25,19 +25,15 @@
 ; Issue #79: one full intake:live load per call, then apply stage/segment
 ; deltas in memory. Only loaded when the call has local subscribers.
 (define *live-views* (hash))
-(define *live-views-lock* (atomic:counter 0))
-(define (live-cache-lock! c)
-  (let loop ()
-    (if (= 0 (atomic:counter-value c))
-        (begin (atomic:add! c 1)
-               (if (= 1 (atomic:counter-value c)) #t
-                   (begin (atomic:add! c -1) (fiber:sleep 1) (loop))))
-        (begin (fiber:sleep 1) (loop)))))
-(define (live-cache-unlock! c) (atomic:add! c -1))
+(define *live-views-lock* #f)
 (define (live:with-cache-lock! thunk)
-  (live-cache-lock! *live-views-lock*)
+  (if (not *live-views-lock*)
+      (let ((ch (channel:create 1)))
+        (channel:send ch 'live)
+        (set! *live-views-lock* ch)))
+  (channel:recv *live-views-lock*)
   (let ((r (try (cons #t (thunk)) (catch (e) (cons #f e)))))
-    (live-cache-unlock! *live-views-lock*)
+    (channel:send *live-views-lock* 'live)
     (if (car r) (cdr r) (raise (cdr r)))))
 (define (live:list-of v) (if (list? v) v (list)))
 (define (live:take n xs)
@@ -128,7 +124,7 @@
                      (let ((v (hash-ref *live-views* key #f)))
                        (if v
                            (let ((next (if (hash? delta) (live:apply-delta! v delta) v)))
-                             (hash-set! *live-views* key next)
+                             (set! *live-views* (hash-set *live-views* key next))
                              next)
                            #f))))))
     (if cached
@@ -141,10 +137,10 @@
                   (let ((again (hash-ref *live-views* key #f)))
                     (if again
                         (let ((next (if (hash? delta) (live:apply-delta! again delta) again)))
-                          (hash-set! *live-views* key next)
+                          (set! *live-views* (hash-set *live-views* key next))
                           next)
                         (begin
-                          (hash-set! *live-views* key fresh)
+                          (set! *live-views* (hash-set *live-views* key fresh))
                           fresh))))))))))
 (define (live:forget-call! tenant call)
   (let ((key (string-append tenant "|" call)))
@@ -192,7 +188,7 @@
          (stage (car parts))
          (delta (cadr parts)))
     (if stage
-        (hash-set! *last-stages* (string-append tenant "|" call) stage)
+        (set! *last-stages* (hash-set *last-stages* (string-append tenant "|" call) stage))
         #f)
     (if (not (hub:has-subscribers? tenant call))
         #f
@@ -208,9 +204,13 @@
   (let ((payload (json-encode (hash "tenant" tenant
                                     "call" call
                                     "origin" *instance-id*))))
-    (db:with pool
-      (lambda (c)
-        (pg-notify c live-channel payload)))))
+    ; pg_notify needs no row-level security context; skipping the tenant
+    ; transaction turns three round trips into one.
+    (db:with-tenant ""
+      (lambda ()
+        (db:with pool
+          (lambda (c)
+            (pg-notify c live-channel payload)))))))
 
 (define (live:handle-payload! pool payload)
   (let ((h (try (json-parse payload) (catch (e) #f))))
@@ -274,8 +274,7 @@
               #f
               (begin
                 (if (pair? msg)
-                    (try (db:with-tenant (car msg)
-                           (lambda () (live:notify! pool (car msg) (cadr msg))))
+                    (try (live:notify! pool (car msg) (cadr msg))
                          (catch (e) #f))
                     #f)
                 (loop)))))))

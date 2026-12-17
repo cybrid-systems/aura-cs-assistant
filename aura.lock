@@ -22,3 +22,10 @@ source = "git+https://github.com/cybrid-systems/aura-pg"
 commit = "f772400418007fb64ece748d60ed4d577e0300cc"
 tree-hash = "sha256:9481084bcb5be6c4206ef30559ffa02f145ee8b4666c543742870c99078bdca1"
 capabilities = ["network"]
+
+[[package]]
+name = "pg-native"
+version = "0.1.0"
+source = "path+vendor/aura-pg/native"
+tree-hash = "sha256:f7480842da7d13074b3dd66eccb914a311c22953dfdafa53f827daa4443ce8c8"
+capabilities = ["ffi"]

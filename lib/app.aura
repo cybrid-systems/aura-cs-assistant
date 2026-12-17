@@ -57,6 +57,7 @@
   (try (kafka-boot:stop!) (catch (e) #f))
   (try (pipeline:stop!) (catch (e) #f))
   (try (metrics:stop!) (catch (e) #f))
+  (try (hub:stop!) (catch (e) #f))
   (try (live:stop-listener!) (catch (e) #f))
   (try (http:stop! app) (catch (e) #f))
   (try (embed:close!) (catch (e) #f))

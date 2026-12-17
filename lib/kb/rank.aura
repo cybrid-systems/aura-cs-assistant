@@ -43,6 +43,19 @@
                   (hash-set! seen term #t)
                   (loop (cdr fs) (cons term acc)))))))))
 
+(define *query-terms-cache* (hash))
+(define (kb:query-terms query)
+  (if (not (string? query))
+      (list)
+      (let ((hit (hash-ref *query-terms-cache* query 'miss)))
+        (if (not (eq? hit 'miss))
+            hit
+            (let ((ts (unique-terms (kb:features query))))
+              (if (< (hash-length *query-terms-cache*) 256)
+                  (set! *query-terms-cache* (hash-set *query-terms-cache* query ts))
+                  #f)
+              ts)))))
+
 (define (bm25-one terms counts dl avgdl n-docs df)
   (let loop ((ts terms) (score 0.0))
     (if (null? ts)
@@ -132,7 +145,7 @@
                         (+ score (* idf (/ (* tf (+ kb:bm25-k1 1.0)) (+ tf norm))))))))))))
 
 (define (kb:prepared-rank query prep top-k)
-  (let* ((terms (unique-terms (kb:features (if (string? query) query ""))))
+  (let* ((terms (kb:query-terms query))
          (prepared (car prep))
          (df (cadr prep))
          (n (list-ref prep 2))
@@ -160,6 +173,22 @@
                       (collect (cdr rs)
                                (if (> score 0) (cons (bm25-hit doc score) acc) acc))))))
             top-k)))))
+
+(define *bm25-rank-cache* (hash))
+(define (kb:prepared-rank-cached query prep top-k cache-key)
+  (if (not (string? cache-key))
+      (kb:prepared-rank query prep top-k)
+      (let* ((k (if (and (number? top-k) (> top-k 0)) (as-int top-k) 5))
+             (ck (string-append cache-key "|" (if (string? query) query "") "|"
+                                (number->string k)))
+             (hit (hash-ref *bm25-rank-cache* ck 'miss)))
+        (if (not (eq? hit 'miss))
+            hit
+            (let ((res (kb:prepared-rank query prep top-k)))
+              (if (< (hash-length *bm25-rank-cache*) 512)
+                  (set! *bm25-rank-cache* (hash-set *bm25-rank-cache* ck res))
+                  #f)
+              res)))))
 
 (define (kb:bm25-rank query docs top-k)
   (kb:prepared-rank query (kb:prepare-docs docs) top-k))

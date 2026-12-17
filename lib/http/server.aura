@@ -32,17 +32,17 @@
 (define *page* "")
 (define *ws* #f)
 (define *tokens* (list))
+(define *token-table* (hash))
 (define *http* #f)
 
+(define roles-admin (list "admin"))
+(define roles-agent-admin (list "agent" "admin"))
+(define roles-supervisor-admin (list "supervisor" "admin"))
+
 (define (token-entry token)
-  (if (not (string? token)) #f
-      (let loop ((ts *tokens*))
-        (if (null? ts)
-            #f
-            (if (and (not (string=? token ""))
-                     (string=? token (hash-ref (car ts) "token" "")))
-                (car ts)
-                (loop (cdr ts)))))))
+  (if (or (not (string? token)) (string=? token ""))
+      #f
+      (hash-ref *token-table* token #f)))
 
 (define (put-identity! req entry)
   (hash-set! req "tenant" (hash-ref entry "tenant" ""))
@@ -63,10 +63,15 @@
 (define (read-json req)
   (try
     (let ((body (hash-ref req "body" "")))
-      (if (or (not (string? body)) (string=? (string-trim body) ""))
+      (if (or (not (string? body)) (= 0 (string-length body)))
           (hash)
-          (let ((v (json-parse body)))
-            (if (hash? v) v #f))))
+          (if (or (string-prefix? body "{") (string-prefix? body "["))
+              (let ((v (json-parse body)))
+                (if (hash? v) v #f))
+              (if (string=? (string-trim body) "")
+                  (hash)
+                  (let ((v (json-parse body)))
+                    (if (hash? v) v #f))))))
     (catch (e) #f)))
 
 (define (nonneg? n) (and (number? n) (>= n 0)))
@@ -81,53 +86,54 @@
       #f
       (json-out 403 (hash "error" "forbidden"))))
 
-(define (path-of req) (string-append (hash-ref req "path" "") ""))
-(define (method-of req) (string-append (hash-ref req "method" "GET") ""))
+(define (path-of req)
+  (let ((p (hash-ref req "path" ""))) (if (string? p) p "")))
+(define (method-of req)
+  (let ((m (hash-ref req "method" "GET"))) (if (string? m) m "GET")))
 
 ; 统一的路由角色策略。返回 #f 表示任意已认证角色;否则是允许的角色列表。
 (define (route-roles req)
   (let ((m (method-of req)) (p (path-of req)))
     (cond
-      ((or (string=? p "/") (string=? p "/favicon.ico")
-           (string=? p "/api/v1/health")
-           (string=? p "/api/v1/healthz")
-           (string=? p "/api/v1/readyz")
-           (string=? p "/api/v1/metrics")) #f)
-      ((and (string=? m "POST") (string=? p "/api/v1/sessions")) (list "agent" "admin"))
+      ; Hot paths first.
+      ((or (string=? p "/api/v1/health") (string=? p "/api/v1/healthz")
+           (string=? p "/api/v1/readyz") (string=? p "/api/v1/metrics")
+           (string=? p "/") (string=? p "/favicon.ico")) #f)
+      ((and (string=? m "POST") (string=? p "/api/v1/sessions")) roles-agent-admin)
       ((and (string=? m "GET") (string-prefix? p "/api/v1/sessions/")) #f)
-      ((and (string=? m "POST") (string-suffix? p "/coach")) (list "supervisor" "admin"))
-      ((and (string=? m "POST") (string-prefix? p "/api/v1/sessions/")) (list "agent" "admin"))
-      ((and (string=? m "POST") (string=? p "/api/v1/rules")) (list "admin"))
-      ((and (string=? m "POST") (string-prefix? p "/api/v1/evo/")) (list "admin"))
-      ((string-prefix? p "/api/v1/evo/") (list "admin"))
-      ((string-prefix? p "/api/v1/policy") (list "admin" "supervisor"))
-      ((string-prefix? p "/api/v1/compare") (list "admin" "supervisor"))
-      ((and (string=? m "POST") (string=? p "/api/v1/kb/docs")) (list "admin"))
-      ((and (string=? m "POST") (string=? p "/api/v1/kb/import")) (list "admin"))
-      ((and (string=? m "GET") (or (string-prefix? p "/api/v1/feedback/")
-                                   (string=? p "/api/v1/kb/gaps"))) (list "admin"))
-      ((and (string=? m "POST") (string-suffix? p "/rollback")) (list "admin"))
-      ((and (string=? m "DELETE") (string-prefix? p "/api/v1/kb/docs/")) (list "admin"))
-      ((and (string=? m "POST") (string-contains? p "/feedback")) (list "agent" "admin"))
+      ((and (string=? m "POST") (string-suffix? p "/coach")) roles-supervisor-admin)
+      ((and (string=? m "POST") (string-prefix? p "/api/v1/sessions/")) roles-agent-admin)
       ((and (string=? m "POST") (string=? p "/api/v1/kb/search")) #f)
+      ((and (string=? m "POST") (string=? p "/api/v1/rules")) roles-admin)
+      ((and (string=? m "POST") (string-prefix? p "/api/v1/evo/")) roles-admin)
+      ((string-prefix? p "/api/v1/evo/") roles-admin)
+      ((string-prefix? p "/api/v1/policy") roles-supervisor-admin)
+      ((string-prefix? p "/api/v1/compare") roles-supervisor-admin)
+      ((and (string=? m "POST") (string=? p "/api/v1/kb/docs")) roles-admin)
+      ((and (string=? m "POST") (string=? p "/api/v1/kb/import")) roles-admin)
+      ((and (string=? m "GET") (or (string-prefix? p "/api/v1/feedback/")
+                                   (string=? p "/api/v1/kb/gaps"))) roles-admin)
+      ((and (string=? m "POST") (string-suffix? p "/rollback")) roles-admin)
+      ((and (string=? m "DELETE") (string-prefix? p "/api/v1/kb/docs/")) roles-admin)
+      ((and (string=? m "POST") (string-contains? p "/feedback")) roles-agent-admin)
       ((and (string=? m "POST") (or (string=? p "/api/v1/ticket/slots")
                                     (string=? p "/api/v1/ticket/templates")
                                     (string=? p "/api/v1/ticket/init")
-                                    (string=? p "/api/v1/ticket/init/apply"))) (list "admin"))
+                                    (string=? p "/api/v1/ticket/init/apply"))) roles-admin)
       ((and (string=? m "GET") (or (string=? p "/api/v1/ticket/config")
-                                   (string=? p "/api/v1/ticket/audit"))) (list "admin"))
-      ((and (string=? m "POST") (string-suffix? p "/escalate")) (list "supervisor" "admin"))
-      ((and (string=? m "POST") (string-prefix? p "/api/v1/tickets/")) (list "agent" "admin"))
-      ((and (string=? m "POST") (string=? p "/api/v1/risk/rules")) (list "admin"))
-      ((and (string=? m "POST") (string-prefix? p "/api/v1/risk/events/")) (list "supervisor" "admin"))
-      ((and (string=? m "POST") (string-prefix? p "/api/v1/ticket/escalations/")) (list "supervisor" "admin"))
-      ((and (string=? m "GET") (string=? p "/api/v1/ops/overview")) (list "admin"))
+                                   (string=? p "/api/v1/ticket/audit"))) roles-admin)
+      ((and (string=? m "POST") (string-suffix? p "/escalate")) roles-supervisor-admin)
+      ((and (string=? m "POST") (string-prefix? p "/api/v1/tickets/")) roles-agent-admin)
+      ((and (string=? m "POST") (string=? p "/api/v1/risk/rules")) roles-admin)
+      ((and (string=? m "POST") (string-prefix? p "/api/v1/risk/events/")) roles-supervisor-admin)
+      ((and (string=? m "POST") (string-prefix? p "/api/v1/ticket/escalations/")) roles-supervisor-admin)
+      ((and (string=? m "GET") (string=? p "/api/v1/ops/overview")) roles-admin)
       ((and (string=? m "GET") (or (string-prefix? p "/api/v1/supervisor/")
                                    (string-prefix? p "/api/v1/risk/")
                                    (string-prefix? p "/api/v1/qa/")
-                                   (string=? p "/api/v1/ticket/escalations"))) (list "supervisor" "admin"))
+                                   (string=? p "/api/v1/ticket/escalations"))) roles-supervisor-admin)
       ((string=? m "GET") #f)
-      (else (list "admin")))))
+      (else roles-admin))))
 
 (define (resp-status r)
   (if (hash? r) (if (number? (hash-ref r "status" 0)) (hash-ref r "status" 0) 0) 0))
@@ -145,8 +151,6 @@
       (lambda ()
       (metrics:observe! "http_guard_ms" (- (current-time-ms) tg0))
       (let* ((roles (route-roles req))
-             (p (path-of req))
-             (m (method-of req))
              (t0 (current-time-ms))
              (resp (if (and roles (not (member? (role-of req) roles)))
                        (json-out 403 (hash "error" "forbidden"))
@@ -300,14 +304,13 @@
   (let ((call (call-param req)))
     (if (not call)
         (json-out 400 (hash "error" "缺少 call_id"))
-        (let* ((tl (current-time-ms))
-               (view (intake:live *pool* (hash-ref req "tenant") call -1 0)))
+        (let* ((tenant (hash-ref req "tenant"))
+               (tl (current-time-ms))
+               (st (live:last-stage tenant call))
+               (body (intake:snapshot-json *pool* tenant call (if (hash? st) st #f))))
           (metrics:observe! "snapshot_live_ms" (- (current-time-ms) tl))
-          (if view
-              (begin
-                (let ((st (live:last-stage (hash-ref req "tenant") call)))
-                  (if (hash? st) (hash-set! view "last_stage" st) #f))
-                (json-out 200 (live:frame "snapshot" view)))
+          (if body
+              (json-text-out 200 body)
               (json-out 404 (hash "error" "没有这通通话")))))))
 
 ; 建议可见性轮询只需要 suggestions，不必每次构造完整快照（片断/告警/工单/
@@ -320,27 +323,29 @@
                (t (db:sql-quote tenant))
                (k (db:sql-quote call))
                (sql (string-append
-                     "SELECT COALESCE((SELECT json_agg(json_build_array(q.id, q.segment_index, q.source, q.model, q.body, q.created_at_ms, q.feedback, q.kb_refs::text, q.final_text) ORDER BY q.id DESC) FROM (SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs, final_text FROM llm_suggestions WHERE tenant_id = "
-                     t " AND call_id = " k " ORDER BY id DESC LIMIT 5) q), '[]')::text"))
-               (rows (try (let* ((rs (db:tenant-script-rows *pool* tenant sql)))
-                            (if (null? rs) (list) (json-rows (car (car rs)))))
-                          (catch (e) (list)))))
-          (json-out 200
-            (hash "suggestions"
-                  (json-array (llm:list-call-from-rows rows))))))))
+                     "SELECT json_build_object('suggestions', COALESCE((SELECT json_agg(json_build_object("
+                     "'id', q.id, 'segment_index', q.segment_index, 'source', q.source, 'model', q.model, "
+                     "'text', q.body, 'created_at_ms', q.created_at_ms, 'feedback', q.feedback, "
+                     "'refs', q.kb_refs, 'final_text', q.final_text) ORDER BY q.id DESC) "
+                     "FROM (SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs, final_text "
+                     "FROM llm_suggestions WHERE tenant_id = " t " AND call_id = " k " ORDER BY id DESC LIMIT 5) q), '[]'::json))::text"))
+               (rows (try (db:tenant-script-rows *pool* tenant sql) (catch (e) (list))))
+               (body (if (and (pair? rows) (pair? (car rows)) (string? (car (car rows))))
+                         (car (car rows))
+                         "{\"suggestions\":[]}")))
+          (json-text-out 200 body)))))
 
 (define (h-events req)
   (let ((call (call-param req))
         (tenant (string-append (hash-ref req "tenant") "")))
     (if (not call)
         (json-out 400 (hash "error" "缺少 call_id"))
-        (let ((view (intake:live *pool* tenant call -1 0)))
-          (if (not view)
+        (let ((body (intake:snapshot-json *pool* tenant call)))
+          (if (not body)
               (json-out 404 (hash "error" "没有这通通话"))
               (webhook:sse
                 (lambda (send!)
-                  (send! (json-encode (live:frame "snapshot" view))
-                         (hash "event" "snapshot")))))))))
+                  (send! body (hash "event" "snapshot")))))))))
 
 (define (shape-rows body key)
   (hash-set! body key (json-array (hash-ref body key)))
@@ -542,9 +547,9 @@
             (begin
               (let ((sub (hub:subscribe! tenant call (lambda (text) (ws:send! conn text)))))
                 (hash-set! conn "sub" sub))
-              (let* ((view (intake:live *pool* tenant call -1 0))
-                     (ok (if view
-                             (ws:send! conn (json-encode (live:frame "snapshot" view)))
+              (let* ((body (intake:snapshot-json *pool* tenant call))
+                     (ok (if body
+                             (ws:send! conn body)
                              (ws:send! conn (json-encode (hash "type" "error" "error" "没有这通通话"))))))
                 (metrics:inc! (if ok "ws_snapshot_ok_total" "ws_snapshot_fail_total"))))))))
 
@@ -577,6 +582,12 @@
 (define (http:serve pool cfg)
   (set! *pool* pool)
   (set! *tokens* (hash-ref cfg "tokens"))
+  (set! *token-table*
+    (let loop ((ts *tokens*) (h (hash)))
+      (if (null? ts)
+          h
+          (begin (hash-set! h (hash-ref (car ts) "token" "") (car ts))
+                 (loop (cdr ts) h)))))
   (let ((page (read-file "web/console.html")))
     (if (or (not (string? page)) (string=? page ""))
         (error "缺少 web/console.html")

@@ -5,6 +5,7 @@
 ; prod 授予 mutate:rebind,network,ffi，vector-set! 会被拒绝，所以向量用 list->vector 一次造出。
 (require "std/io" all:)
 (require "std/net" all:)
+(require "lib/http/client")
 (require "std/string" all:)
 (require "lib/util")
 (require "lib/kb/text")
@@ -37,8 +38,19 @@
           ((string=? (car (car rs)) name) ((cdr (car rs)) text))
           (else (loop (cdr rs))))))
 
+(define *embed-engine* (env-str "CS_EMBED_ENGINE" "local-hash"))
+(define *embed-model-path* (env-str "CS_EMBED_MODEL_PATH" ""))
+(define *embed-vocab-path* (env-str "CS_EMBED_VOCAB_PATH" ""))
+(define *embed-max-len* (env-num "CS_EMBED_MAX_LEN" 512))
+(define *embed-pooling* (env-str "CS_EMBED_POOLING" "cls"))
+(define *embed-threads-str* (env-str "CS_EMBED_THREADS" ""))
+(define *embed-threads* (env-num "CS_EMBED_THREADS" 1))
+(define *embed-http-url* (env-str "CS_EMBED_URL" ""))
+(define *embed-http-model* (env-str "CS_EMBED_MODEL" "text-embedding-3-small"))
+(define *embed-http-key* (env-str "CS_EMBED_KEY" ""))
+
 (define (embed:text text)
-  (embed:run (env-str "CS_EMBED_ENGINE" "local-hash") text))
+  (embed:run *embed-engine* text))
 
 (define (bins-list bins dim)
   (let loop ((i 0) (acc (list)))
@@ -139,20 +151,19 @@
               (embed:fit (hash-ref row "embedding" #f)))))))
 
 (define (embed:http text)
-  (let ((url (env-str "CS_EMBED_URL" ""))
-        (model (env-str "CS_EMBED_MODEL" "text-embedding-3-small"))
-        (key (env-str "CS_EMBED_KEY" "")))
+  (let ((url *embed-http-url*)
+        (model *embed-http-model*)
+        (key *embed-http-key*))
     (if (string=? url "")
         (error "http 向量化缺少 CS_EMBED_URL")
         (let ((headers (hash "Content-Type" "application/json" "Accept" "application/json")))
           (if (string=? key "")
               #f
               (hash-set! headers "Authorization" (string-append "Bearer " key)))
-          (let ((resp (http-request "POST" url
-                                    (json-encode (hash "model" model "input" (if (string? text) text "")))
-                                    headers
-                                    30
-                                    'response)))
+          (let* ((body (json-encode (hash "model" model "input" (if (string? text) text ""))))
+                 (resp (if (string-prefix? url "http://")
+                           (http:request "POST" url body headers 30)
+                           (http-request "POST" url body headers 30 'response))))
             (if (not (hash? resp))
                 (error "http 向量化没有返回响应")
                 (if (not (= (hash-ref resp "status" 0) 200))
@@ -207,14 +218,13 @@
 (define (embed:onnx-opts model vocab)
   (let ((opts (hash "model" model
                     "vocab" vocab
-                    "max_length" (env-num "CS_EMBED_MAX_LEN" 512)
-                    "pooling" (env-str "CS_EMBED_POOLING" "cls"))))
-    (let ((threads (env-str "CS_EMBED_THREADS" "")))
-      (if (string=? threads "")
-          opts
-          (begin
-            (hash-set! opts "intra_threads" (env-num "CS_EMBED_THREADS" 1))
-            opts)))))
+                    "max_length" *embed-max-len*
+                    "pooling" *embed-pooling*)))
+    (if (string=? *embed-threads-str* "")
+        opts
+        (begin
+          (hash-set! opts "intra_threads" *embed-threads*)
+          opts))))
 
 (define (embed:raise v)
   (if (error? v)
@@ -243,8 +253,8 @@
   (embed:close!))
 
 (define (embed:onnx text)
-  (let ((model (env-str "CS_EMBED_MODEL_PATH" ""))
-        (vocab (env-str "CS_EMBED_VOCAB_PATH" ""))
+  (let ((model *embed-model-path*)
+        (vocab *embed-vocab-path*)
         (body (if (string? text) text "")))
     (if (or (string=? model "") (string=? vocab ""))
         (error "onnx 向量化缺少 CS_EMBED_MODEL_PATH 或 CS_EMBED_VOCAB_PATH")
@@ -259,8 +269,8 @@
 ; Batch path for ingest. ONNX reuses one session and the native
 ; embed_batch entry; other engines fall back to the scalar path.
 (define (embed:onnx-batch texts)
-  (let ((model (env-str "CS_EMBED_MODEL_PATH" ""))
-        (vocab (env-str "CS_EMBED_VOCAB_PATH" "")))
+  (let ((model *embed-model-path*)
+        (vocab *embed-vocab-path*))
     (if (or (string=? model "") (string=? vocab ""))
         (error "onnx 向量化缺少 CS_EMBED_MODEL_PATH 或 CS_EMBED_VOCAB_PATH")
         (let* ((h (embed:ensure-onnx! model vocab))
@@ -278,17 +288,17 @@
 
 (define (embed:batch texts)
   (let ((ts (if (list? texts) texts (list))))
-    (if (string=? (env-str "CS_EMBED_ENGINE" "local-hash") "onnx")
+    (if (string=? *embed-engine* "onnx")
         (embed:onnx-batch ts)
         (map embed:text ts))))
 
 (define (embed:ready?)
-  (if (string=? (env-str "CS_EMBED_ENGINE" "local-hash") "onnx")
+  (if (string=? *embed-engine* "onnx")
       (try (> (embed:active-dim) 0) (catch (e) #f))
       #t))
 
 (define (embed:active-dim)
-  (if (string=? (env-str "CS_EMBED_ENGINE" "local-hash") "onnx")
+  (if (string=? *embed-engine* "onnx")
       (if (> *onnx-dim* 0)
           *onnx-dim*
           (begin (embed:onnx "") *onnx-dim*))

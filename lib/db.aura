@@ -4,9 +4,26 @@
 ; 检索时按 vector_dims 过滤，不同维度不会在同一次 <=> 里碰上。
 (require "aura-pg/client" all:)
 (require "aura-pg/pool" all:)
+(require "aura-pg/decode" all:)
+(require "pg-native/native" all:)
+(require "std/io" all:)
 (require "std/list" all:)
 (require "std/string" all:)
 (require "lib/metrics")
+
+; Optional native DataRow decoder (vendor/aura-pg/native). Only attempt the
+; dlopen when the artifact exists: missing library or an older host falls back
+; to the pure-Aura decoder without emitting loader errors in tests/CI.
+(define (db:pg-native-path)
+  (let ((p (try (getenv "AURA_PG_EXT") (catch (e) ""))))
+    (if (and (string? p) (> (string-length p) 0))
+        p
+        "native/libaura_pg_ext.so")))
+
+(define *pg-native-ready*
+  (if (file-exists? (db:pg-native-path))
+      (try (pg-install-native! (pg-native-load)) (catch (e) #f))
+      #f))
 
 (define schema-statements
   (list
@@ -534,13 +551,37 @@
                       (loop (cdr rs) (cons (pg-rows r) acc))
                       (loop (cdr rs) acc))))))))))
 
-(define (db:exec c sql params) (pg-execute c sql params))
+(define (db:sql-value v)
+  (cond ((eq? v #t) "TRUE")
+        ((eq? v #f) "FALSE")
+        ((number? v) (number->string v))
+        ((string? v) (db:sql-quote v))
+        (else "NULL")))
 
-(define (db:all c sql params) (pg-rows (pg-execute c sql params)))
+(define (db:exec c sql params) (pg-execute-cached c sql params))
+
+(define (db:all c sql params) (pg-rows (pg-execute-cached c sql params)))
+
+; DDL and other one-off statements go through the uncached path.
+(define (db:exec-uncached c sql params) (pg-execute c sql params))
 
 (define (db:tenant-script-rows pool tenant sql)
   (let ((rs (db:tenant-script-results pool tenant (list sql))))
     (if (null? rs) (list) (car rs))))
+
+; Run several statements on an existing connection in one simple-query round
+; trip. The caller owns transaction/tenant context (db:with-tenant-fixed or a
+; surrounding db:transaction). Returns the row lists of statements that have
+; a RowDescription, in execution order.
+(define (db:query-results c sqls)
+  (let ((results (pg-query c (db:script-body sqls))))
+    (let loop ((rs results) (acc (list)))
+      (if (null? rs)
+          (reverse acc)
+          (let ((r (car rs)))
+            (if (pair? (pg-fields r))
+                (loop (cdr rs) (cons (pg-rows r) acc))
+                (loop (cdr rs) acc)))))))
 
 (define (db:one c sql params)
   (let ((rows (db:all c sql params)))
@@ -564,7 +605,7 @@
         (if (null? ss)
             #t
             (begin
-              (try (db:exec c (car ss) (list))
+              (try (db:exec-uncached c (car ss) (list))
                    (catch (e)
                      (if (and (string-prefix? (car ss) "CREATE EXTENSION")
                               (> (db:value c "SELECT count(*) FROM pg_extension WHERE extname='vector'" (list)) 0))

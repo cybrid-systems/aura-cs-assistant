@@ -75,13 +75,16 @@
     (if (and (pair? guard) (not ((car guard))))
         #f
         (let* ((now (as-int (current-time-ms)))
-               (id (db:with-tenant-fixed pool tenant
-                     (lambda (c)
-                       (db:value c
-                         "INSERT INTO llm_suggestions (tenant_id, call_id, segment_index, source, model, body, created_at_ms, kb_refs, latency_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9) RETURNING id"
-                         (list tenant call seg source model suggestion now
-                               (json-encode (json-array (chunk-refs chunks)))
-                               (as-int (- now t0))))))))
+               (refs-json (json-encode (json-array (chunk-refs chunks))))
+               (sql (string-append
+                      "INSERT INTO llm_suggestions (tenant_id, call_id, segment_index, source, model, body, created_at_ms, kb_refs, latency_ms) VALUES ("
+                      (db:sql-value tenant) "," (db:sql-value call) ","
+                      (db:sql-value (as-int seg)) "," (db:sql-value source) ","
+                      (db:sql-value model) "," (db:sql-value suggestion) ","
+                      (db:sql-value now) "," (db:sql-value refs-json) "::jsonb,"
+                      (db:sql-value (as-int (- now t0))) ") RETURNING id"))
+               (rows (db:tenant-script-rows pool tenant sql))
+               (id (if (and (pair? rows) (pair? (car rows))) (list-ref (car rows) 0) 0)))
           (hash "id" id "segment_index" seg "text" suggestion "source" source
                 "model" model "created_at_ms" now "feedback" "" "final_text" ""
                 "degraded" degraded "status" (hash-ref r "status" 0)

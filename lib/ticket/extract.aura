@@ -106,13 +106,26 @@
               (loop (cdr ps) (cons (cdr pair) acc))
               (loop (cdr ps) acc))))))
 
+(define *slot-extract-cache* (hash))
+(define (slot:extract-uncached kind pattern text)
+  (cond ((string=? kind "regex") (extract-regex pattern text))
+        ((string=? kind "keyword") (extract-keyword pattern text))
+        ((string=? kind "dictionary") (extract-dictionary pattern text))
+        (else #f)))
+
 (define (slot:extract kind pattern text)
   (if (or (not (string? text)) (string=? text "") (not (string? pattern)) (string=? pattern ""))
       #f
-      (cond ((string=? kind "regex") (extract-regex pattern text))
-            ((string=? kind "keyword") (extract-keyword pattern text))
-            ((string=? kind "dictionary") (extract-dictionary pattern text))
-            (else #f))))
+      (let* ((ck (string-append kind "|" pattern "|" text))
+             (hit (hash-ref *slot-extract-cache* ck 'miss)))
+        (if (not (eq? hit 'miss))
+            (if (string=? hit "") #f hit)
+            (let ((v (slot:extract-uncached kind pattern text)))
+              (if (< (hash-length *slot-extract-cache*) 2048)
+                  (set! *slot-extract-cache*
+                        (hash-set *slot-extract-cache* ck (if (string? v) v "")))
+                  #f)
+              v)))))
 
 (define (slot:pattern-ok? kind pattern)
   (and (string? pattern)

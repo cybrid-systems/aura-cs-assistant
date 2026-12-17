@@ -56,6 +56,22 @@
         (begin (hash-set! h (car ns) (atomic:counter 0))
                (loop (cdr ns) h)))))
 
+; Pair each *_count/*_sum observation pair once at load so the hot path does
+; one hash lookup instead of string-append + two lookups per observation.
+(define *observe-cells*
+  (let loop ((ns metric-names) (h (hash)))
+    (if (null? ns)
+        h
+        (let ((name (car ns)))
+          (if (and (> (string-length name) 6) (string-suffix? name "_count"))
+              (let* ((base (substring name 0 (- (string-length name) 6)))
+                     (sum-cell (hash-ref *cells* (string-append base "_sum") #f)))
+                (if sum-cell
+                    (begin (hash-set! h base (cons (hash-ref *cells* name #f) sum-cell))
+                           (loop (cdr ns) h))
+                    (loop (cdr ns) h)))
+              (loop (cdr ns) h))))))
+
 (define (metrics:value key)
   (let ((c (hash-ref *cells* key #f)))
     (if c (atomic:counter-value c) 0)))
@@ -74,9 +90,16 @@
         value)))
 
 (define (metrics:observe! name ms)
-  (metrics:inc! (string-append name "_count"))
-  (metrics:inc! (string-append name "_sum") (if (number? ms) ms 0))
-  #t)
+  (let ((pair (hash-ref *observe-cells* name #f)))
+    (if pair
+        (begin
+          (atomic:add! (car pair) 1)
+          (atomic:add! (cdr pair) (if (number? ms) ms 0))
+          #t)
+        (begin
+          (metrics:inc! (string-append name "_count"))
+          (metrics:inc! (string-append name "_sum") (if (number? ms) ms 0))
+          #t))))
 
 (define (metrics:render)
   (let loop ((ns (sort metric-names string<?)) (acc ""))

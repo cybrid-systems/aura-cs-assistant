@@ -44,8 +44,8 @@
                    (lit-rows maps) "))")))
 
 (define *runtime-cache* (hash))
-(define (ticket-cache-on?)
-  (not (string=? (env-str "CS_TICKET_CACHE" "1") "0")))
+(define *ticket-cache-enabled* (not (string=? (env-str "CS_TICKET_CACHE" "1") "0")))
+(define (ticket-cache-on?) *ticket-cache-enabled*)
 
 (define (ticket:reset-runtime-cache!)
   (set! *runtime-cache* (hash))

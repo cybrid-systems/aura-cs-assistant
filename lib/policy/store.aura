@@ -9,20 +9,46 @@
 (require "lib/policy/sexpr")
 
 (define *policies* (hash))
+(define *policy-derived* (hash))
+
+(define (policy:tenant-key tenant)
+  (if (string? tenant) tenant (string-append tenant "")))
+
 (define (policy:active tenant)
-  (hash-ref *policies* (string-append tenant "") #f))
+  (hash-ref *policies* (policy:tenant-key tenant) #f))
+
+(define (policy:derive snap tenant)
+  (let ((rows (map (lambda (r) (list tenant 0 (car r) (cadr r) (list-ref r 2)))
+                   (filter-enabled-snap snap)))
+        (risk (let ((h (hash)))
+                (for-each
+                  (lambda (r)
+                    (hash-set! h (car r)
+                               (hash "rule_key" (car r) "threshold" (cadr r)
+                                     "level" (list-ref r 2) "enabled" (list-ref r 3))))
+                  (hash-ref snap "risk" (list)))
+                h)))
+    (list rows risk)))
 
 (define (policy:install! tenant snap source)
   (hash-set! snap "source" source)
   (hash-set! snap "applied_at_ms" (as-int (current-time-ms)))
-  (hash-set! *policies* (string-append tenant "") snap)
+  (let ((key (policy:tenant-key tenant)))
+    (hash-set! *policies* key snap)
+    (hash-set! *policy-derived* key (policy:derive snap key)))
   snap)
 
+; Derived rows/maps are rebuilt only when a policy snapshot is installed.
 (define (policy:sensitive-rows tenant)
-  (let ((snap (policy:active tenant)))
-    (if (not snap) #f
-        (map (lambda (r) (list tenant 0 (car r) (cadr r) (list-ref r 2)))
-             (filter-enabled (hash-ref snap "sensitive" (list)))))))
+  (let* ((key (policy:tenant-key tenant))
+         (derived (hash-ref *policy-derived* key #f)))
+    (if derived
+        (car derived)
+        (if (policy:active key)
+            (let ((d (policy:derive (policy:active key) key)))
+              (hash-set! *policy-derived* key d)
+              (car d))
+            #f))))
 
 (define (filter-enabled rows)
   (let loop ((rs rows) (acc (list)))
@@ -30,17 +56,19 @@
         (loop (cdr rs) (if (list-ref (car rs) (- (length (car rs)) 1))
                            (cons (car rs) acc) acc)))))
 
+(define (filter-enabled-snap snap)
+  (filter-enabled (hash-ref snap "sensitive" (list))))
+
 (define (policy:risk-map tenant)
-  (let ((snap (policy:active tenant)))
-    (if (not snap) #f
-        (let ((h (hash)))
-          (for-each
-            (lambda (r)
-              (hash-set! h (car r)
-                         (hash "rule_key" (car r) "threshold" (cadr r)
-                               "level" (list-ref r 2) "enabled" (list-ref r 3))))
-            (hash-ref snap "risk" (list)))
-          h))))
+  (let* ((key (policy:tenant-key tenant))
+         (derived (hash-ref *policy-derived* key #f)))
+    (if derived
+        (cadr derived)
+        (if (policy:active key)
+            (let ((d (policy:derive (policy:active key) key)))
+              (hash-set! *policy-derived* key d)
+              (cadr d))
+            #f))))
 
 (define (policy:slot-override tenant slot-key)
   (policy:slot-override-snap (policy:active tenant) slot-key))

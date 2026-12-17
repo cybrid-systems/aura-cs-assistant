@@ -26,7 +26,8 @@
                              "source" (list-ref (car rs) 3)
                              "confidence" (list-ref (car rs) 4)
                              "low_confidence" (list-ref (car rs) 5)
-                             "anchor_index" (list-ref (car rs) 6)))
+                             "anchor_index" (list-ref (car rs) 6)
+                             "auto_value" (if (string? (list-ref (car rs) 7)) (list-ref (car rs) 7) "")))
             (loop (cdr rs)))))))
 
 (define (segment-hash r)
@@ -41,52 +42,177 @@
         acc
         (loop (cdr fs) (cons (hash-ref (car fs) "field_key") acc)))))
 
-(define (upsert-field! c tenant call field)
-  (if (string=? (hash-ref field "source" "") "user")
-      #f
-      (db:exec c
-        "INSERT INTO ticket_draft_fields (tenant_id, call_id, field_key, label, value, source, confidence, low_confidence, anchor_index, auto_value) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (tenant_id, call_id, field_key) DO UPDATE SET label = EXCLUDED.label, value = EXCLUDED.value, source = EXCLUDED.source, confidence = EXCLUDED.confidence, low_confidence = EXCLUDED.low_confidence, anchor_index = EXCLUDED.anchor_index, auto_value = EXCLUDED.auto_value WHERE ticket_draft_fields.source <> 'user'"
-        (list tenant call (hash-ref field "field_key") (hash-ref field "label")
-              (hash-ref field "value") (hash-ref field "source")
-              (hash-ref field "confidence") (hash-ref field "low_confidence")
-              (hash-ref field "anchor_index")
-              (hash-ref field "value")))))
+(define (ticket:sql-value v)
+  (cond ((eq? v #t) "TRUE")
+        ((eq? v #f) "FALSE")
+        ((number? v) (number->string (as-int v)))
+        ((string? v) (db:sql-quote v))
+        (else "''")))
 
-(define (drop-stale! c tenant call keys)
-  (let ((rows (db:all c "SELECT field_key FROM ticket_draft_fields WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
-    (let loop ((rs rows))
-      (if (null? rs)
-          #t
-          (begin
-            (if (draft-member? (list-ref (car rs) 0) keys)
-                #f
-                (db:exec c "DELETE FROM ticket_draft_fields WHERE tenant_id = $1 AND call_id = $2 AND field_key = $3" (list tenant call (list-ref (car rs) 0))))
-            (loop (cdr rs)))))))
+(define (ticket:join-sql values sep)
+  (let loop ((xs values) (acc ""))
+    (if (null? xs)
+        acc
+        (loop (cdr xs) (if (string=? acc "") (car xs) (string-append acc sep (car xs)))))))
+
+(define (ticket:refresh-read-sqls tenant call)
+  (let ((t (db:sql-quote tenant))
+        (k (db:sql-quote call)))
+    (list
+      (string-append "SELECT state FROM call_sessions WHERE tenant_id = " t " AND call_id = " k)
+      (string-append "SELECT state FROM ticket_drafts WHERE tenant_id = " t " AND call_id = " k)
+      (string-append "SELECT segment_index, speaker, body FROM transcript_segments WHERE tenant_id = "
+                     t " AND call_id = " k " AND is_final ORDER BY segment_index")
+      (string-append "SELECT anchor_index, word FROM alerts WHERE tenant_id = "
+                     t " AND call_id = " k " ORDER BY id")
+      (string-append "SELECT field_key, label, value, source, confidence, low_confidence, anchor_index, auto_value FROM ticket_draft_fields WHERE tenant_id = "
+                     t " AND call_id = " k))))
+
+(define (ticket:refresh-write-sqls tenant call view state fields now)
+  (let* ((t (db:sql-quote tenant))
+         (k (db:sql-quote call))
+         (header
+          (string-append
+            "INSERT INTO ticket_drafts (tenant_id, call_id, template_key, state, engine, updated_at_ms, confirmed_at_ms) VALUES ("
+            t ", " k ", " (ticket:sql-value (hash-ref view "key")) ", "
+            (ticket:sql-value state) ", " (ticket:sql-value (hash-ref view "engine")) ", "
+            (number->string (as-int now)) ", 0) "
+            "ON CONFLICT (tenant_id, call_id) DO UPDATE SET template_key = EXCLUDED.template_key, state = EXCLUDED.state, engine = EXCLUDED.engine, updated_at_ms = EXCLUDED.updated_at_ms"))
+         (writable
+          (let loop ((fs fields) (acc (list)))
+            (if (null? fs)
+                (reverse acc)
+                (let ((f (car fs)))
+                  (if (string=? (hash-ref f "source" "") "user")
+                      (loop (cdr fs) acc)
+                      (loop (cdr fs)
+                            (cons (string-append
+                                    "(" t ", " k ", "
+                                    (ticket:sql-value (hash-ref f "field_key" "")) ", "
+                                    (ticket:sql-value (hash-ref f "label" "")) ", "
+                                    (ticket:sql-value (hash-ref f "value" "")) ", "
+                                    (ticket:sql-value (hash-ref f "source" "")) ", "
+                                    (ticket:sql-value (hash-ref f "confidence" 0)) ", "
+                                    (if (hash-ref f "low_confidence" #f) "TRUE" "FALSE") ", "
+                                    (ticket:sql-value (hash-ref f "anchor_index" -1)) ", "
+                                    (ticket:sql-value (hash-ref f "value" "")) ")")
+                                  acc)))))))
+         (fields-sql
+          (if (null? writable)
+              ""
+              (string-append
+                "INSERT INTO ticket_draft_fields (tenant_id, call_id, field_key, label, value, source, confidence, low_confidence, anchor_index, auto_value) VALUES "
+                (ticket:join-sql writable ", ")
+                " ON CONFLICT (tenant_id, call_id, field_key) DO UPDATE SET label = EXCLUDED.label, value = EXCLUDED.value, source = EXCLUDED.source, confidence = EXCLUDED.confidence, low_confidence = EXCLUDED.low_confidence, anchor_index = EXCLUDED.anchor_index, auto_value = EXCLUDED.auto_value WHERE ticket_draft_fields.source <> 'user'")))
+         (keys (generated-keys fields))
+         (stale
+          (if (null? keys)
+              (string-append "DELETE FROM ticket_draft_fields WHERE tenant_id = " t " AND call_id = " k)
+              (string-append
+                "DELETE FROM ticket_draft_fields WHERE tenant_id = " t " AND call_id = " k
+                 " AND field_key NOT IN ("
+                (ticket:join-sql (map db:sql-quote keys) ", ") ")"))))
+    (if (string=? fields-sql "")
+        (list header stale)
+        (list header fields-sql stale))))
+
+(define *ticket-generate-cache* (hash))
+(define (ticket:generate-cached tenant view segments alerts prior)
+  (let* ((ck (string-append (if (string? tenant) tenant (string-append tenant ""))
+                            "|" (hash-ref view "key" "") "|" (hash-ref view "engine" "")
+                            "|" (json-encode (list segments alerts prior))))
+         (hit (hash-ref *ticket-generate-cache* ck 'miss)))
+    (if (not (eq? hit 'miss))
+        hit
+        (let ((fields (ticket:generate (hash-ref view "engine")
+                                       (hash "template" view "segments" segments
+                                             "alerts" alerts "prior" prior "tenant" tenant))))
+          (if (< (hash-length *ticket-generate-cache*) 256)
+              (set! *ticket-generate-cache*
+                    (hash-set *ticket-generate-cache* ck fields))
+              #f)
+          fields))))
+
+(define (ticket:fields-to-rows fields prior)
+  (map (lambda (f)
+         (let* ((fk (hash-ref f "field_key" ""))
+                (old (hash-ref prior fk #f))
+                (user? (string=? (hash-ref f "source" "") "user"))
+                (auto (if (and user? (hash? old))
+                          (hash-ref old "auto_value" "")
+                          (hash-ref f "value" ""))))
+           (list fk
+                 (hash-ref f "value" "")
+                 (hash-ref f "source" "")
+                 (hash-ref f "confidence" 0)
+                 (hash-ref f "low_confidence" #f)
+                 (hash-ref f "anchor_index" -1)
+                 auto)))
+       fields))
+
+(define (ticket:present-row r)
+  (list (list-ref r 0) (list-ref r 2) (list-ref r 3) (list-ref r 4)
+        (list-ref r 5) (list-ref r 6) (if (string? (list-ref r 7)) (list-ref r 7) "")))
+
+; Read + write in two scripted round trips, then build the ticket view from
+; the values already computed instead of re-reading header/fields.
+(define (ticket:refresh-view! pool tenant call)
+  (let* ((rs (db:tenant-script-results pool tenant (ticket:refresh-read-sqls tenant call)))
+         (sess-rows (if (pair? rs) (list-ref rs 0) (list)))
+         (header-rows (if (and (pair? rs) (>= (length rs) 2)) (list-ref rs 1) (list)))
+         (draft-state (if (null? header-rows) #f (list-ref (car header-rows) 0))))
+    (if (null? sess-rows)
+        #f
+        (let* ((sess (list-ref (car sess-rows) 0))
+               (view (ticket:runtime tenant)))
+          (if (not view)
+              (ticket:present-from-rows tenant call sess #f (list))
+              (if (and (string? draft-state) (string=? draft-state "confirmed"))
+                  (ticket:present-from-rows
+                    tenant call sess
+                    (if (null? header-rows) #f (car header-rows))
+                    (map ticket:present-row
+                         (if (and (pair? rs) (>= (length rs) 5)) (list-ref rs 4) (list))))
+                  (let* ((segments (map segment-hash
+                                        (if (and (pair? rs) (>= (length rs) 3)) (list-ref rs 2) (list))))
+                         (alerts (map alert-hash
+                                      (if (and (pair? rs) (>= (length rs) 4)) (list-ref rs 3) (list))))
+                         (prior (prior-map
+                                  (if (and (pair? rs) (>= (length rs) 5)) (list-ref rs 4) (list))))
+                         (fields (ticket:generate-cached tenant view segments alerts prior))
+                         (state (if (string=? sess "closed") "ready" "draft"))
+                         (now (as-int (current-time-ms))))
+                    (db:tenant-script-results pool tenant
+                                              (ticket:refresh-write-sqls tenant call view state fields now))
+                    (let ((header-row (list state (hash-ref view "key") (hash-ref view "engine")
+                                            now (if (null? header-rows) 0 (list-ref (car header-rows) 4)))))
+                      (ticket:present-from-rows tenant call sess header-row
+                                                (ticket:fields-to-rows fields prior))))))))))
 
 (define (ticket:refresh! c tenant call)
-  (let ((view (ticket:runtime tenant))
-        (sess (db:value c "SELECT state FROM call_sessions WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
-    (if (or (not view) (not (string? sess)))
+  (let ((view (ticket:runtime tenant)))
+    (if (not view)
         #t
-        (let ((draft-state (db:value c "SELECT state FROM ticket_drafts WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
-          (if (and (string? draft-state) (string=? draft-state "confirmed"))
+        (let* ((rs (db:query-results c (ticket:refresh-read-sqls tenant call)))
+               (sess-rows (if (pair? rs) (list-ref rs 0) (list))))
+          (if (null? sess-rows)
               #t
-              (let* ((segments (map segment-hash
-                                    (db:all c "SELECT segment_index, speaker, body FROM transcript_segments WHERE tenant_id = $1 AND call_id = $2 AND is_final ORDER BY segment_index" (list tenant call))))
-                     (alerts (map alert-hash
-                                  (db:all c "SELECT anchor_index, word FROM alerts WHERE tenant_id = $1 AND call_id = $2 ORDER BY id" (list tenant call))))
-                     (prior (prior-map
-                              (db:all c "SELECT field_key, label, value, source, confidence, low_confidence, anchor_index FROM ticket_draft_fields WHERE tenant_id = $1 AND call_id = $2" (list tenant call))))
-                     (fields (ticket:generate (hash-ref view "engine")
-                                              (hash "template" view "segments" segments "alerts" alerts "prior" prior "tenant" tenant)))
-                     (state (if (string=? sess "closed") "ready" "draft")))
-                (db:exec c
-                  "INSERT INTO ticket_drafts (tenant_id, call_id, template_key, state, engine, updated_at_ms, confirmed_at_ms) VALUES ($1, $2, $3, $4, $5, $6, 0) ON CONFLICT (tenant_id, call_id) DO UPDATE SET template_key = EXCLUDED.template_key, state = EXCLUDED.state, engine = EXCLUDED.engine, updated_at_ms = EXCLUDED.updated_at_ms"
-                  (list tenant call (hash-ref view "key") state (hash-ref view "engine") (as-int (current-time-ms))))
-                (let loop ((fs fields))
-                  (if (null? fs)
-                      (drop-stale! c tenant call (generated-keys fields))
-                      (begin (upsert-field! c tenant call (car fs)) (loop (cdr fs)))))))))))
+              (let* ((sess (list-ref (car sess-rows) 0))
+                     (draft-rows (if (and (pair? rs) (>= (length rs) 2)) (list-ref rs 1) (list)))
+                     (draft-state (if (null? draft-rows) #f (list-ref (car draft-rows) 0))))
+                (if (and (string? draft-state) (string=? draft-state "confirmed"))
+                    #t
+                    (let* ((segments (map segment-hash
+                                          (if (and (pair? rs) (>= (length rs) 3)) (list-ref rs 2) (list))))
+                           (alerts (map alert-hash
+                                        (if (and (pair? rs) (>= (length rs) 4)) (list-ref rs 3) (list))))
+                           (prior (prior-map
+                                    (if (and (pair? rs) (>= (length rs) 5)) (list-ref rs 4) (list))))
+                           (fields (ticket:generate-cached tenant view segments alerts prior))
+                           (state (if (string=? sess "closed") "ready" "draft"))
+                           (now (as-int (current-time-ms))))
+                      (db:query-results c (ticket:refresh-write-sqls tenant call view state fields now))
+                      #t))))))))
 
 (define (row-map rows)
   (let ((h (hash)))

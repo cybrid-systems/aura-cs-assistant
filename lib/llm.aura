@@ -2,6 +2,7 @@
 ; No key is ever printed. Missing key, 401/429/5xx and timeout all return a
 ; fallback result instead of aborting the caller.
 (require "std/net" all:)
+(require "lib/http/client")
 (require "std/string" all:)
 (require "std/list" all:)
 (require "lib/util")
@@ -11,17 +12,23 @@
 (define llm-default-base "https://api.deepseek.com/v1")
 (define llm-default-model "deepseek-flash")
 
-(define (llm:key)
+; LLM endpoint/model/key are process configuration; read them once instead of
+; several getenv lookups and hash allocations per completion.
+(define *llm-key*
   (let ((k (env-str "LLM_API_KEY" "")))
     (if (> (string-length k) 0) k (env-str "DEEPSEEK_API_KEY" ""))))
 
-(define (llm:config)
+(define (llm:key) *llm-key*)
+
+(define *llm-config*
   (hash "provider" (env-str "LLM_PROVIDER" "deepseek")
         "base" (env-str "LLM_BASE_URL" llm-default-base)
         "model" (env-str "LLM_MODEL" llm-default-model)
         "timeout_ms" (env-num "LLM_TIMEOUT_MS" 12000)
         "max_tokens" (env-num "LLM_MAX_TOKENS" 512)
         "temperature" (env-num "LLM_TEMPERATURE" 0.2)))
+
+(define (llm:config) *llm-config*)
 
 (define (llm:available?)
   (> (string-length (llm:key)) 0))
@@ -94,9 +101,14 @@
   (if (and (hash? raw) (number? (hash-ref raw "status" 0))) (hash-ref raw "status" 0) 0))
 
 (define (llm:http-once body headers timeout)
-  (try (http-request "POST" (llm:url (hash-ref (llm:config) "base"))
-                     body headers timeout 'response)
-       (catch (e) (string-append "http-request: " (if (string? e) e "")))))
+  (let ((url (llm:url (hash-ref (llm:config) "base"))))
+    (try
+      (if (string-prefix? url "http://")
+          ;; The socket client parks on fibers instead of blocking a scheduler
+          ;; worker inside libcurl; HTTPS keeps std/net's TLS path.
+          (http:request "POST" url body headers timeout)
+          (http-request "POST" url body headers timeout 'response))
+      (catch (e) (string-append "http-request: " (if (string? e) e ""))))))
 
 (define (llm:transient? raw)
   (if (string? raw)

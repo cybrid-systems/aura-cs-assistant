@@ -5,84 +5,138 @@
 ; failure mode and keeps the hot path small.
 (require "lib/metrics")
 
-(define *subs* (list))
-(define *sub-seq* 0)
-(define *subs-lock* (atomic:counter 0))
+(define hub-fanout-workers 8)
+(define hub-fanout-queue 1024)
 
-(define (hub-lock! c)
-  (let loop ()
-    (if (= 0 (atomic:counter-value c))
-        (begin (atomic:add! c 1)
-               (if (= 1 (atomic:counter-value c)) #t
-                   (begin (atomic:add! c -1) (fiber:sleep 1) (loop))))
-        (begin (fiber:sleep 1) (loop)))))
-(define (hub-unlock! c) (atomic:add! c -1))
+; Subscription state is copy-on-write under a channel mutex; readers
+; (has-subscribers?/publish!) only read the published hash without blocking.
+(define *subs-by-call* (hash))
+(define *subs-by-id* (hash))
+(define *sub-key-by-id* (hash))
+(define *sub-seq* 0)
+(define *subs-mutex* #f)
+(define *fanout-chs* (list))
+(define *fanout-fids* (list))
+(define *fanout-on* #f)
+
+(define (hub:call-key tenant call)
+  (string-append (if (string? tenant) tenant (string-append tenant ""))
+                 "|"
+                 (if (string? call) call (string-append call ""))))
+
+(define (hub:channel-mutex! name)
+  (let ((ch (channel:create 1)))
+    (channel:send ch name)
+    ch))
+
+(define (hub:with-subs-lock thunk)
+  (if (not *subs-mutex*)
+      (set! *subs-mutex* (hub:channel-mutex! 'subs)))
+  (channel:recv *subs-mutex*)
+  (let ((r (try (cons #t (thunk)) (catch (e) (cons #f e)))))
+    (channel:send *subs-mutex* 'subs)
+    (if (car r) (cdr r) (raise (cdr r)))))
 
 (define (hub:subscribe! tenant call send!)
-  (hub-lock! *subs-lock*)
-  (set! *sub-seq* (+ *sub-seq* 1))
-  (set! *subs* (cons (hash "id" *sub-seq*
-                           "tenant" (string-append tenant "")
-                           "call" (string-append call "")
-                           "lock" (atomic:counter 0)
-                           "send" send!)
-                     *subs*))
-  (hub-unlock! *subs-lock*)
-  *sub-seq*)
+  (hub:with-subs-lock
+    (lambda ()
+      (set! *sub-seq* (+ *sub-seq* 1))
+      (let* ((id *sub-seq*)
+             (key (hub:call-key tenant call))
+             (sub (hash "id" id
+                        "tenant" (if (string? tenant) tenant (string-append tenant ""))
+                        "call" (if (string? call) call (string-append call ""))
+                        "lock" (hub:channel-mutex! id)
+                        "send" send!))
+             (old (hash-ref *subs-by-call* key (list))))
+        (set! *subs-by-call* (hash-set *subs-by-call* key (append old (list sub))))
+        (set! *subs-by-id* (hash-set *subs-by-id* id sub))
+        (set! *sub-key-by-id* (hash-set *sub-key-by-id* id key))
+        id))))
 
 (define (hub:unsubscribe! id)
-  (hub-lock! *subs-lock*)
-  (set! *subs*
-        (let loop ((xs *subs*) (acc (list)))
-          (if (null? xs)
-              (reverse acc)
-              (if (and (number? id) (= (hash-ref (car xs) "id") id))
-                  (loop (cdr xs) acc)
-                  (loop (cdr xs) (cons (car xs) acc))))))
-  (hub-unlock! *subs-lock*)
-  #t)
+  (hub:with-subs-lock
+    (lambda ()
+      (let ((key (hash-ref *sub-key-by-id* id #f)))
+        (if (not key)
+            #f
+            (let ((rest (let loop ((xs (hash-ref *subs-by-call* key (list))) (acc (list)))
+                          (if (null? xs)
+                              (reverse acc)
+                              (if (and (number? id) (= (hash-ref (car xs) "id") id))
+                                  (loop (cdr xs) acc)
+                                  (loop (cdr xs) (cons (car xs) acc)))))))
+              (set! *sub-key-by-id* (hash-remove *sub-key-by-id* id))
+              (set! *subs-by-id* (hash-remove *subs-by-id* id))
+              (if (null? rest)
+                  (set! *subs-by-call* (hash-remove *subs-by-call* key))
+                  (set! *subs-by-call* (hash-set *subs-by-call* key rest)))
+              #t))))))
 
 (define (hub:has-subscribers? tenant call)
-  (let ((t (string-append tenant ""))
-        (c (string-append call "")))
-    (hub-lock! *subs-lock*)
-    (let ((r (try
-              (let loop ((xs *subs*))
-                (cond ((null? xs) #f)
-                      ((and (string=? (hash-ref (car xs) "tenant") t)
-                            (string=? (hash-ref (car xs) "call") c))
-                       #t)
-                      (else (loop (cdr xs)))))
-              (catch (e) #f))))
-      (hub-unlock! *subs-lock*)
-      r)))
+  (not (null? (hash-ref *subs-by-call* (hub:call-key tenant call) (list)))))
 
 (define (hub:send-one! s payload)
-  (hub-lock! (hash-ref s "lock"))
-  (let ((r (try ((hash-ref s "send") payload) (catch (e) #f))))
-    (if (eq? r #t)
-        (metrics:inc! "hub_send_ok_total")
-        (metrics:inc! "hub_send_fail_total"))
-    (hub-unlock! (hash-ref s "lock"))
-    (metrics:inc! "push_frames_total")
-    r))
+  (let ((lock (hash-ref s "lock")))
+    (channel:recv lock)
+    (let ((r (try ((hash-ref s "send") payload) (catch (e) #f))))
+      (channel:send lock 'ok)
+      (if (eq? r #t)
+          (metrics:inc! "hub_send_ok_total")
+          (metrics:inc! "hub_send_fail_total"))
+      (metrics:inc! "push_frames_total")
+      r)))
+
+(define (hub:fanout-loop ch)
+  (let loop ()
+    (let ((task (try (channel:recv ch) (catch (e) 'stop))))
+      (if (or (not *fanout-on*) (eq? task 'stop) (not (list? task)))
+          #f
+          (begin
+            (let ((sub (hash-ref *subs-by-id* (car task) #f)))
+              (if sub (hub:send-one! sub (cadr task)) #f))
+            (loop))))))
+
+(define (hub:enqueue-send! sub payload)
+  (if (not *fanout-on*)
+      (hub:send-one! sub payload)
+      (let* ((i (if (number? (hash-ref sub "id" -1)) (hash-ref sub "id" -1) 0))
+             (ch (list-ref *fanout-chs* (modulo i hub-fanout-workers))))
+        (channel:send ch (list (hash-ref sub "id" -1) payload)))))
 
 (define (hub:publish! tenant call text)
   (if (not (string? text))
       #f
-      (let ((payload (string-append text "")))
-        (hub-lock! *subs-lock*)
-        (let ((subs *subs*))
-          (hub-unlock! *subs-lock*)
-          (let loop ((xs subs))
-            (if (null? xs)
-                #t
-                (begin
-                  (let ((s (car xs)))
-                    (if (and (string=? (hash-ref s "tenant") tenant)
-                             (string=? (hash-ref s "call") call))
-                        (hub:send-one! s payload)
-                        #f))
-                  (loop (cdr xs)))))))))
+      (let ((subs (hash-ref *subs-by-call* (hub:call-key tenant call) (list))))
+        (let loop ((xs subs))
+          (if (null? xs)
+              #t
+              (begin
+                (hub:enqueue-send! (car xs) text)
+                (loop (cdr xs))))))))
 
-(define (hub:start!) #t)
+(define (hub:start!)
+  (if *fanout-on*
+      #t
+      (begin
+        (if (not *subs-mutex*) (set! *subs-mutex* (hub:channel-mutex! 'subs)))
+        (set! *fanout-on* #t)
+        (set! *fanout-chs*
+          (let loop ((i 0) (acc (list)))
+            (if (>= i hub-fanout-workers)
+                (reverse acc)
+                (loop (+ i 1) (cons (channel:create hub-fanout-queue) acc)))))
+        (set! *fanout-fids*
+          (map (lambda (ch) (fiber:spawn (lambda () (hub:fanout-loop ch)))) *fanout-chs*))
+        #t)))
+
+(define (hub:stop!)
+  (if (not *fanout-on*)
+      #t
+      (begin
+        (set! *fanout-on* #f)
+        (for-each (lambda (ch) (try (channel:send ch 'stop) (catch (e) #f))) *fanout-chs*)
+        (for-each (lambda (f) (try (fiber:join f) (catch (e) #f))) *fanout-fids*)
+        (set! *fanout-fids* (list))
+        (set! *fanout-chs* (list))
+        #t)))
