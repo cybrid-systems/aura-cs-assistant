@@ -20,7 +20,21 @@
 (define *kb-feedback-cache* (hash))
 
 (define *kb-cache-enabled* (not (string=? (env-str "CS_KB_CACHE" "1") "0")))
+(define *kb-cache-ttl-ms* (env-num "CS_KB_CACHE_TTL_MS" 1000))
 (define *kb-miss-threshold* (/ (env-num "CS_KB_MISS_SCORE_MILLI" 35) 1000.0))
+
+; Issue #85: local write paths invalidate immediately; cross-instance writers
+; are picked up after the bounded TTL.
+(define (kb:invalidate-cache! tenant)
+  (let ((t (string-append tenant "")))
+    (set! *kb-docs-cache* (hash-remove *kb-docs-cache* t))
+    (set! *kb-feedback-cache* (hash-remove *kb-feedback-cache* t))
+    #t))
+
+(define (kb-cache-fresh? hit now)
+  (and (hash? hit)
+       (let ((at (hash-ref hit "checked_at" 0)))
+         (and (number? at) (< (- now at) *kb-cache-ttl-ms*)))))
 
 (define (kb-cache-on?) *kb-cache-enabled*)
 
@@ -83,29 +97,26 @@
       "FROM kb_recommendations r JOIN kb_feedback f ON f.tenant_id = r.tenant_id AND f.rec_id = r.id "
       "WHERE r.tenant_id = " t " GROUP BY r.doc_id, r.chunk_index")))
 
-(define (vector-hits-text-sql tenant vec-text k dim)
-  (let ((t (db:sql-quote tenant)))
-    (string-append
-      "SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category, (c.embedding <=> " vec-text ") AS dist "
-      "FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id "
-      "WHERE c.tenant_id = " t " AND vector_dims(c.embedding) = " (number->string (as-int dim)) " "
-      "ORDER BY dist LIMIT " (number->string (as-int k)))))
 
-(define (kb-cached-docs-with tenant key loader)
-  (if (not (kb-cache-on?))
-      (let ((docs (loader)))
-        (metrics:inc! "kb_docs_cache_miss_total")
-        (hash "docs" docs "prep" (kb:prepare-docs docs)))
-      (let* ((hit (hash-ref *kb-docs-cache* tenant #f)))
-        (if (and hit (string? key) (string=? (hash-ref hit "key" "") key))
-            (begin (metrics:inc! "kb_docs_cache_hit_total") hit)
-            (let* ((docs (loader))
-                   (rec (hash "key" (if (string? key) key "") "docs" docs "prep" (kb:prepare-docs docs))))
-              (metrics:inc! "kb_docs_cache_miss_total")
-              (if (string? key)
-                  (set! *kb-docs-cache* (hash-set *kb-docs-cache* tenant rec))
-                  #f)
-              rec)))))
+(define (kb-version-keys-from-rows rows)
+  (if (and (pair? rows) (pair? (car rows))
+           (string? (list-ref (car rows) 0))
+           (string? (list-ref (car rows) 1)))
+      (list (list-ref (car rows) 0) (list-ref (car rows) 1))
+      #f))
+
+(define (kb-load-docs-cache! pool tenant key now)
+  (let ((docs (map chunk-row->doc
+                   (db:tenant-script-rows pool tenant (load-docs-sql tenant)))))
+    (metrics:inc! "kb_docs_cache_miss_total")
+    (metrics:inc! "kb_cache_reload_total")
+    (let ((rec (hash "key" (if (string? key) key "")
+                     "docs" docs "prep" (kb:prepare-docs docs)
+                     "checked_at" now)))
+      (if (and (kb-cache-on?) (string? key))
+          (set! *kb-docs-cache* (hash-set *kb-docs-cache* tenant rec))
+          #f)
+      rec)))
 
 (define (vec-hit row)
   (let ((doc (list-ref row 0))
@@ -122,14 +133,16 @@
           "doc_id" doc
           "chunk_index" idx)))
 
-(define (vector-hits c tenant vec top-k . binary-param)
+(define (vector-hit-rows c tenant vec top-k vp dim)
   (if (or (not (vector? vec)) (embed:blank? vec))
       (list)
-      (let ((vp (if (pair? binary-param) (car binary-param) (pg-vector-binary vec))))
-        (map vec-hit
-             (db:all c
-               "SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category, (c.embedding <=> $2) FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id WHERE c.tenant_id = $1 AND vector_dims(c.embedding) = $4 ORDER BY c.embedding <=> $2 LIMIT $3"
-               (list tenant vp top-k (vector-length vec)))))))
+      (db:all c
+        "SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category, (c.embedding <=> $2) FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id WHERE c.tenant_id = $1 AND vector_dims(c.embedding) = $4 ORDER BY c.embedding <=> $2 LIMIT $3"
+        (list tenant vp top-k dim))))
+
+(define (vector-hits c tenant vec top-k . binary-param)
+  (let ((vp (if (pair? binary-param) (car binary-param) (pg-vector-binary vec))))
+    (map vec-hit (vector-hit-rows c tenant vec top-k vp (vector-length vec)))))
 
 (define (public-hit hit)
   (hash "doc_id" (hash-ref hit "doc_id" "")
@@ -147,18 +160,6 @@
 ; requests (sessions, rules, live pushes) time out behind them.
 (define *query-vec-cache* (hash))
 
-(define *vec-text-cache* (hash))
-(define (cached-vector-text query vec)
-  (if (not (string? query))
-      (string-append "'" (string-replace (pg-vector->text vec) "'" "''") "'::vector")
-      (let ((hit (hash-ref *vec-text-cache* query #f)))
-        (if hit
-            hit
-            (let ((lit (string-append "'" (string-replace (pg-vector->text vec) "'" "''") "'::vector")))
-              (if (< (hash-length *vec-text-cache*) 256)
-                  (set! *vec-text-cache* (hash-set *vec-text-cache* query lit))
-                  #f)
-              lit)))))
 
 (define (kb:query-vector query)
   (if (or (not (string? query)) (null? (kb:features query)))
@@ -183,31 +184,55 @@
                    #t)
             (error "pgvector 没有装上")))))
 
-; One scripted transaction/round trip reads both cache version keys and the
-; dense vector hits; docs/feedback loads only happen on cache misses.
+; Issue #85: TTL cache avoids the 3-way version-key aggregate SQL on the
+; hot path; binary vector parameter is sent through the cached extended
+; query path (one connection/transaction, no 512-dim SQL literal).
 (define (kb:rank-script pool tenant query top-k vec)
   (let* ((k (if (and (number? top-k) (> top-k 0)) (as-int top-k) kb:search-k))
          (t0 (current-time-ms))
-         (vec-text (cached-vector-text query vec))
+         (now (as-int (current-time-ms)))
          (cache? (kb-cache-on?))
-         (sqls (if cache?
-                   (list (kb-version-keys-sql tenant)
-                         (vector-hits-text-sql tenant vec-text k (vector-length vec)))
-                   (list (vector-hits-text-sql tenant vec-text k (vector-length vec)))))
-         (rs (db:tenant-script-results pool tenant sqls))
-         (key-rows (if (and cache? (pair? rs)) (car rs) (list)))
-         (vec-rows (if (and cache? (pair? rs) (pair? (cdr rs)))
-                       (cadr rs)
-                       (if (and (not cache?) (pair? rs)) (car rs) (list))))
-         (keys (if (and (pair? key-rows) (pair? (car key-rows))
-                        (string? (list-ref (car key-rows) 0))
-                        (string? (list-ref (car key-rows) 1)))
-                   (list (list-ref (car key-rows) 0) (list-ref (car key-rows) 1))
-                   #f))
-         (cached (kb-cached-docs-with
-                   tenant (if keys (car keys) #f)
-                   (lambda ()
-                     (map chunk-row->doc (db:tenant-script-rows pool tenant (load-docs-sql tenant))))))
+         (docs-hit (hash-ref *kb-docs-cache* tenant #f))
+         (fb-hit (hash-ref *kb-feedback-cache* tenant #f))
+         (ttl-hit? (and cache?
+                        (kb-cache-fresh? docs-hit now)
+                        (kb-cache-fresh? fb-hit now)))
+         (need-keys? (and cache? (not ttl-hit?)))
+         (vp (pg-vector-binary vec))
+         (probe (db:with-tenant-fixed pool tenant
+                  (lambda (c)
+                    (let* ((vec-rows (vector-hit-rows c tenant vec k vp (vector-length vec)))
+                           (tk0 (current-time-ms))
+                           (key-rows (if need-keys?
+                                         (db:all c (kb-version-keys-sql tenant) (list))
+                                         (list)))
+                           (tk1 (current-time-ms)))
+                      (list vec-rows key-rows
+                            (if need-keys? (- tk1 tk0) 0))))))
+         (vec-rows (car probe))
+         (key-rows (cadr probe))
+         (key-ms (list-ref probe 2))
+         (keys (if ttl-hit?
+                   (list (hash-ref docs-hit "key" "")
+                         (hash-ref fb-hit "key" ""))
+                   (if cache? (kb-version-keys-from-rows key-rows) #f)))
+         (dkey (if (and keys (car keys)) (car keys) #f))
+         (fbkey (if (and keys (cadr keys)) (cadr keys) #f))
+         (cached
+           (cond
+             ((not cache?)
+              (kb-load-docs-cache! pool tenant #f now))
+             (ttl-hit?
+              (metrics:inc! "kb_cache_ttl_hit_total")
+              (metrics:inc! "kb_docs_cache_hit_total")
+              docs-hit)
+             ((and docs-hit dkey (string=? (hash-ref docs-hit "key" "") dkey))
+              (let ((rec (hash-set docs-hit "checked_at" now)))
+                (set! *kb-docs-cache* (hash-set *kb-docs-cache* tenant rec))
+                (metrics:inc! "kb_docs_cache_hit_total")
+                rec))
+             (else
+              (kb-load-docs-cache! pool tenant dkey now))))
          (docs (hash-ref cached "docs" (list)))
          (prep (hash-ref cached "prep" (list (list) (hash) 0 1.0)))
          (t-load (current-time-ms))
@@ -218,7 +243,8 @@
          (t-vec (current-time-ms))
          (fused (if (null? docs) (list) (kb:fuse bm vh k)))
          (t-fuse (current-time-ms)))
-    (metrics:observe! "kb_cache_key_ms" 0)
+    (if need-keys? (metrics:inc! "kb_cache_version_check_total") #f)
+    (metrics:observe! "kb_cache_key_ms" key-ms)
     (metrics:observe! "kb_rank_load_ms" (- t-load t0))
     (metrics:observe! "kb_rank_bm25_ms" (- t-bm25 t-load))
     (metrics:observe! "kb_rank_vec_ms" (- t-vec t-bm25))
@@ -229,8 +255,7 @@
                         tenant fused
                         (lambda ()
                           (feedback-stats-with
-                            tenant
-                            (if keys (cadr keys) #f)
+                            tenant fbkey ttl-hit? now
                             (lambda ()
                               (db:tenant-script-rows pool tenant (feedback-stats-sql tenant))))))))
           (metrics:observe! "kb_rank_feedback_ms" (- (current-time-ms) t-fuse))
@@ -268,18 +293,34 @@
                      (list (num-or (list-ref (car rs) 2)) (max 1 (num-or (list-ref (car rs) 3)))))
           (loop (cdr rs) table)))))
 
-(define (feedback-stats-with tenant key loader)
+(define (feedback-stats-with tenant key ttl-hit? now loader)
   (if (not (kb-cache-on?))
       (begin (metrics:inc! "kb_feedback_cache_miss_total")
+             (metrics:inc! "kb_cache_reload_total")
              (feedback-table-from-rows (loader)))
       (let* ((key (if (string? key) key ""))
-             (hit (hash-ref *kb-feedback-cache* tenant #f)))
-        (if (and hit (string=? (car hit) key))
-            (begin (metrics:inc! "kb_feedback_cache_hit_total") (cdr hit))
-            (let ((table (feedback-table-from-rows (loader))))
-              (metrics:inc! "kb_feedback_cache_miss_total")
-              (set! *kb-feedback-cache* (hash-set *kb-feedback-cache* tenant (cons key table)))
-              table)))))
+             (hit (hash-ref *kb-feedback-cache* tenant #f))
+             (same? (and (hash? hit)
+                         (string=? (hash-ref hit "key" "") key))))
+        (cond
+          ((and ttl-hit? same?)
+           (metrics:inc! "kb_feedback_cache_hit_total")
+           (hash-ref hit "table"))
+          (same?
+           (let ((rec (hash-set hit "checked_at" now)))
+             (set! *kb-feedback-cache* (hash-set *kb-feedback-cache* tenant rec))
+             (metrics:inc! "kb_feedback_cache_hit_total")
+             (hash-ref rec "table")))
+          (else
+           (let ((table (feedback-table-from-rows (loader))))
+             (metrics:inc! "kb_feedback_cache_miss_total")
+             (metrics:inc! "kb_cache_reload_total")
+             (if (string? key)
+                 (set! *kb-feedback-cache*
+                       (hash-set *kb-feedback-cache* tenant
+                                 (hash "key" key "table" table "checked_at" now)))
+                 #f)
+             table))))))
 
 (define (feedback-prior hit stats tenant)
   (let ((row (hash-ref stats (feedback-key (hash-ref hit "doc_id" "") (hash-ref hit "chunk_index" 0)) #f)))
@@ -503,6 +544,7 @@
                         (list tenant id title category content (join-tags tags) now version created-by))
                       (let ((n (write-chunks! c tenant id title rows)))
                         (snapshot-version! c tenant id version title category content tags rows created-by)
+                        (kb:invalidate-cache! tenant)
                         (cons 200 (hash "doc_id" id
                                         "title" title
                                         "category" category
@@ -569,6 +611,7 @@
                                 (as-int (current-time-ms)) version created-by))
                         (write-chunks! c tenant doc-id title chunks)
                         (snapshot-version! c tenant doc-id version title category content tags chunks created-by)
+                        (kb:invalidate-cache! tenant)
                         (cons 200 (hash "doc_id" doc-id
                                         "restored_version" target-version
                                         "version" version
@@ -604,10 +647,12 @@
   (db:with-tenant-fixed pool tenant (lambda (c) (kb:doc-detail! c tenant doc-id))))
 
 (define (kb:remove! pool tenant doc-id)
-  (db:with-tenant-fixed pool tenant
-    (lambda (c)
-      (db:inserted?
-        (db:exec c "DELETE FROM kb_docs WHERE tenant_id = $1 AND doc_id = $2" (list tenant doc-id))))))
+  (let ((ok (db:with-tenant-fixed pool tenant
+              (lambda (c)
+                (db:inserted?
+                  (db:exec c "DELETE FROM kb_docs WHERE tenant_id = $1 AND doc_id = $2" (list tenant doc-id)))))))
+    (if ok (kb:invalidate-cache! tenant) #f)
+    ok))
 
 (define (kb:feedback! pool tenant rec-id action final-text)
   (if (not (or (string=? action "adopt") (string=? action "edit") (string=? action "dismiss")))
@@ -630,6 +675,7 @@
                         (list tenant rec-id action
                               (if (string=? action "edit") (string-trim final-text) "")
                               (as-int (current-time-ms))))
+                      (kb:invalidate-cache! tenant)
                       (cons 200 (hash "id" (num-or (list-ref row 0))
                                       "call_id" (text-or (list-ref row 1))
                                       "action" action

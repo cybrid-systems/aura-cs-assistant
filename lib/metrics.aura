@@ -42,6 +42,8 @@
         "snapshot_live_ms_count" "snapshot_live_ms_sum"
         ; #76 优化：文档/反馈缓存、管线版本合并、工单运行时缓存。
         "kb_cache_key_ms_count" "kb_cache_key_ms_sum"
+        "kb_cache_ttl_hit_total" "kb_cache_version_check_total"
+        "kb_cache_reload_total"
         "kb_docs_cache_hit_total" "kb_docs_cache_miss_total"
         "kb_feedback_cache_hit_total" "kb_feedback_cache_miss_total"
         "kb_coalesced_total" "kb_pipeline_error_total"

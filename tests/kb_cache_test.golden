@@ -1,0 +1,11 @@
+save-v1 1
+ttl-v1 1
+ttl-v2 1
+ttl-version-checks-first 1
+ttl-version-checks-hit 0
+ttl-ttl-hit 1
+update-visible 1
+update-version-check 1
+rollback-visible 1
+rollback-version-check 1
+explicit-invalidate-version-check 1
