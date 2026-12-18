@@ -8,6 +8,7 @@
 (define kb:keep-ratio 0.62)
 (define kb:bm25-k1 1.2)
 (define kb:bm25-b 0.75)
+(define kb:bm25-k1-plus-1 (+ kb:bm25-k1 1.0))
 
 (define (term-counts feats)
   (let ((h (hash)))
@@ -18,18 +19,6 @@
                  (prev (hash-ref h term 0)))
             (hash-set! h term (+ prev 1))
             (loop (cdr fs) (+ n 1) (if (= prev 0) (cons term terms) terms)))))))
-
-(define (prepare-doc doc)
-  (let ((ct (term-counts (kb:features (hash-ref doc "text" "")))))
-    (list doc (car ct) (list-ref ct 1) (list-ref ct 2))))
-
-(define (add-df! df terms)
-  (let loop ((ts terms))
-    (if (null? ts)
-        #t
-        (begin
-          (hash-set! df (car ts) (+ (hash-ref df (car ts) 0) 1))
-          (loop (cdr ts))))))
 
 (define (unique-terms feats)
   (let ((seen (hash)))
@@ -108,6 +97,29 @@
           (reverse acc)
           (loop (cdr xs) (+ i 1) (cons (car xs) acc))))))
 
+; #84: partial top-k insert over lightweight (score key doc-index) candidates.
+; Keeps at most k entries sorted with the same score/key tie rule as
+; hit-before?; bm25-hit hashes are allocated only for the final top-k.
+(define (cand-before? a b)
+  (let ((sa (car a))
+        (sb (car b)))
+    (or (> sa sb)
+        (and (= sa sb)
+             (string<? (cadr a) (cadr b))))))
+
+(define (insert-top-k cand top k)
+  (if (<= k 0)
+      top
+      (let loop ((xs top) (i 0) (acc (list)) (placed #f))
+        (cond
+          ((>= i k) (reverse acc))
+          ((null? xs)
+           (reverse (if placed acc (cons cand acc))))
+          ((and (not placed) (cand-before? cand (car xs)))
+           (loop xs (+ i 1) (cons cand acc) #t))
+          (else
+           (loop (cdr xs) (+ i 1) (cons (car xs) acc) placed))))))
+
 (define (bm25-hit doc score)
   (hash "key" (hash-ref doc "key")
         "score" score
@@ -118,61 +130,103 @@
         "doc_id" (hash-ref doc "doc_id" "")
         "chunk_index" (hash-ref doc "chunk_index" 0)))
 
-; 文档侧 BM25 统计（词频/长度/df/avgdl）与查询无关，可缓存后重复使用。
-; 返回 (prepared df n avgdl)；prepared 每项是 prepare-doc 的不可变结果。
+; Issue #84: prepared docs are stored as
+;   (list docs-vector norms-vector postings n avgdl)
+; postings maps term -> (cons idf flat-vector), where flat-vector is
+; [doc-index tf doc-index tf ...]. Norms and idf are computed once at
+; prepare time with the same arithmetic as before; query scoring visits only
+; postings of query terms and accumulates into a local scores vector in
+; query-term order. BM25 parameters, scores, tie ordering and cache keys are
+; unchanged.
 (define (kb:prepare-docs docs)
-  (let ((prepared (map prepare-doc docs))
-        (df (hash)))
-    (let loop ((ps prepared) (n 0) (sum 0))
-      (if (null? ps)
-          (list prepared df n (if (= n 0) 1.0 (/ sum n)))
-          (begin
-            (add-df! df (list-ref (car ps) 3))
-            (loop (cdr ps) (+ n 1) (+ sum (list-ref (car ps) 2))))))))
-
-; Issue #82: compute norm once per document and idf once per query term instead
-; of inside every nested term loop.
-(define (bm25-fast terms counts dl avgdl n-docs idfs k1-norm)
-  (let ((norm (+ k1-norm (* kb:bm25-k1 kb:bm25-b (/ dl (if (> avgdl 0) avgdl 1.0))))))
-    (let loop ((ts terms) (score 0.0))
-      (if (null? ts)
-          score
-          (let ((tf (hash-ref counts (car ts) 0)))
-            (if (<= tf 0)
-                (loop (cdr ts) score)
-                (let ((idf (hash-ref idfs (car ts) 0.0)))
-                  (loop (cdr ts)
-                        (+ score (* idf (/ (* tf (+ kb:bm25-k1 1.0)) (+ tf norm))))))))))))
+  (let ((k1-norm (* kb:bm25-k1 (- 1.0 kb:bm25-b))))
+    (let loop ((ds docs) (i 0) (df (hash)) (post-lists (hash))
+               (dls (list)) (sum 0))
+      (if (null? ds)
+          (let* ((n i)
+                 (avgdl (if (= n 0) 1.0 (/ sum n)))
+                 (avg-div (if (> avgdl 0) avgdl 1.0))
+                 (norms
+                   (list->vector
+                     (map (lambda (dl)
+                            (+ k1-norm (* kb:bm25-k1 kb:bm25-b (/ dl avg-div))))
+                          (reverse dls))))
+                 (postings (hash)))
+            (let loop-terms ((ts (hash-keys df)))
+              (if (pair? ts)
+                  (let* ((term (car ts))
+                         (dfi (hash-ref df term 0))
+                         (idf (log (+ 1.0 (/ (+ (- n dfi) 0.5) (+ dfi 0.5)))))
+                         (entries (list->vector
+                                    (hash-ref post-lists term (list)))))
+                    (hash-set! postings term (cons idf entries))
+                    (loop-terms (cdr ts)))
+                  #f))
+            (list (list->vector docs) norms postings n avgdl))
+          (let* ((doc (car ds))
+                 (ct (term-counts (kb:features (hash-ref doc "text" ""))))
+                 (counts (car ct))
+                 (dl (list-ref ct 1))
+                 (terms (list-ref ct 2)))
+            (let loop-terms ((ts terms))
+              (if (pair? ts)
+                  (let* ((term (car ts))
+                         (tf (hash-ref counts term 1)))
+                    (hash-set! df term (+ (hash-ref df term 0) 1))
+                    (hash-set! post-lists term
+                               (cons i (cons tf (hash-ref post-lists term (list)))))
+                    (loop-terms (cdr ts)))
+                  #f))
+            (loop (cdr ds) (+ i 1) df post-lists (cons dl dls) (+ sum dl)))))))
 
 (define (kb:prepared-rank query prep top-k)
   (let* ((terms (kb:query-terms query))
-         (prepared (car prep))
-         (df (cadr prep))
-         (n (list-ref prep 2))
-         (avg (list-ref prep 3)))
-    (if (or (null? terms) (null? prepared))
+         (docs (list-ref prep 0))
+         (norms (list-ref prep 1))
+         (postings (list-ref prep 2))
+         (n (list-ref prep 3))
+         (k (if (and (number? top-k) (> top-k 0)) (as-int top-k) 5)))
+    (if (or (null? terms) (= n 0))
         (list)
-        (let ((idfs (let ((h (hash)))
-                      (let loop ((ts terms))
-                        (if (null? ts)
-                            h
-                            (let ((dfi (hash-ref df (car ts) 0)))
-                              (hash-set! h (car ts)
-                                         (log (+ 1.0 (/ (+ (- n dfi) 0.5) (+ dfi 0.5)))))
-                              (loop (cdr ts)))))))
-              (k1-norm (* kb:bm25-k1 (- 1.0 kb:bm25-b))))
-          (take-k
-            (sort-hits
-              (let collect ((rs prepared) (acc (list)))
-                (if (null? rs)
-                    acc
-                    (let* ((row (car rs))
-                           (doc (car row))
-                           (score (bm25-fast terms (list-ref row 1) (list-ref row 2)
-                                             avg n idfs k1-norm)))
-                      (collect (cdr rs)
-                               (if (> score 0) (cons (bm25-hit doc score) acc) acc))))))
-            top-k)))))
+        (let ((scores (make-vector n 0.0)))
+          (let loop-terms ((ts terms) (touched (list)))
+            (if (null? ts)
+                (let loop-touched ((ix touched) (top (list)))
+                  (if (null? ix)
+                      (let loop-top ((cs top) (acc (list)))
+                        (if (null? cs)
+                            (reverse acc)
+                            (let* ((cand (car cs))
+                                   (idx (list-ref cand 2))
+                                   (doc (vector-ref docs idx)))
+                              (loop-top (cdr cs)
+                                        (cons (bm25-hit doc (car cand)) acc)))))
+                      (let* ((idx (car ix))
+                             (score (vector-ref scores idx))
+                             (doc (vector-ref docs idx))
+                             (cand (list score (hash-ref doc "key" "") idx)))
+                        (loop-touched (cdr ix) (insert-top-k cand top k)))))
+                (let ((posting (hash-ref postings (car ts) #f)))
+                  (if (not posting)
+                      (loop-terms (cdr ts) touched)
+                      (let* ((idf (car posting))
+                             (entries (cdr posting))
+                             (elen (vector-length entries)))
+                        (let loop-e ((j 0) (acc-idxs touched))
+                          (if (>= j elen)
+                              (loop-terms (cdr ts) acc-idxs)
+                              (let* ((idx (vector-ref entries j))
+                                     (tf (vector-ref entries (+ j 1)))
+                                     (old (vector-ref scores idx))
+                                     (norm (vector-ref norms idx))
+                                     (part (* idf
+                                              (/ (* tf kb:bm25-k1-plus-1)
+                                                 (+ tf norm)))))
+                                (vector-set! scores idx (+ old part))
+                                (loop-e (+ j 2)
+                                        (if (= old 0.0)
+                                            (cons idx acc-idxs)
+                                            acc-idxs))))))))))))))
 
 (define *bm25-rank-cache* (hash))
 (define (kb:prepared-rank-cached query prep top-k cache-key)

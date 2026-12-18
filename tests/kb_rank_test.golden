@@ -1,0 +1,14 @@
+tie-order b aa ab ac
+tie-positive 4
+tie-same-score 1
+tie-k1 b
+tie-k3 b aa ab
+partial-k4 d0 d1 d2 d3
+partial-k0-default d0 d1 d2 d3 d4
+partial-k-neg-default d0 d1 d2 d3 d4
+partial-k-large 10
+no-match 
+order-invariant 1
+cache-same-key x
+cache-new-key x y
+cache-hit-equal 1

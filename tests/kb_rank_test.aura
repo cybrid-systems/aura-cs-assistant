@@ -1,0 +1,78 @@
+; #84: posting BM25 / partial top-k regression. Pure functions, no DB.
+(require "std/string" all:)
+(require "lib/kb/rank")
+
+(define (show name value)
+  (display name)
+  (display " ")
+  (display value)
+  (newline))
+
+(define (keys-of rows)
+  (let loop ((xs rows) (acc ""))
+    (if (null? xs)
+        acc
+        (loop (cdr xs)
+              (if (string=? acc "")
+                  (hash-ref (car xs) "key")
+                  (string-append acc " " (hash-ref (car xs) "key")))))))
+
+(define (score-of rows key)
+  (let loop ((xs rows))
+    (cond ((null? xs) 0.0)
+          ((string=? (hash-ref (car xs) "key") key)
+           (hash-ref (car xs) "bm25_score"))
+          (else (loop (cdr xs))))))
+
+(define (rank-docs q docs k)
+  (kb:prepared-rank q (kb:prepare-docs docs) k))
+
+(define ties
+  (list (hash "key" "b" "text" "退款 退款")
+        (hash "key" "aa" "text" "退款")
+        (hash "key" "ab" "text" "退款")
+        (hash "key" "c" "text" "安装")
+        (hash "key" "ac" "text" "退款")))
+(define tie-ranked (rank-docs "退款" ties 20))
+(show "tie-order" (keys-of tie-ranked))
+(show "tie-positive" (number->string (length tie-ranked)))
+(show "tie-same-score" (if (= (score-of tie-ranked "aa") (score-of tie-ranked "ac")) "1" "0"))
+(show "tie-k1" (keys-of (rank-docs "退款" ties 1)))
+(show "tie-k3" (keys-of (rank-docs "退款" ties 3)))
+
+(define many
+  (let loop ((i 0) (acc (list)))
+    (if (>= i 10)
+        (reverse acc)
+        (loop (+ i 1)
+              (cons (hash "key" (string-append "d" (number->string i)) "text" "退款")
+                    acc)))))
+(show "partial-k4" (keys-of (rank-docs "退款" many 4)))
+(show "partial-k0-default" (keys-of (rank-docs "退款" many 0)))
+(show "partial-k-neg-default" (keys-of (rank-docs "退款" many -1)))
+(show "partial-k-large" (number->string (length (rank-docs "退款" many 100))))
+(show "no-match" (keys-of (rank-docs "量子黑洞" many 5)))
+
+(define reversed (reverse ties))
+(show "order-invariant"
+      (if (and (= (length tie-ranked) (length (rank-docs "退款" reversed 20)))
+               (let loop ((a tie-ranked) (b (rank-docs "退款" reversed 20)))
+                 (cond ((and (null? a) (null? b)) #t)
+                       ((or (null? a) (null? b)) #f)
+                       ((and (string=? (hash-ref (car a) "key") (hash-ref (car b) "key"))
+                             (= (hash-ref (car a) "bm25_score") (hash-ref (car b) "bm25_score")))
+                        (loop (cdr a) (cdr b)))
+                       (else #f))))
+          "1" "0"))
+
+(define p1 (kb:prepare-docs (list (hash "key" "x" "text" "退款")
+                                 (hash "key" "y" "text" "安装"))))
+(define p2 (kb:prepare-docs (list (hash "key" "x" "text" "退款")
+                                 (hash "key" "y" "text" "退款 安装"))))
+(define c1 (kb:prepared-rank-cached "退款" p1 5 "docs-v1"))
+(define c2 (kb:prepared-rank-cached "退款" p2 5 "docs-v2"))
+(show "cache-same-key" (keys-of c1))
+(show "cache-new-key" (keys-of c2))
+(show "cache-hit-equal"
+      (if (= (score-of c1 "x") (score-of (kb:prepared-rank-cached "退款" p1 5 "docs-v1") "x"))
+          "1" "0"))
