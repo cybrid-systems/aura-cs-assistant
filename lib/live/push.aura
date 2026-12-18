@@ -25,12 +25,14 @@
 ; Issue #79: one full intake:live load per call, then apply stage/segment
 ; deltas in memory. Only loaded when the call has local subscribers.
 (define *live-views* (hash))
-(define *live-views-lock* #f)
+; Initialize the channel lock once at module load; lazy first-use creation
+; raced when several fibers entered with-cache-lock! concurrently (each
+; could create and recv a different channel, losing the token forever).
+(define *live-views-lock*
+  (let ((ch (channel:create 1)))
+    (channel:send ch 'live)
+    ch))
 (define (live:with-cache-lock! thunk)
-  (if (not *live-views-lock*)
-      (let ((ch (channel:create 1)))
-        (channel:send ch 'live)
-        (set! *live-views-lock* ch)))
   (channel:recv *live-views-lock*)
   (let ((r (try (cons #t (thunk)) (catch (e) (cons #f e)))))
     (channel:send *live-views-lock* 'live)

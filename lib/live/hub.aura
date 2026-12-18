@@ -28,10 +28,11 @@
   (let ((ch (channel:create 1)))
     (channel:send ch name)
     ch))
+; Eager module-load channel lock: lazy init raced on concurrent first
+; subscribe/publish fibers and could strand the token permanently.
+(set! *subs-mutex* (hub:channel-mutex! 'subs))
 
 (define (hub:with-subs-lock thunk)
-  (if (not *subs-mutex*)
-      (set! *subs-mutex* (hub:channel-mutex! 'subs)))
   (channel:recv *subs-mutex*)
   (let ((r (try (cons #t (thunk)) (catch (e) (cons #f e)))))
     (channel:send *subs-mutex* 'subs)
