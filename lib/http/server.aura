@@ -315,23 +315,29 @@
 
 ; 建议可见性轮询只需要 suggestions，不必每次构造完整快照（片断/告警/工单/
 ; 推荐/升级各查一遍）。坐席端短轮询走这里；完整视图仍由快照接口提供。
+(define *suggestions-cached-sql*
+  (string-append
+    "WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2) "
+    "SELECT json_build_object('suggestions', COALESCE((SELECT json_agg(json_build_object("
+    "'id', q.id, 'segment_index', q.segment_index, 'source', q.source, 'model', q.model, "
+    "'text', q.body, 'created_at_ms', q.created_at_ms, 'feedback', q.feedback, "
+    "'refs', q.kb_refs, 'final_text', q.final_text) ORDER BY q.id DESC) "
+    "FROM (SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs, final_text "
+    "FROM llm_suggestions WHERE cfg.ok IS NOT NULL AND tenant_id = $1 AND call_id = $2 ORDER BY id DESC LIMIT 5) q), '[]'::json))::text "
+    "FROM cfg"))
+
 (define (h-suggestions req)
   (let ((call (call-param req)))
     (if (not call)
         (json-out 400 (hash "error" "缺少 call_id"))
         (let* ((tenant (hash-ref req "tenant"))
-               (t (db:sql-quote tenant))
-               (k (db:sql-quote call))
-               (sql (string-append
-                     "SELECT json_build_object('suggestions', COALESCE((SELECT json_agg(json_build_object("
-                     "'id', q.id, 'segment_index', q.segment_index, 'source', q.source, 'model', q.model, "
-                     "'text', q.body, 'created_at_ms', q.created_at_ms, 'feedback', q.feedback, "
-                     "'refs', q.kb_refs, 'final_text', q.final_text) ORDER BY q.id DESC) "
-                     "FROM (SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs, final_text "
-                     "FROM llm_suggestions WHERE tenant_id = " t " AND call_id = " k " ORDER BY id DESC LIMIT 5) q), '[]'::json))::text"))
-               (rows (try (db:tenant-script-rows *pool* tenant sql) (catch (e) (list))))
-               (body (if (and (pair? rows) (pair? (car rows)) (string? (car (car rows))))
-                         (car (car rows))
+               (row (try (db:with-tenant-autocommit *pool* tenant
+                           (lambda (c)
+                             (db:one c *suggestions-cached-sql*
+                                     (list (string-append tenant "") (string-append call "")))))
+                         (catch (e) #f)))
+               (body (if (and (pair? row) (string? (car row)))
+                         (car row)
                          "{\"suggestions\":[]}")))
           (json-text-out 200 body)))))
 
