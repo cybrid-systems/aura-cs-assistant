@@ -49,7 +49,10 @@
         "kb_coalesced_total" "kb_pipeline_error_total"
         "pipeline_ticket_wait_ms_count" "pipeline_ticket_wait_ms_sum"
         "ticket_runtime_cache_hit_total" "ticket_runtime_cache_miss_total"
-        "ticket_queue_dropped_total" "db_roundtrips_total" "db_ping_total"))
+        "ticket_queue_dropped_total" "db_roundtrips_total" "db_ping_total"
+        "http_client_requests_total" "http_client_conn_new_total"
+        "http_client_conn_reused_total" "http_client_conn_reconnect_total"
+        "http_client_pool_evicted_total" "http_client_chunked_total"))
 
 (define *cells*
   (let loop ((ns metric-names) (h (hash)))

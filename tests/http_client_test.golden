@@ -1,0 +1,9 @@
+keep-1 200:hello
+keep-2 200:hello
+keep-reused 1
+chunk 200:hello world
+chunk-metric 1
+stale-new-connections 2
+stale-evicted 1
+requests 3
+idle-after-close 0

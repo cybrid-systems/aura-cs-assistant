@@ -1,0 +1,56 @@
+; Issue #86: outbound HTTP keep-alive pool, chunked framing, stale reconnect.
+(require "std/string" all:)
+(require "std/webhook" all:)
+(require "lib/http/client")
+(require "lib/metrics")
+
+(define (show name value)
+  (display name) (display " ") (display value) (newline))
+
+(define (body-of raw)
+  (if (hash? raw) (hash-ref raw "body" "") ""))
+
+(define (status-of raw)
+  (if (hash? raw) (hash-ref raw "status" 0) 0))
+
+(define (run)
+  (let* ((srv (webhook:make (hash "port" 0 "keep-alive" #t
+                                   "keepalive-timeout-ms" 50
+                                   "max-requests" 50))))
+    (webhook:route! srv "/keep" (list "GET")
+                    (lambda (req) (hash "status" 200 "body" "hello"
+                                        "headers" (hash "Content-Type" "text/plain"))))
+    (webhook:route! srv "/chunk" (list "GET")
+                    (lambda (req)
+                      (hash "status" 200
+                            "headers" (hash "Content-Type" "text/plain")
+                            "stream" (lambda (write!)
+                                       (write! "hello")
+                                       (write! " world")
+                                       #t))))
+    (let* ((started (webhook:start! srv))
+           (port (webhook:port srv))
+           (url (string-append "http://127.0.0.1:" (number->string port))))
+    (let* ((r1 (http:request "GET" (string-append url "/keep") "" (hash) 5))
+           (m1 (http:pool-stats))
+           (r2 (http:request "GET" (string-append url "/keep") "" (hash) 5))
+           (m2 (http:pool-stats)))
+      (show "keep-1" (string-append (number->string (status-of r1)) ":" (body-of r1)))
+      (show "keep-2" (string-append (number->string (status-of r2)) ":" (body-of r2)))
+      (show "keep-reused" (number->string (hash-ref m2 "reused_connections" 0)))
+      (fiber:sleep 180)
+      (let* ((r3 (http:request "GET" (string-append url "/chunk") "" (hash) 5))
+             (m3 (http:pool-stats)))
+        (show "chunk" (string-append (number->string (status-of r3)) ":" (body-of r3)))
+        (show "chunk-metric" (number->string (hash-ref m3 "chunked" 0)))
+        (show "stale-new-connections" (number->string (hash-ref m3 "new_connections" 0)))
+        (show "stale-evicted" (number->string (hash-ref m3 "evicted" 0)))
+        (show "requests" (number->string (hash-ref m3 "requests" 0)))))
+    (http:pool-close!)
+    (show "idle-after-close" (number->string (hash-ref (http:pool-stats) "idle" 0)))
+    (webhook:stop! srv)
+    #t)))
+
+(begin
+  (run)
+  (display ""))

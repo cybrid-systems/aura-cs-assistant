@@ -1,9 +1,18 @@
 ; 出站 HTTP。用 std/socket 的 fiber 感知 TCP(不在 libcurl 里阻塞调度 worker),
 ; 返回 {status, headers, body}。传输失败是以 http-request: 开头的错误。
+; Issue #86: HTTP/1.1 keep-alive by host:port with bounded idle pool,
+; chunked + content-length framing, stale-connection detection and one
+; idempotent reconnect retry.
 (require "std/bytes" all:)
 (require "std/socket" all:)
 (require "std/string" all:)
 (require "lib/util")
+(require "lib/metrics")
+
+(define *http-pool* (hash))
+(define *http-pool-max* (max 1 (env-num "CS_HTTP_POOL_MAX" 8)))
+(define *http-pool-max-total* (max 1 (env-num "CS_HTTP_POOL_MAX_TOTAL" 32)))
+(define *http-pool-idle-ms* (max 1 (env-num "CS_HTTP_POOL_IDLE_MS" 30000)))
 
 (define (auth-headers token)
   (let ((h (hash "Accept" "application/json" "Content-Type" "application/json")))
@@ -32,15 +41,33 @@
                    80)))
     (list host port (if (string=? path "") "/" path))))
 
+; Native string-index fast path; byte loop fallback only when the accumulated
+; bytes are not valid UTF-8 (e.g. a split binary body). Header lines are ASCII
+; so the char index equals the byte offset of the delimiter.
 (define (http:find-header-end b)
   (let ((n (bytes-length b)))
-    (let loop ((i 0))
-      (if (> (+ i 4) n)
-          -1
-          (if (and (= (bytes-ref b i) 13) (= (bytes-ref b (+ i 1)) 10)
-                   (= (bytes-ref b (+ i 2)) 13) (= (bytes-ref b (+ i 3)) 10))
-              i
-              (loop (+ i 1)))))))
+    (if (< n 4)
+        -1
+        (let ((native (try
+                        (let* ((s (bytes->string b))
+                               (i (string-index s "\r\n\r\n" 0)))
+                          (if (>= i 0)
+                              (string-byte-length (substring s 0 i))
+                              -1))
+                        (catch (e) -2))))
+          (cond
+            ((>= native 0) native)
+            ((= native -1) -1)
+            (else
+             (let loop ((i 0))
+               (if (> (+ i 4) n)
+                   -1
+                   (if (and (= (bytes-ref b i) 13)
+                            (= (bytes-ref b (+ i 1)) 10)
+                            (= (bytes-ref b (+ i 2)) 13)
+                            (= (bytes-ref b (+ i 3)) 10))
+                       i
+                       (loop (+ i 1)))))))))))
 
 (define (http:parse-head head)
   (let* ((lines (string-split head "\r\n"))
@@ -63,63 +90,339 @@
                   (loop (cdr ls)))
                 (loop (cdr ls))))))))
 
-(define (http:response-from buf he end)
-  (let* ((head (bytes->string (bytes-slice buf 0 he)))
-         (parsed (http:parse-head head))
-         (status (car parsed))
-         (headers (cadr parsed))
-         (body (bytes->string (bytes-slice buf (+ he 4) end))))
-    (if (= status 0)
-        "http-request: bad response"
-        (hash "status" status "headers" headers "body" body))))
+(define (http:header-ref headers name)
+  (if (not (hash? headers))
+      #f
+      (let ((lname (string-downcase name)))
+        (let loop ((ks (hash-keys headers)))
+          (cond ((null? ks) #f)
+                ((string=? (string-downcase (car ks)) lname)
+                 (hash-ref headers (car ks) #f))
+                (else (loop (cdr ks))))))))
 
-(define (http:read-response sock deadline)
-  (let loop ((buf (make-bytes 0)))
-    (let ((now (monotonic-ms)))
-      (if (>= now deadline)
-          "http-request: timeout"
-          (let ((got (try (tcp-recv-bytes-timeout sock 65536
-                                                  (max 1 (min 200 (- deadline now))))
-                          (catch (e) #f))))
-            (cond
-              ((bytes? got)
-               (let* ((next (bytes-append buf got))
-                      (he (http:find-header-end next)))
-                 (if (< he 0)
-                     (loop next)
-                     (let* ((head (bytes->string (bytes-slice next 0 he)))
-                            (parsed (http:parse-head head))
-                            (cl (hash-ref (cadr parsed) "content-length" #f))
-                            (need (if (and (string? cl)
-                                           (number? (string->number cl)))
-                                      (+ he 4 (as-int (string->number cl)))
-                                      -1)))
-                       (if (and (> need 0) (>= (bytes-length next) need))
-                           (http:response-from next he need)
-                           (loop next))))))
-              ((or (null? got) (eq? got #f))
-               (let ((he (http:find-header-end buf)))
-                 (if (>= he 0)
-                     (http:response-from buf he (bytes-length buf))
-                     (if (> (bytes-length buf) 0)
-                         "http-request: bad response"
-                         "http-request: truncated"))))
-              ((eq? got 'timeout) (loop buf))
-              (else (loop buf))))))))
+(define (http:header-close? headers)
+  (let ((v (http:header-ref headers "connection")))
+    (and (string? v) (string-contains? (string-downcase v) "close"))))
+
+(define (http:header-chunked? headers)
+  (let ((v (http:header-ref headers "transfer-encoding")))
+    (and (string? v) (string-contains? (string-downcase v) "chunked"))))
+
+(define (http:bytes-safe-string b)
+  (try (bytes->string b) (catch (e) "")))
+
+(define (http:find-crlf b start)
+  (let ((n (bytes-length b)))
+    (let loop ((i start))
+      (cond ((>= (+ i 1) n) -1)
+            ((and (= (bytes-ref b i) 13) (= (bytes-ref b (+ i 1)) 10)) i)
+            (else (loop (+ i 1)))))))
+
+(define (http:hex-parse raw)
+  (let* ((s (string-trim raw))
+         (semi (string-index s ";" 0))
+         (tok (if (>= semi 0) (substring s 0 semi) s))
+         (n (string-length tok)))
+    (if (= n 0)
+        -1
+        (let loop ((i 0) (v 0))
+          (if (>= i n)
+              v
+              (let* ((c (string-ref tok i))
+                     (d (cond ((and (>= c 48) (<= c 57)) (- c 48))
+                              ((and (>= c 65) (<= c 70)) (+ (- c 65) 10))
+                              ((and (>= c 97) (<= c 102)) (+ (- c 97) 10))
+                              (else -1))))
+                (if (< d 0)
+                    -1
+                    (loop (+ i 1) (+ (* v 16) d)))))))))
+
+(define (http:chunk-body parts)
+  (if (null? parts)
+      (make-bytes 0)
+      (apply bytes-append (reverse parts))))
+
+; → (need-more) | (error) | (done end body-bytes)
+(define (http:parse-chunked b start)
+  (let ((n (bytes-length b)))
+    (let loop ((pos start) (parts (list)))
+      (let ((crlf (http:find-crlf b pos)))
+        (if (< crlf 0)
+            (list 'need-more)
+            (let ((size (http:hex-parse (http:bytes-safe-string (bytes-slice b pos crlf)))))
+              (cond
+                ((< size 0) (list 'error))
+                ((= size 0)
+                 (let ((after (+ crlf 2)))
+                   (cond
+                     ((> (+ after 2) n) (list 'need-more))
+                     ((and (= (bytes-ref b after) 13)
+                           (= (bytes-ref b (+ after 1)) 10))
+                      (list 'done (+ after 2) (http:chunk-body parts)))
+                     (else
+                      ; trailer headers after the zero chunk, terminated by CRLF CRLF
+                      (let loop-tr ((i after))
+                        (cond
+                          ((> (+ i 4) n) (list 'need-more))
+                          ((and (= (bytes-ref b i) 13)
+                                (= (bytes-ref b (+ i 1)) 10)
+                                (= (bytes-ref b (+ i 2)) 13)
+                                (= (bytes-ref b (+ i 3)) 10))
+                           (list 'done (+ i 4) (http:chunk-body parts)))
+                          (else (loop-tr (+ i 1)))))))))
+                (else
+                 (let ((ds (+ crlf 2))
+                       (de (+ (+ crlf 2) size)))
+                   (cond
+                     ((> (+ de 2) n) (list 'need-more))
+                     ((and (= (bytes-ref b de) 13)
+                           (= (bytes-ref b (+ de 1)) 10))
+                      (loop (+ de 2) (cons (bytes-slice b ds de) parts)))
+                     (else (list 'error))))))))))))
+
+(define (http:response-ok status headers body reusable?)
+  (hash "status" status
+        "headers" headers
+        "body" (bytes->string body)
+        "reusable" (and reusable? #t)))
+
+(define (http:recv-more sock buf deadline)
+  (let ((left (- deadline (monotonic-ms))))
+    (if (<= left 0)
+        'expired
+        (let ((got (try (tcp-recv-bytes-timeout sock 65536 (max 1 (min 200 left)))
+                        (catch (e) #f))))
+          (cond
+            ((bytes? got) (bytes-append buf got))
+            ((or (null? got) (eq? got #f)) 'closed)
+            ((eq? got 'timeout) (http:recv-more sock buf deadline))
+            (else 'closed))))))
+
+(define (http:read-cl sock deadline status headers buf he cl base-reuse)
+  (let ((need (+ he 4 cl)))
+    (if (>= (bytes-length buf) need)
+        (http:response-ok status headers (bytes-slice buf (+ he 4) need)
+                          (and base-reuse (= (bytes-length buf) need)))
+        (let ((buf2 (http:recv-more sock buf deadline)))
+          (cond
+            ((bytes? buf2) (http:read-cl sock deadline status headers buf2 he cl base-reuse))
+            ((eq? buf2 'closed) "http-request: truncated")
+            (else "http-request: timeout"))))))
+
+(define (http:read-chunked sock deadline status headers buf he base-reuse)
+  (let ((st (http:parse-chunked buf (+ he 4))))
+    (cond
+      ((eq? (car st) 'need-more)
+       (let ((buf2 (http:recv-more sock buf deadline)))
+         (cond
+           ((bytes? buf2)
+            (http:read-chunked sock deadline status headers buf2 he base-reuse))
+           ((eq? buf2 'closed) "http-request: truncated")
+           (else "http-request: timeout"))))
+      ((eq? (car st) 'error) "http-request: bad chunked response")
+      (else
+       (let* ((end (cadr st))
+              (body (caddr st))
+              (extra? (> (bytes-length buf) end)))
+         (metrics:inc! "http_client_chunked_total")
+         (http:response-ok status headers body
+                           (and base-reuse (not extra?))))))))
+
+(define (http:read-until-close sock deadline status headers buf he)
+  (let ((buf2 (http:recv-more sock buf deadline)))
+    (cond
+      ((bytes? buf2)
+       (http:read-until-close sock deadline status headers buf2 he))
+      ((eq? buf2 'closed)
+       (http:response-ok status headers
+                         (bytes-slice buf (+ he 4) (bytes-length buf))
+                         #f))
+      (else "http-request: timeout"))))
+
+(define (http:read-response sock deadline method allow-reuse?)
+  (let ((head-only (string=? (string-upcase method) "HEAD")))
+    (let read-head ((buf (make-bytes 0)))
+      (let ((he (http:find-header-end buf)))
+        (if (< he 0)
+            (let ((buf2 (http:recv-more sock buf deadline)))
+              (cond
+                ((bytes? buf2) (read-head buf2))
+                ((eq? buf2 'closed)
+                 (if (> (bytes-length buf) 0)
+                     "http-request: bad response"
+                     "http-request: truncated"))
+                (else "http-request: timeout")))
+            (let* ((head (http:bytes-safe-string (bytes-slice buf 0 he)))
+                   (parsed (http:parse-head head))
+                   (status (car parsed))
+                   (headers (cadr parsed)))
+              (if (= status 0)
+                  "http-request: bad response"
+                  (let* ((http11? (string-prefix? head "HTTP/1.1 "))
+                         (base-reuse (and allow-reuse? http11?
+                                          (not (http:header-close? headers))))
+                         (chunked? (http:header-chunked? headers))
+                         (cl-raw (http:header-ref headers "content-length"))
+                         (no-body? (or head-only (= status 204) (= status 304)))
+                         (cl (if (and (not no-body?) (string? cl-raw)
+                                      (number? (string->number (string-trim cl-raw))))
+                                 (as-int (string->number (string-trim cl-raw)))
+                                 #f)))
+                    (cond
+                      (no-body?
+                       (let ((reuse? (and base-reuse
+                                          (= (bytes-length buf) (+ he 4)))))
+                         (http:response-ok status headers (make-bytes 0) reuse?)))
+                      (chunked?
+                       (if (= status 0)
+                           "http-request: bad response"
+                           (begin
+                             (if (>= (monotonic-ms) deadline)
+                                 "http-request: timeout"
+                                 (http:read-chunked sock deadline status headers buf he base-reuse)))))
+                      (cl
+                       (http:read-cl sock deadline status headers buf he cl base-reuse))
+                      (else
+                       (http:read-until-close sock deadline status headers buf he)))))))))))
+
+(define (http:close-sock sock)
+  (when (number? sock)
+    (try (tcp-close sock) (catch (e) #f))))
+
+(define (http:pool-total pool)
+  (let loop ((ks (hash-keys pool)) (n 0))
+    (if (null? ks)
+        n
+        (loop (cdr ks) (+ n (length (hash-ref pool (car ks) (list))))))))
+
+(define (http:pool-prune xs now)
+  (let loop ((ys xs) (acc (list)))
+    (if (null? ys)
+        (reverse acc)
+        (let* ((e (car ys))
+               (sock (car e))
+               (at (cdr e)))
+          (if (> (- now at) *http-pool-idle-ms*)
+              (begin
+                (http:close-sock sock)
+                (metrics:inc! "http_client_pool_evicted_total")
+                (loop (cdr ys) acc))
+              (loop (cdr ys) (cons e acc)))))))
+
+(define (http:pool-take! key)
+  (let loop ()
+    (let* ((now (monotonic-ms))
+           (xs (http:pool-prune (hash-ref *http-pool* key (list)) now)))
+      (if (null? xs)
+          (begin
+            (if (hash-has-key? *http-pool* key)
+                (set! *http-pool* (hash-remove *http-pool* key))
+                #f)
+            #f)
+          (let* ((e (car xs))
+                 (rest (cdr xs))
+                 (sock (car e)))
+            (if (null? rest)
+                (set! *http-pool* (hash-remove *http-pool* key))
+                (set! *http-pool* (hash-set *http-pool* key rest)))
+            ; wait-fd read with 0ms: timeout means idle/open, ready means
+            ; EOF or stray bytes, both require discarding the connection.
+            (let ((alive? (try (eq? (wait-fd sock 1 0) 'timeout)
+                               (catch (e) #f))))
+              (if alive?
+                  (begin (metrics:inc! "http_client_conn_reused_total") sock)
+                  (begin
+                    (http:close-sock sock)
+                    (metrics:inc! "http_client_pool_evicted_total")
+                    (loop)))))))))
+
+(define (http:pool-put! key sock)
+  (if (not (number? sock))
+      #f
+      (let* ((now (monotonic-ms))
+             (xs (http:pool-prune (hash-ref *http-pool* key (list)) now))
+             (total (http:pool-total *http-pool*)))
+        (if (and (< (length xs) *http-pool-max*)
+                 (< total *http-pool-max-total*))
+            (set! *http-pool* (hash-set *http-pool* key (cons (cons sock now) xs)))
+            (begin
+              (http:close-sock sock)
+              (metrics:inc! "http_client_pool_evicted_total")))
+        #t)))
+
+(define (http:pool-close!)
+  (let loop ((ks (hash-keys *http-pool*)))
+    (if (null? ks)
+        #t
+        (begin
+          (for-each (lambda (e) (http:close-sock (car e)))
+                    (hash-ref *http-pool* (car ks) (list)))
+          (loop (cdr ks)))))
+  (set! *http-pool* (hash))
+  #t)
+
+(define (http:pool-stats)
+  (hash "requests" (metrics:value "http_client_requests_total")
+        "new_connections" (metrics:value "http_client_conn_new_total")
+        "reused_connections" (metrics:value "http_client_conn_reused_total")
+        "reconnects" (metrics:value "http_client_conn_reconnect_total")
+        "evicted" (metrics:value "http_client_pool_evicted_total")
+        "chunked" (metrics:value "http_client_chunked_total")
+        "idle" (http:pool-total *http-pool*)))
+
+(define (http:idempotent-method? method)
+  (let ((m (string-upcase method)))
+    (or (string=? m "GET") (string=? m "HEAD") (string=? m "PUT")
+        (string=? m "DELETE") (string=? m "OPTIONS"))))
+
+(define (http:attempt sock method path req-text deadline allow-reuse?)
+  (let ((sent (try (tcp-send sock req-text) (catch (e) -1))))
+    (if (not (and (number? sent) (>= sent 0)))
+        "http-request: send failed"
+        (try (http:read-response sock deadline method allow-reuse?)
+             (catch (e)
+               (if (string? e)
+                   (string-append "http-request: " e)
+                   "http-request: failed"))))))
+
+(define (http:finish-response raw key sock)
+  (if (hash? raw)
+      (let ((reuse? (and (hash-ref raw "reusable" #f) #t)))
+        (if reuse?
+            (http:pool-put! key sock)
+            (http:close-sock sock))
+        (hash "status" (hash-ref raw "status" 0)
+              "headers" (hash-ref raw "headers" (hash))
+              "body" (hash-ref raw "body" "")))
+      (begin
+        (http:close-sock sock)
+        raw)))
+
+(define (http:connect host port)
+  (try (tcp-connect host port) (catch (e) #f)))
 
 (define (http:request method url body headers timeout-sec)
-  (let* ((sec (if (and (number? timeout-sec) (>= timeout-sec 1)) (as-int timeout-sec) 30))
+  (let* ((sec (if (and (number? timeout-sec) (>= timeout-sec 1))
+                  (as-int timeout-sec)
+                  30))
          (parts (http:url-parts url))
          (host (car parts))
          (port (cadr parts))
          (path (caddr parts))
          (body (if (string? body) body ""))
          (hdrs (if (hash? headers) (hash-copy headers) (hash)))
+         (conn-h (http:header-ref hdrs "connection"))
+         (allow-reuse? (not (and (string? conn-h)
+                                 (string-contains? (string-downcase conn-h) "close"))))
+         (key (string-append host ":" (number->string port)))
+         (method (string-upcase method))
          (deadline (+ (monotonic-ms) (* sec 1000))))
-    (if (not (hash-has-key? hdrs "Host"))
+    (if (not (http:header-ref hdrs "host"))
         (hash-set! hdrs "Host" (if (= port 80) host (string-append host ":" (number->string port))))
         #f)
-    (hash-set! hdrs "Connection" "close")
+    (if (not conn-h)
+        (hash-set! hdrs "Connection" "keep-alive")
+        #f)
     (hash-set! hdrs "Content-Length" (number->string (bytes-length (string->bytes body))))
     (let ((header-text
            (let loop ((ks (hash-keys hdrs)) (acc ""))
@@ -127,20 +430,37 @@
                  acc
                  (let ((v (hash-ref hdrs (car ks) "")))
                    (loop (cdr ks)
-                         (string-append acc (car ks) ": " (if (string? v) v "") "\r\n")))))))
-      (let ((sock (try (tcp-connect host port) (catch (e) #f))))
-        (if (not (number? sock))
-            "http-request: connect failed"
-            (let ((r (try
-                      (begin
-                        (tcp-send sock
-                                  (string-append (string-upcase method) " " path " HTTP/1.1\r\n"
-                                                 header-text "\r\n" body))
-                        (http:read-response sock deadline))
-                      (catch (e)
-                        (if (string? e) (string-append "http-request: " e) "http-request: failed")))))
-              (try (tcp-close sock) (catch (e) #f))
-              r))))))
+                         (string-append acc (car ks) ": "
+                                        (if (string? v) v "") "\r\n")))))))
+      (let ((req-text (string-append method " " path " HTTP/1.1\r\n"
+                                     header-text "\r\n" body)))
+        (metrics:inc! "http_client_requests_total")
+        (let ((pooled (http:pool-take! key)))
+          (if (number? pooled)
+              (let ((r (http:attempt pooled method path req-text deadline allow-reuse?)))
+                (if (and (string? r) (http:idempotent-method? method))
+                    (begin
+                      (http:close-sock pooled)
+                      (metrics:inc! "http_client_conn_reconnect_total")
+                      (let ((sock2 (http:connect host port)))
+                        (if (not (number? sock2))
+                            "http-request: connect failed"
+                            (begin
+                              (metrics:inc! "http_client_conn_new_total")
+                              (http:finish-response
+                                (http:attempt sock2 method path req-text
+                                              (+ (monotonic-ms) (* sec 1000))
+                                              allow-reuse?)
+                                key sock2)))))
+                    (http:finish-response r key pooled)))
+              (let ((sock (http:connect host port)))
+                (if (not (number? sock))
+                    "http-request: connect failed"
+                    (begin
+                      (metrics:inc! "http_client_conn_new_total")
+                      (http:finish-response
+                        (http:attempt sock method path req-text deadline allow-reuse?)
+                        key sock))))))))))
 
 (define (http:status raw)
   (cond ((and (hash? raw) (number? (hash-ref raw "status" #f)))
