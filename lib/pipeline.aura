@@ -484,6 +484,7 @@
                                    (env-num "CS_PIPELINE_KBWRITE_QUEUE" 2048)
                                    (list tenant call seg text hits now)
                                    "kb_write_queue_dropped_total")))
+        (metrics:set! "kb_write_queue_depth" (atomic:counter-value *kbwrite-depth*))
         (if (not ok)
             (begin (pipeline:kbwrite-persist! pool tenant call seg text hits now) #t)
             #t))))
@@ -494,6 +495,7 @@
           #f
           (begin
             (atomic:add! *kbwrite-depth* -1)
+            (metrics:set! "kb_write_queue_depth" (atomic:counter-value *kbwrite-depth*))
             (let* ((tenant (car task)) (call (cadr task))
                    (seg (list-ref task 2)) (text (list-ref task 3))
                    (hits (list-ref task 4)) (now (list-ref task 5)))

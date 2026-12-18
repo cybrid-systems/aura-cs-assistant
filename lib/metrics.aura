@@ -48,6 +48,7 @@
         "kb_feedback_cache_hit_total" "kb_feedback_cache_miss_total"
         "kb_coalesced_total" "kb_pipeline_error_total"
         "kb_write_retry_total" "kb_write_error_total" "kb_write_queue_dropped_total"
+        "kb_write_queue_depth"
         "ticket_coalesced_total"
         "pipeline_ticket_wait_ms_count" "pipeline_ticket_wait_ms_sum"
         "ticket_runtime_cache_hit_total" "ticket_runtime_cache_miss_total"
