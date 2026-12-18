@@ -77,12 +77,8 @@
           "doc_id" doc
           "chunk_index" idx)))
 
-(define (kb-version-keys-sql tenant)
-  (let ((t (db:sql-quote tenant)))
-    (string-append
-      "SELECT (SELECT count(*)::text || ':' || COALESCE(max(updated_at_ms), 0)::text || ':' || COALESCE(sum(version), 0)::text || ':' || (SELECT count(*) FROM kb_chunks ch WHERE ch.tenant_id = "
-      t "::text)::text FROM kb_docs WHERE tenant_id = " t "::text), "
-      "(SELECT count(*)::text || ':' || COALESCE(sum(CASE WHEN action = 'adopt' THEN 1 WHEN action = 'dismiss' THEN -1 ELSE 0 END), 0)::text || ':' || COALESCE(max(created_at_ms), 0)::text FROM kb_feedback WHERE tenant_id = " t "::text)")))
+(define (kb-version-keys-query)
+"WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2) SELECT q.dk, q.fk FROM cfg CROSS JOIN LATERAL (SELECT (SELECT count(*)::text || ':' || COALESCE(max(updated_at_ms), 0)::text || ':' || COALESCE(sum(version), 0)::text || ':' || (SELECT count(*) FROM kb_chunks ch WHERE ch.tenant_id = $1)::text FROM kb_docs WHERE tenant_id = $1) AS dk, (SELECT count(*)::text || ':' || COALESCE(sum(CASE WHEN action = 'adopt' THEN 1 WHEN action = 'dismiss' THEN -1 ELSE 0 END), 0)::text || ':' || COALESCE(max(created_at_ms), 0)::text FROM kb_feedback WHERE tenant_id = $1) AS fk WHERE cfg.ok IS NOT NULL) q")
 
 (define (load-docs-sql tenant)
   (let ((t (db:sql-quote tenant)))
@@ -134,11 +130,11 @@
           "chunk_index" idx)))
 
 (define (vector-hit-rows c tenant vec top-k vp dim)
-  (if (or (not (vector? vec)) (embed:blank? vec))
-      (list)
-      (db:all c
-        "SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category, (c.embedding <=> $2) FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id WHERE c.tenant_id = $1 AND vector_dims(c.embedding) = $4 ORDER BY c.embedding <=> $2 LIMIT $3"
-        (list tenant vp top-k dim))))
+(if (or (not (vector? vec)) (embed:blank? vec))
+(list)
+(db:all c
+"WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2) SELECT q.doc_id, q.chunk_index, q.body, q.title, q.category, q.dist FROM cfg CROSS JOIN LATERAL (SELECT c.doc_id, c.chunk_index, c.body, d.title, d.category, (c.embedding <=> $2) AS dist FROM kb_chunks c JOIN kb_docs d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id WHERE cfg.ok IS NOT NULL AND c.tenant_id = $1 AND vector_dims(c.embedding) = $4 ORDER BY c.embedding <=> $2 LIMIT $3) q"
+(list tenant vp top-k dim))))
 
 (define (vector-hits c tenant vec top-k . binary-param)
   (let ((vp (if (pair? binary-param) (car binary-param) (pg-vector-binary vec))))
@@ -159,7 +155,16 @@
 ; starved the 8-slot pool under concurrent searches and made unrelated
 ; requests (sessions, rules, live pushes) time out behind them.
 (define *query-vec-cache* (hash))
-
+(define *query-vec-bin-cache* (hash))
+(define (kb:query-vector-binary query vec)
+(let ((hit (hash-ref *query-vec-bin-cache* query 'miss)))
+(if (not (eq? hit 'miss))
+hit
+(let ((vp (pg-vector-binary vec)))
+(if (< (hash-length *query-vec-bin-cache*) 256)
+(set! *query-vec-bin-cache* (hash-set *query-vec-bin-cache* query vp))
+#f)
+vp))))
 
 (define (kb:query-vector query)
   (if (or (not (string? query)) (null? (kb:features query)))
@@ -184,9 +189,32 @@
                    #t)
             (error "pgvector 没有装上")))))
 
+(define *vec-hit-cache* (hash))
+(define *fuse-cache* (hash))
+(define *kb-result-cache-max* 512)
+(define (kb-result-cache-key tenant query k)
+  (string-append (if (string? tenant) tenant "") "|"
+                 (if (string? query) query "") "|"
+                 (number->string (as-int k))))
+(define (kb-result-cache-get cache key dkey)
+  (if (not (and (string? dkey) (string? key)))
+      'miss
+      (let ((ce (hash-ref cache key #f)))
+        (if (and (hash? ce)
+                 (string=? (hash-ref ce "docs_key" "") dkey))
+            (hash-ref ce "rows" (list))
+            'miss))))
+(define (kb-result-cache-add cache key dkey rows)
+  (if (and (string? key) (string? dkey)
+           (or (not (eq? (hash-ref cache key 'miss) 'miss))
+               (< (hash-length cache) *kb-result-cache-max*)))
+      (hash-set cache key (hash "docs_key" dkey "rows" rows))
+      cache))
+
 ; Issue #85: TTL cache avoids the 3-way version-key aggregate SQL on the
 ; hot path; binary vector parameter is sent through the cached extended
-; query path (one connection/transaction, no 512-dim SQL literal).
+; query path on misses. Deterministic vector/fuse results are reused under
+; the same docs_key (local writes invalidate immediately).
 (define (kb:rank-script pool tenant query top-k vec)
   (let* ((k (if (and (number? top-k) (> top-k 0)) (as-int top-k) kb:search-k))
          (t0 (current-time-ms))
@@ -198,23 +226,36 @@
                         (kb-cache-fresh? docs-hit now)
                         (kb-cache-fresh? fb-hit now)))
          (need-keys? (and cache? (not ttl-hit?)))
-         (vp (pg-vector-binary vec))
-         (probe (db:with-tenant-fixed pool tenant
-                  (lambda (c)
-                    (let* ((vec-rows (vector-hit-rows c tenant vec k vp (vector-length vec)))
-                           (tk0 (current-time-ms))
-                           (key-rows (if need-keys?
-                                         (db:all c (kb-version-keys-sql tenant) (list))
-                                         (list)))
-                           (tk1 (current-time-ms)))
-                      (list vec-rows key-rows
-                            (if need-keys? (- tk1 tk0) 0))))))
+         (base-keys (if ttl-hit?
+                        (list (hash-ref docs-hit "key" "")
+                              (hash-ref fb-hit "key" ""))
+                        #f))
+         (ttl-dkey (if base-keys (car base-keys) #f))
+         (res-key (kb-result-cache-key tenant query k))
+         (vec-cached (and cache? ttl-hit?
+                          (kb-result-cache-get *vec-hit-cache* res-key ttl-dkey)))
+         (need-vec? (not (list? vec-cached)))
+         (vp (kb:query-vector-binary query vec))
+         (probe (if (and ttl-hit? (not need-vec?))
+                    (begin (metrics:inc! "kb_vec_cache_hit_total")
+                           (list vec-cached (list) 0))
+                    (db:with-tenant-autocommit pool tenant
+                      (lambda (c)
+                        (let* ((vec-rows (if need-vec?
+                                             (vector-hit-rows c tenant vec k vp (vector-length vec))
+                                             (list)))
+                               (tk0 (current-time-ms))
+                               (key-rows (if need-keys?
+                                             (db:all c (kb-version-keys-query) (list tenant))
+                                             (list)))
+                               (tk1 (current-time-ms)))
+                          (list vec-rows key-rows
+                                (if need-keys? (- tk1 tk0) 0)))))))
          (vec-rows (car probe))
          (key-rows (cadr probe))
          (key-ms (list-ref probe 2))
          (keys (if ttl-hit?
-                   (list (hash-ref docs-hit "key" "")
-                         (hash-ref fb-hit "key" ""))
+                   base-keys
                    (if cache? (kb-version-keys-from-rows key-rows) #f)))
          (dkey (if (and keys (car keys)) (car keys) #f))
          (fbkey (if (and keys (cadr keys)) (cadr keys) #f))
@@ -241,8 +282,23 @@
          (t-bm25 (current-time-ms))
          (vh (map vec-hit vec-rows))
          (t-vec (current-time-ms))
-         (fused (if (null? docs) (list) (kb:fuse bm vh k)))
+         (fuse-cached (and cache? (kb-result-cache-get *fuse-cache* res-key dkey)))
+         (fused (cond
+                  ((null? docs) (list))
+                  ((not (eq? fuse-cached 'miss))
+                   (metrics:inc! "kb_fuse_cache_hit_total")
+                   fuse-cached)
+                  (else
+                   (let ((res (kb:fuse bm vh k)))
+                     (if (and cache? dkey)
+                         (set! *fuse-cache*
+                               (kb-result-cache-add *fuse-cache* res-key dkey res)))
+                     res))))
          (t-fuse (current-time-ms)))
+    (if (and cache? dkey (or (not ttl-hit?) need-vec?))
+        (set! *vec-hit-cache*
+              (kb-result-cache-add *vec-hit-cache* res-key dkey vec-rows))
+        #f)
     (if need-keys? (metrics:inc! "kb_cache_version_check_total") #f)
     (metrics:observe! "kb_cache_key_ms" key-ms)
     (metrics:observe! "kb_rank_load_ms" (- t-load t0))
@@ -350,10 +406,11 @@
             (let loop ((hs hits) (acc (list)))
               (if (null? hs)
                   acc
-                  (let ((h (car hs)))
-                    (hash-set! h "score" (* (hash-ref h "score" 0)
-                                           (+ 1.0 (feedback-prior h stats tenant))))
-                    (loop (cdr hs) (prior-insert h acc)))))))))
+                  (let* ((h (car hs))
+                         (h2 (hash-set h "score"
+                                       (* (hash-ref h "score" 0)
+                                          (+ 1.0 (feedback-prior h stats tenant))))))
+                    (loop (cdr hs) (prior-insert h2 acc)))))))))
 
 (define (kb:join-sql xs sep)
   (let loop ((ys xs) (acc ""))

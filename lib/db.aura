@@ -472,6 +472,22 @@
             (metrics:observe! "db_txn_ms" (- (current-time-ms) t-txn))
             v))))))
 
+; Issue #85: single-statement RLS-safe query path. The statement itself sets
+; tenant-local config in a MATERIALIZED CTE; no BEGIN/COMMIT round trips.
+(define (db:with-tenant-autocommit pool tenant proc)
+  (let ((t-wait (current-time-ms)))
+    (pg-with-connection pool
+      (lambda (c)
+        (metrics:observe! "db_conn_wait_ms" (- (current-time-ms) t-wait))
+        (db:ensure-clean! c)
+        (if (string=? (pg-status c) "T")
+            (begin
+              (db:exec c
+                       "SELECT set_config('app.tenant_id', $1, true), set_config('app.admin', '0', true)"
+                       (list (string-append tenant "")))
+              (proc c))
+            (proc c))))))
+
 ; Admin work that must not depend on the process-global *ctx-admin* flag:
 ; every statement sets app.admin explicitly inside its own transaction.
 (define (db:with-admin-fixed pool proc)
