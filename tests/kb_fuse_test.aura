@@ -1,0 +1,84 @@
+; #88: RRF fuse semantics (ties, duplicate docs, empty, bad-hit skip, top-k).
+(require "std/string" all:)
+(require "lib/util")
+(require "lib/metrics")
+(require "lib/kb/rank")
+
+(define (show name value)
+  (display name) (display " ") (display value) (newline))
+
+(define (keys-of rows sep)
+  (let loop ((xs rows) (acc ""))
+    (if (null? xs)
+        acc
+        (let ((k (hash-ref (car xs) "key" "")))
+          (loop (cdr xs) (if (string=? acc "") k (string-append acc sep k)))))))
+
+(define (run)
+  (show "empty-fuse"
+        (if (and (null? (kb:fuse (list) (list) 5))
+                 (null? (kb:rrf-fuse (list) (list))))
+            "1" "0"))
+  (show "tie-order"
+        (keys-of (kb:fuse (list (hash "key" "b" "bm25_score" 2))
+                          (list (hash "key" "a" "vec_score" 0.8)) 5) " "))
+  (let ((rows (kb:fuse
+                (list (hash "key" "a" "bm25_score" 3 "title" "A1" "snippet" "S1")
+                      (hash "key" "a" "bm25_score" 5 "title" "A2" "snippet" "S2"))
+                (list) 5)))
+    (show "dup-count" (number->string (length rows)))
+    (show "dup-title" (hash-ref (car rows) "title" ""))
+    (show "dup-snippet" (hash-ref (car rows) "snippet" ""))
+    (show "dup-bm25" (number->string (hash-ref (car rows) "bm25_score" 0)))
+    (show "dup-score"
+          (if (< (abs (- (hash-ref (car rows) "score" 0)
+                         (+ (/ 1.0 61.0) (/ 1.0 62.0)))) 0.000001)
+              "1" "0")))
+  (let ((rows (kb:fuse
+                (list (hash "key" "a" "bm25_score" 1))
+                (list (hash "key" "a" "vec_score" 0.8 "title" "T"
+                            "snippet" "S" "doc_id" "D" "chunk_index" 2))
+                5)))
+    (show "meta-fill"
+          (string-append (hash-ref (car rows) "title" "") ":"
+                         (hash-ref (car rows) "snippet" "") ":"
+                         (hash-ref (car rows) "doc_id" "") ":"
+                         (number->string (hash-ref (car rows) "chunk_index" 0)))))
+  (show "filter-keys"
+        (keys-of (kb:fuse
+                  (list (hash "key" "a" "bm25_score" 0)
+                        (hash "key" "b" "bm25_score" 1))
+                  (list (hash "key" "a" "vec_score" 0.19)
+                        (hash "key" "a" "vec_score" 0.2))
+                  5) " "))
+  (show "topk-10"
+        (keys-of (kb:fuse
+                  (list (hash "key" "a" "bm25_score" 1)
+                        (hash "key" "b" "bm25_score" 1)
+                        (hash "key" "c" "bm25_score" 1)
+                        (hash "key" "d" "bm25_score" 1)
+                        (hash "key" "e" "bm25_score" 1))
+                  (list (hash "key" "f" "vec_score" 0.5)
+                        (hash "key" "g" "vec_score" 0.5)
+                        (hash "key" "h" "vec_score" 0.5)
+                        (hash "key" "i" "vec_score" 0.5)
+                        (hash "key" "j" "vec_score" 0.5))
+                  3) " "))
+  (let ((bad0 (metrics:value "kb_bad_hit_total")))
+    (let ((rows (kb:fuse
+                  (list (hash "key" "a" "bm25_score" 1))
+                  (list (hash "vec_score" 0.9 "title" "BAD")
+                        (hash "key" "c" "vec_score" 0.5))
+                  5)))
+      (show "bad-keys" (keys-of rows " "))
+      (show "bad-metric-delta"
+            (number->string (- (metrics:value "kb_bad_hit_total") bad0)))))
+  (show "rrf-no-filter"
+        (keys-of (kb:rrf-fuse
+                  (list (hash "key" "z" "bm25_score" 0 "title" "Z"))
+                  (list (hash "key" "y" "vec_score" 0.01 "title" "Y"))) " "))
+  #t)
+
+(begin
+  (run)
+  (display ""))

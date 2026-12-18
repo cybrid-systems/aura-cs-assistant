@@ -1,0 +1,14 @@
+empty-fuse 1
+tie-order a b
+dup-count 1
+dup-title A1
+dup-snippet S1
+dup-bm25 5
+dup-score 1
+meta-fill T:S:D:2
+filter-keys a b
+topk-10 a f b
+kb: drop fused hit without key field=vec_score hit={"title":"BAD","vec_score":0.9}
+bad-keys a c
+bad-metric-delta 1
+rrf-no-filter y z
