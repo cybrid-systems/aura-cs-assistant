@@ -1,0 +1,52 @@
+; #87 local regression: recent transcript ring, ticket debounce coalescing,
+; and async KB write retry metrics on failure.
+(require "std/string" all:)
+(require "lib/util")
+(require "lib/metrics")
+(require "lib/llm/suggest")
+(require "lib/pipeline")
+
+(define (show name value)
+  (display name) (display " ") (display value) (newline))
+
+(define (run)
+  (llm:reset-recent! "t1" "c1")
+  (llm:remember-segment! #f "t1" "c1" 0 "agent" "a0")
+  (llm:remember-segment! #f "t1" "c1" 1 "customer" "b1")
+  (llm:remember-segment! #f "t1" "c1" 1 "customer" "b1-edit")
+  (let* ((rs (llm:recent #f "t1" "c1"))
+         (first (if (pair? rs) (car rs) (hash))))
+    (show "recent-count" (number->string (length rs)))
+    (show "recent-first" (hash-ref first "text" ""))
+    (show "recent-second-speaker" (hash-ref (cadr rs) "speaker" "")))
+  (llm:reset-recent! "t1" "c2")
+  (let loop ((i 0))
+    (if (>= i 10)
+        #t
+        (begin (llm:remember-segment! #f "t1" "c2" i "customer"
+                                      (string-append "s" (number->string i)))
+               (loop (+ i 1)))))
+  (let ((rs (llm:recent #f "t1" "c2")))
+    (show "ring-cap" (number->string (length rs)))
+    (show "ring-newest" (hash-ref (car rs) "text" ""))
+    (show "ring-oldest" (hash-ref (list-ref rs 7) "text" "")))
+
+  (pipeline:start! #f)
+  (let ((c0 (metrics:value "ticket_coalesced_total")))
+    (pipeline:enqueue-ticket! #f "t1" "call-deb" 0)
+    (pipeline:enqueue-ticket! #f "t1" "call-deb" 0)
+    (show "ticket-coalesced-delta"
+          (number->string (- (metrics:value "ticket_coalesced_total") c0))))
+  (let ((r0 (metrics:value "kb_write_retry_total"))
+        (e0 (metrics:value "kb_write_error_total")))
+    (pipeline:kbwrite-persist! #f "t1" "call-err" 0 "text" (list) 0)
+    (show "kb-write-retry-delta"
+          (number->string (- (metrics:value "kb_write_retry_total") r0)))
+    (show "kb-write-error-delta"
+          (number->string (- (metrics:value "kb_write_error_total") e0))))
+  (pipeline:stop!)
+  #t)
+
+(begin
+  (run)
+  (display ""))

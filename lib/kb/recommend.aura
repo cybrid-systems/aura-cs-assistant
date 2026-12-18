@@ -387,7 +387,27 @@
     (db:sql-value tenant) "," (db:sql-value call) "," (db:sql-value (as-int seg)) ","
     (db:sql-value text) "," (db:sql-value top) "," (db:sql-value (as-int now)) ")"))
 
-(define (kb:on-customer-final! pool tenant call seg text . guard)
+(define (kb:final-write-sqls tenant call seg text hits now)
+  (let* ((top (if (pair? hits) (hash-ref (car hits) "score" 0) 0))
+         (sqls (append
+                 (if (pair? hits)
+                     (list (kb:insert-hits-sql tenant call seg hits now))
+                     (list))
+                 (if (< top (kb:miss-threshold))
+                     (list (kb:log-miss-sql tenant call seg text top now))
+                     (list)))))
+    sqls))
+
+(define (kb:persist-final! pool tenant call seg text hits now)
+  (let ((sqls (kb:final-write-sqls tenant call seg text (if (list? hits) hits (list)) now)))
+    (if (pair? sqls)
+        (db:tenant-script-results pool tenant sqls)
+        #f)
+    #t))
+
+; Issue #87: rank path returns hits without waiting for recommendation/miss
+; persistence; pipeline durably writes them through a retrying worker.
+(define (kb:on-customer-final-rank! pool tenant call seg text . guard)
   (let* ((t-embed (current-time-ms))
          (vec (kb:query-vector text))
          (t-db (current-time-ms))
@@ -399,23 +419,19 @@
                      (if (or (not (string? text)) (not (vector? vec)))
                          (list)
                          (kb:rank-script pool tenant text kb:live-k vec))))))
-    (if (not stale?)
-        (let* ((now (as-int (current-time-ms)))
-               (top (if (pair? hits) (hash-ref (car hits) "score" 0) 0))
-               (sqls (append
-                       (if (pair? hits)
-                           (list (kb:insert-hits-sql tenant call seg hits now))
-                           (list))
-                       (if (< top (kb:miss-threshold))
-                           (list (kb:log-miss-sql tenant call seg text top now))
-                           (list)))))
-          (if (pair? sqls)
-              (db:tenant-script-results pool tenant sqls)
-              #f))
-        #f)
     (metrics:observe! "kb_final_embed_ms" (- t-db t-embed))
     (metrics:observe! "kb_final_db_ms" (- (current-time-ms) t-db))
     (if stale? 'stale hits)))
+
+(define (kb:on-customer-final! pool tenant call seg text . guard)
+  (let ((r (if (pair? guard)
+               (kb:on-customer-final-rank! pool tenant call seg text (car guard))
+               (kb:on-customer-final-rank! pool tenant call seg text))))
+    (if (eq? r 'stale)
+        r
+        (begin
+          (kb:persist-final! pool tenant call seg text r (as-int (current-time-ms)))
+          r))))
 
 (define (text-or v)
   (if (string? v) v ""))

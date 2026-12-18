@@ -142,6 +142,7 @@
 
 (define (intake:start pool tenant call agent t0 . refresh)
   (let ((do-refresh (if (pair? refresh) (car refresh) #t)))
+    (llm:reset-recent! tenant call)
     (if (not do-refresh)
         ; Issue #26/#79: INSERT+SELECT merged into RETURNING, and the
         ; transaction/context/statement/commit run in one scripted RTT.
@@ -418,12 +419,16 @@
   (let ((do-refresh (if (pair? refresh) (car refresh) #t)))
     (if (not final?)
         (intake:segment-plain pool tenant call seg speaker text start-ms end-ms)
-        (let ((rules (policy:risk-map tenant)))
-          (if (hash? rules)
-              (intake:segment-final-script pool tenant call seg speaker text start-ms end-ms
-                                           do-refresh rules)
-              (intake:segment-final-tx pool tenant call seg speaker text start-ms end-ms
-                                       do-refresh))))))
+        (let* ((rules (policy:risk-map tenant))
+               (res (if (hash? rules)
+                        (intake:segment-final-script pool tenant call seg speaker text start-ms end-ms
+                                                     do-refresh rules)
+                        (intake:segment-final-tx pool tenant call seg speaker text start-ms end-ms
+                                                 do-refresh))))
+          (if (and (hash? res) (string=? (hash-ref res "status" "") "stored"))
+              (llm:remember-segment! pool tenant call seg speaker text)
+              #f)
+          res))))
 
 ; Issue #82: 8 SELECT 的逐行文本解码太慢。PostgreSQL 先聚合为一个 JSON text 列，
 ; Aura 只解码 1 个字符串并用原生 json-parse 还原数组，仍保持 1 个脚本 RTT。

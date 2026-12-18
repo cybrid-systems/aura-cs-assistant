@@ -1,0 +1,9 @@
+recent-count 2
+recent-first b1-edit
+recent-second-speaker agent
+ring-cap 8
+ring-newest s9
+ring-oldest s2
+ticket-coalesced-delta 1
+kb-write-retry-delta 3
+kb-write-error-delta 1
