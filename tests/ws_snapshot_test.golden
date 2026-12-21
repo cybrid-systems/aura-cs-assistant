@@ -1,0 +1,6 @@
+call-ok outcome ok frame snapshot deltas 1/0/0
+call-miss outcome error frame error-missing deltas 0/0/1
+call-exc outcome error frame error-open deltas 0/0/1
+call-sendfail outcome send-fail frame snapshot deltas 0/1/0
+call-miss-sendfail outcome error frame error-missing deltas 0/1/1
+log-fields call-miss/call-miss/not_found

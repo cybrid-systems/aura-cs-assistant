@@ -26,6 +26,7 @@
 (require "lib/llm")
 (require "lib/kb/embed")
 (require "lib/metrics")
+(require "lib/log")
 (require "lib/kafka/boot")
 
 (define *pool* #f)
@@ -515,6 +516,48 @@
 (define (supervisor-ws-path? path)
   (or (string=? path "/supervisor/live") (string=? path "/api/v1/supervisor/live")))
 
+(define (ws-snapshot-error-fields tenant call reason)
+  (hash "tenant" tenant "session_id" call "call_id" call "reason" reason))
+
+(define (ws-snapshot-record-error! tenant call reason)
+  (metrics:inc! "ws_snapshot_error_total")
+  (log:json! "warn" "ws_snapshot_error"
+             (ws-snapshot-error-fields tenant call reason))
+  #t)
+
+; Send an error frame after a snapshot lookup failed. The error counter tracks
+; the lookup failure itself; a failed write of the error frame is still a send
+; failure, not a snapshot success.
+(define (ws-snapshot-send-error! send! tenant call reason message)
+  (ws-snapshot-record-error! tenant call reason)
+  (if (send! (json-encode (hash "type" "error" "error" message)))
+      'error
+      (begin
+        (metrics:inc! "ws_snapshot_fail_total")
+        'error)))
+
+; Returns 'ok when the snapshot frame was sent, 'send-fail when writing that
+; frame failed, or 'error after the lookup failed and an error frame path ran.
+(define (ws-snapshot-frame! send! tenant call fetch!)
+  (let ((res (try (cons #t (fetch!))
+                  (catch (e)
+                    (cons #f
+                          (if (and (string? e) (> (string-length e) 0))
+                              e
+                              "snapshot-error"))))))
+    (if (car res)
+        (let ((body (cdr res)))
+          (if body
+              (if (send! body)
+                  (begin
+                    (metrics:inc! "ws_snapshot_ok_total")
+                    'ok)
+                  (begin
+                    (metrics:inc! "ws_snapshot_fail_total")
+                    'send-fail))
+              (ws-snapshot-send-error! send! tenant call "not_found" "没有这通通话")))
+        (ws-snapshot-send-error! send! tenant call (cdr res) "open-fail"))))
+
 (define (ws-on-open-body conn req)
   (let ((tenant (string-append (hash-ref req "tenant" "") ""))
         (call (string-append (query-get (hash-ref req "query" "") "call_id") ""))
@@ -535,14 +578,14 @@
                                    (ws:send! conn text)
                                    (begin (set! pending (cons text pending)) #t))))))
                   (hash-set! conn "sub" sub))
-                (let ((snap (risk:supervisor-snapshot *pool* tenant)))
-                  (ws:send! conn (json-encode snap)))
-                (set! ready #t)
-                (let loop ((ps (reverse pending)))
-                  (if (null? ps)
-                      #t
-                      (begin (ws:send! conn (car ps)) (loop (cdr ps))))))
-              (metrics:inc! "ws_snapshot_ok_total"))
+                (let ((snap-ok (let ((snap (risk:supervisor-snapshot *pool* tenant)))
+                                 (ws:send! conn (json-encode snap)))))
+                  (set! ready #t)
+                  (let loop ((ps (reverse pending)))
+                    (if (null? ps)
+                        #t
+                        (begin (ws:send! conn (car ps)) (loop (cdr ps)))))
+                  (metrics:inc! (if snap-ok "ws_snapshot_ok_total" "ws_snapshot_fail_total")))))
             (begin
               (ws:send! conn (json-encode (hash "type" "error" "error" "forbidden")))
               (ws:close! conn)))
@@ -553,11 +596,10 @@
             (begin
               (let ((sub (hub:subscribe! tenant call (lambda (text) (ws:send! conn text)))))
                 (hash-set! conn "sub" sub))
-              (let* ((body (intake:snapshot-json *pool* tenant call))
-                     (ok (if body
-                             (ws:send! conn body)
-                             (ws:send! conn (json-encode (hash "type" "error" "error" "没有这通通话"))))))
-                (metrics:inc! (if ok "ws_snapshot_ok_total" "ws_snapshot_fail_total"))))))))
+              (ws-snapshot-frame!
+                (lambda (text) (ws:send! conn text))
+                tenant call
+                (lambda () (intake:snapshot-json *pool* tenant call))))))))
 
 (define (ws-on-close conn code reason)
   (metrics:inc! "ws_active" -1)

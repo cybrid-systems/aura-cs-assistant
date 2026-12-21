@@ -147,6 +147,8 @@ unauth 401
 isolation 404
 kb-doc-iso 404
 ws-isolation 1
+ws-isolation-ok-delta 0
+ws-isolation-error-delta 1
 ticket-start 200
 ticket-mid-phone 13800138000
 ticket-mid-name 陈
