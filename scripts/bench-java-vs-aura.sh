@@ -124,7 +124,17 @@ start_java() {
   JAVA_PID=$!
 }
 
+ensure_pg_native() {
+  if [ -n "${AURA_PG_EXT:-}" ] || [ -f "$ROOT/native/libaura_pg_ext.so" ]; then
+    return 0
+  fi
+  if [ -x "$ROOT/scripts/build-native.sh" ]; then
+    AURA_BIN="$AURA_BIN" "$ROOT/scripts/build-native.sh" >/dev/null 2>&1 || true
+  fi
+}
+
 start_aura() {
+  ensure_pg_native
   local port="$1" reset="$2"
   GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.stack_cache_size=0}" \
   AURA_PATH="$ROOT/vendor" AURA_PKG_PROJECT="$ROOT" \

@@ -16,14 +16,16 @@
 ; to the pure-Aura decoder without emitting loader errors in tests/CI.
 (define (db:pg-native-path)
   (let ((p (try (getenv "AURA_PG_EXT") (catch (e) ""))))
-    (if (and (string? p) (> (string-length p) 0))
-        p
-        "native/libaura_pg_ext.so")))
+    (cond ((and (string? p) (> (string-length p) 0)) p)
+          ((file-exists? "native/libaura_pg_ext.so") "native/libaura_pg_ext.so")
+          ((file-exists? "vendor/aura-pg/native/libaura_pg_ext.so") "vendor/aura-pg/native/libaura_pg_ext.so")
+          (else "native/libaura_pg_ext.so"))))
 
 (define *pg-native-ready*
-  (if (file-exists? (db:pg-native-path))
-      (try (pg-install-native! (pg-native-load)) (catch (e) #f))
-      #f))
+  (let ((p (db:pg-native-path)))
+    (if (file-exists? p)
+        (try (pg-install-native! (pg-native-load p)) (catch (e) #f))
+        #f)))
 
 (define schema-statements
   (list
