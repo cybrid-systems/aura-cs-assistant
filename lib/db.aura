@@ -33,6 +33,10 @@
     "CREATE TABLE IF NOT EXISTS tenants (
        id TEXT PRIMARY KEY,
        name TEXT NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS cs_schema_meta (
+       key TEXT PRIMARY KEY,
+       val TEXT NOT NULL,
+       updated_at_ms BIGINT NOT NULL)"
     "CREATE TABLE IF NOT EXISTS call_sessions (
        tenant_id TEXT NOT NULL REFERENCES tenants (id),
        call_id TEXT NOT NULL,
@@ -616,12 +620,95 @@
   (let ((tag (pg-tag result)))
     (and (string? tag) (string-suffix? tag " 1"))))
 
+; Issue #91: 基于全部 DDL/RLS 语句内容计算双哈希版本指纹，任意变更都会自动失效。
+(define (db:hash-str s seed mult modv)
+  (let ((n (string-length s)))
+    (let loop ((i 0) (h seed))
+      (if (>= i n)
+          h
+          (loop (+ i 1)
+                (modulo (+ (* h mult) (char->integer (string-ref s i)) 1) modv))))))
+
+(define (db:compute-schema-fingerprint stmts)
+  (let loop ((ss stmts) (cnt 0) (tot 0) (h1 5381) (h2 2166136261))
+    (if (null? ss)
+        (string-append "v1:" (number->string cnt) ":" (number->string tot)
+                       ":" (number->string h1) ":" (number->string h2))
+        (let ((s (car ss)))
+          (loop (cdr ss)
+                (+ cnt 1)
+                (+ tot (string-length s))
+                (db:hash-str s (modulo (+ (* h1 131) 17) 2147483647) 33 2147483647)
+                (db:hash-str s (modulo (+ (* h2 257) 31) 2147483629) 131 2147483629))))))
+
+(define *db-schema-fp* #f)
+(define (db:schema-fingerprint)
+  (if *db-schema-fp*
+      *db-schema-fp*
+      (let ((fp (db:compute-schema-fingerprint (append schema-statements rls-statements))))
+        (set! *db-schema-fp* fp)
+        fp)))
+
+(define (db:insert-sorted x xs)
+  (cond ((null? xs) (list x))
+        ((string=? x (car xs)) xs)
+        ((string<? x (car xs)) (cons x xs))
+        (else (cons (car xs) (db:insert-sorted x (cdr xs))))))
+
+(define (db:tokens-fingerprint tokens)
+  (let loop ((ts (if (list? tokens) tokens (list))) (acc (list)))
+    (if (null? ts)
+        (let join ((ys acc) (out "seed-v1:"))
+          (if (null? ys)
+              out
+              (join (cdr ys)
+                    (string-append out (if (string=? out "seed-v1:") "" ",") (car ys)))))
+        (let ((t (hash-ref (car ts) "tenant" "")))
+          (loop (cdr ts)
+                (if (and (string? t) (> (string-length t) 0))
+                    (db:insert-sorted t acc)
+                    acc))))))
+
+(define (db:meta-set! c key val)
+  (db:exec c
+    "INSERT INTO cs_schema_meta (key, val, updated_at_ms) VALUES ($1, $2, $3) ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val, updated_at_ms = EXCLUDED.updated_at_ms"
+    (list key val (as-int (current-time-ms)))))
+
+; 轻量启动检测：单次查询判断 schema 指纹与基础 seed 是否已就绪。
+(define (db:boot-state pool tokens)
+  (try
+    (db:with-admin pool
+      (lambda (c)
+        (let ((row (db:one c
+                     "SELECT (SELECT val FROM cs_schema_meta WHERE key = 'schema_fp'), (SELECT val FROM cs_schema_meta WHERE key = 'seed_fp'), (SELECT count(*) FROM tenants)"
+                     (list))))
+          (if (not row)
+              (hash "schema-ok" #f "seed-ok" #f)
+              (let* ((sfp (list-ref row 0))
+                     (tfp (list-ref row 1))
+                     (tn (list-ref row 2))
+                     (schema-ok (and (string? sfp) (string=? sfp (db:schema-fingerprint))))
+                     (seed-ok (and schema-ok
+                                   (string? tfp)
+                                   (string=? tfp (db:tokens-fingerprint tokens))
+                                   (or (null? tokens) (and (number? tn) (> tn 0))))))
+                (hash "schema-ok" schema-ok "seed-ok" seed-ok))))))
+    (catch (e)
+      (hash "schema-ok" #f "seed-ok" #f))))
+
+(define (db:mark-seeded! pool tokens)
+  (db:with-admin pool
+    (lambda (c)
+      (db:meta-set! c "seed_fp" (db:tokens-fingerprint tokens)))))
+
 (define (db:schema! pool)
   (db:with-admin pool
     (lambda (c)
       (let loop ((ss (append schema-statements rls-statements)))
         (if (null? ss)
-            #t
+            (begin
+              (db:meta-set! c "schema_fp" (db:schema-fingerprint))
+              #t)
             (begin
               (try (db:exec-uncached c (car ss) (list))
                    (catch (e)
@@ -645,7 +732,8 @@
       (db:exec c
         "TRUNCATE policy_escalations, policy_audit, policy_versions, llm_suggestions, evo_audit, evo_proposals, evo_observations, kb_miss_log, kb_feedback, kb_recommendations, kb_chunks, kb_doc_versions, kb_docs, qa_reports, ticket_escalations, coach_messages, risk_events, risk_rules, ticket_draft_fields, ticket_drafts, ticket_mappings, ticket_fields, ticket_slots, ticket_templates, ticket_audit, alerts, transcript_segments, call_sessions, rule_audit, alert_rules, tenants RESTART IDENTITY CASCADE"
         (list))
-      (db:exec c "ALTER SEQUENCE IF EXISTS kb_doc_seq RESTART WITH 1" (list)))))
+      (db:exec c "ALTER SEQUENCE IF EXISTS kb_doc_seq RESTART WITH 1" (list))
+      (try (db:exec c "DELETE FROM cs_schema_meta WHERE key = 'seed_fp'" (list)) (catch (e) #f)))))
 
 (define (db:seed-tenant! c tenant)
   (db:exec c

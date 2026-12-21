@@ -1,0 +1,17 @@
+; 离线单测：验证 schema 指纹确定性、变更敏感性与 tokens 指纹规范化 (#91)
+(require "lib/db")
+
+(define fp1 (db:schema-fingerprint))
+(define fp2 (db:schema-fingerprint))
+(display "fp-stable ") (display (string=? fp1 fp2)) (newline)
+(display "fp-prefix ") (display (string-prefix? fp1 "v1:")) (newline)
+
+(define fp-mut (db:compute-schema-fingerprint (append schema-statements rls-statements (list "CREATE INDEX x ON tenants(id)"))))
+(display "fp-changes ") (display (not (string=? fp1 fp-mut))) (newline)
+
+(define tf1 (db:tokens-fingerprint (list (hash "tenant" "b") (hash "tenant" "a") (hash "tenant" "b"))))
+(define tf2 (db:tokens-fingerprint (list (hash "tenant" "a") (hash "tenant" "b"))))
+(define tf3 (db:tokens-fingerprint (list (hash "tenant" "a") (hash "tenant" "c"))))
+(display "tf-norm ") (display tf1) (newline)
+(display "tf-same ") (display (string=? tf1 tf2)) (newline)
+(display "tf-diff ") (display (not (string=? tf1 tf3))) (newline)

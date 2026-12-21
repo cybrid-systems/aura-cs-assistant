@@ -1,0 +1,6 @@
+fp-stable #t
+fp-prefix #t
+fp-changes #t
+tf-norm seed-v1:a,b
+tf-same #t
+tf-diff #t
