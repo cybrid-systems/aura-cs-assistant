@@ -1,0 +1,53 @@
+; 离线单测：验证并行影子回放与串行回放结果（计数与样例顺序）100% 一致 (#92)
+(require "lib/policy/sexpr")
+(require "lib/policy/replay")
+
+(define old-snap
+  (policy:load-text
+    "(policy-set
+       (version 1)
+       (sensitive (\"退款\" urgent g1 #t))
+       (risk (agent-timeout 20 important #t) (long-call 900 hint #t)))"))
+
+(define new-snap
+  (policy:load-text
+    "(policy-set
+       (version 2)
+       (sensitive (\"退款\" urgent g1 #t) (\"横幅\" urgent g2 #t))
+       (risk (agent-timeout 15 important #t) (long-call 900 hint #t))
+       (escalation-rules
+         (rule group-pressure (when (contains \"横幅\")) (then (escalate \"urgent\") (tag \"group\")))))"))
+
+(define cases
+  (let loop ((i 0) (acc (list)))
+    (if (>= i 50)
+        (reverse acc)
+        (loop (+ i 1)
+              (cons (hash "call_id" (string-append "c-" (number->string i))
+                          "started_at_ms" (+ 1000 i)
+                          "state" "active"
+                          "template" #f
+                          "segments" (list (hash "segment_index" 0
+                                                 "speaker" "customer"
+                                                 "text" (if (= (modulo i 2) 0)
+                                                            "我们要拉横幅围堵门店，要求退款"
+                                                            "请问什么时候可以安装")
+                                                 "end_ms" 1000)))
+                    acc)))))
+
+(define (ids-of xs) (map (lambda (h) (hash-ref h "call_id" "")) xs))
+
+(define serial (policy:replay-cases cases "t1" old-snap new-snap 1))
+(define parallel (policy:replay-cases cases "t1" old-snap new-snap 6))
+
+(define s-sens (hash-ref serial "sensitive"))
+(define p-sens (hash-ref parallel "sensitive"))
+(define s-esc (hash-ref serial "escalation"))
+(define p-esc (hash-ref parallel "escalation"))
+
+(display "sens-added ") (display (hash-ref p-sens "added")) (newline)
+(display "esc-added ") (display (hash-ref p-esc "added")) (newline)
+(display "risk-changes ") (display (length (hash-ref parallel "risk"))) (newline)
+(display "sens-order ") (display (equal? (ids-of (hash-ref s-sens "examples")) (ids-of (hash-ref p-sens "examples")))) (newline)
+(display "esc-order ") (display (equal? (ids-of (hash-ref s-esc "examples")) (ids-of (hash-ref p-esc "examples")))) (newline)
+(display "risk-order ") (display (equal? (ids-of (hash-ref serial "risk")) (ids-of (hash-ref parallel "risk")))) (newline)

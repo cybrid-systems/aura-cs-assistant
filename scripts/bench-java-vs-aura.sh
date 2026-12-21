@@ -367,9 +367,17 @@ aura_rule_change() {
     -X POST "$base/api/v1/sessions/$call/segments" \
     -d '{"segment_index":0,"speaker":"customer","text":"我们要拉横幅围堵门店，要求今天退款。","start_ms":0,"end_ms":1000,"is_final":true}' \
     >/dev/null
-  sleep 0.2
-  local snap; snap=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$base/api/v1/sessions/$call")
-  if ! printf '%s' "$snap" | jq -e '.escalations[]? | select(.rule=="group-pressure")' >/dev/null; then
+  local snap="" matched=0 attempt=0
+  while [ "$attempt" -lt 50 ]; do
+    snap=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$base/api/v1/sessions/$call")
+    if printf '%s' "$snap" | jq -e '.escalations[]? | select(.rule=="group-pressure")' >/dev/null; then
+      matched=1
+      break
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.01
+  done
+  if [ "$matched" -ne 1 ]; then
     echo "Aura hot apply did not take effect (v$v)" >&2
     printf '%s\n' "$snap" >&2
     exit 1
@@ -388,7 +396,6 @@ aura_rule_change() {
     -X POST "$base/api/v1/sessions/$call2/segments" \
     -d '{"segment_index":0,"speaker":"customer","text":"我们要拉横幅围堵门店，要求今天退款。","start_ms":0,"end_ms":1000,"is_final":true}' \
     >/dev/null
-  sleep 0.2
   local snap2; snap2=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$base/api/v1/sessions/$call2")
   if printf '%s' "$snap2" | jq -e '.escalations[]? | select(.rule=="group-pressure")' >/dev/null; then
     echo "Aura rollback still hits group-pressure" >&2
