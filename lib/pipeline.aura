@@ -30,7 +30,8 @@
 (define *kbwrite-depth* (atomic:counter 0))
 (define *kbwrite-fibers* (list))
 (define *versions* (hash))
-(define *versions-lock* (atomic:counter 0))
+(define *versions-lock*
+  (let ((ch (channel:create 1))) (channel:send ch 'versions) ch))
 ; KB 合并：同一 call 只保留最新 final；队列里只放一个唤醒任务。
 ; map 是 mutable hash，所有读写仍在 1 槽 channel 锁内；修改单键不复制整表、
 ; 不经全局 set! 发布。
@@ -103,16 +104,16 @@
   (string=? (env-str "CS_PIPELINE_SYNC" "0") "1"))
 
 (define (pipeline:version! call)
-  ; 每通通话一个原子版本；新客户 final 就 +1。
-  (let* ((c (or (hash-ref *versions* call #f)
-                (let ((n (atomic:counter 1)))
-                  (hash-set! *versions* call n)
-                  n))))
-    (atomic:add! c 1)))
+  ; 每通通话一个整数版本；新客户 final 就 +1。
+  ; 用 channel 锁保护，不把 atomic:counter 句柄从 request arena 跨 fiber 持有。
+  (channel:recv *versions-lock*)
+  (let ((v (+ (hash-ref *versions* call 1) 1)))
+    (hash-set! *versions* call v)
+    (channel:send *versions-lock* 'versions)
+    v))
 
 (define (pipeline:current? call version)
-  (let ((c (hash-ref *versions* call #f)))
-    (and c (= (atomic:counter-value c) version))))
+  (= (hash-ref *versions* call 0) version))
 
 (define (pipeline:stage stage seg version rules-ms kb-ms llm-ms)
   (hash "stage" stage
