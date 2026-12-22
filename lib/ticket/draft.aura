@@ -128,8 +128,7 @@
                                        (hash "template" view "segments" segments
                                              "alerts" alerts "prior" prior "tenant" tenant))))
           (if (< (hash-length *ticket-generate-cache*) 256)
-              (set! *ticket-generate-cache*
-                    (hash-set *ticket-generate-cache* ck fields))
+              (hash-set! *ticket-generate-cache* ck fields)
               #f)
           fields))))
 

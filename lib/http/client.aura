@@ -10,9 +10,18 @@
 (require "lib/metrics")
 
 (define *http-pool* (hash))
+(define *http-pool-lock*
+  (let ((ch (channel:create 1)))
+    (channel:send ch 'http-pool)
+    ch))
 (define *http-pool-max* (max 1 (env-num "CS_HTTP_POOL_MAX" 8)))
 (define *http-pool-max-total* (max 1 (env-num "CS_HTTP_POOL_MAX_TOTAL" 32)))
 (define *http-pool-idle-ms* (max 1 (env-num "CS_HTTP_POOL_IDLE_MS" 30000)))
+(define (http:with-pool-lock thunk)
+  (channel:recv *http-pool-lock*)
+  (let ((r (try (cons #t (thunk)) (catch (e) (cons #f e)))))
+    (channel:send *http-pool-lock* 'http-pool)
+    (if (car r) (cdr r) (raise (cdr r)))))
 
 (define (auth-headers token)
   (let ((h (hash "Accept" "application/json" "Content-Type" "application/json")))
@@ -310,45 +319,49 @@
               (loop (cdr ys) (cons e acc)))))))
 
 (define (http:pool-take! key)
-  (let loop ()
-    (let* ((now (monotonic-ms))
-           (xs (http:pool-prune (hash-ref *http-pool* key (list)) now)))
-      (if (null? xs)
-          (begin
-            (if (hash-has-key? *http-pool* key)
-                (set! *http-pool* (hash-remove *http-pool* key))
-                #f)
-            #f)
-          (let* ((e (car xs))
-                 (rest (cdr xs))
-                 (sock (car e)))
-            (if (null? rest)
-                (set! *http-pool* (hash-remove *http-pool* key))
-                (set! *http-pool* (hash-set *http-pool* key rest)))
-            ; wait-fd read with 0ms: timeout means idle/open, ready means
-            ; EOF or stray bytes, both require discarding the connection.
-            (let ((alive? (try (eq? (wait-fd sock 1 0) 'timeout)
-                               (catch (e) #f))))
-              (if alive?
-                  (begin (metrics:inc! "http_client_conn_reused_total") sock)
-                  (begin
-                    (http:close-sock sock)
-                    (metrics:inc! "http_client_pool_evicted_total")
-                    (loop)))))))))
+  (http:with-pool-lock
+   (lambda ()
+     (let loop ()
+       (let* ((now (monotonic-ms))
+              (xs (http:pool-prune (hash-ref *http-pool* key (list)) now)))
+         (if (null? xs)
+             (begin
+               (if (hash-has-key? *http-pool* key)
+                   (hash-remove! *http-pool* key)
+                   #f)
+               #f)
+             (let* ((e (car xs))
+                    (rest (cdr xs))
+                    (sock (car e)))
+               (if (null? rest)
+                   (hash-remove! *http-pool* key)
+                   (hash-set! *http-pool* key rest))
+               ; wait-fd read with 0ms: timeout means idle/open, ready means
+               ; EOF or stray bytes, both require discarding the connection.
+               (let ((alive? (try (eq? (wait-fd sock 1 0) 'timeout)
+                                  (catch (e) #f))))
+                 (if alive?
+                     (begin (metrics:inc! "http_client_conn_reused_total") sock)
+                     (begin
+                       (http:close-sock sock)
+                       (metrics:inc! "http_client_pool_evicted_total")
+                       (loop)))))))))))
 
 (define (http:pool-put! key sock)
   (if (not (number? sock))
       #f
-      (let* ((now (monotonic-ms))
-             (xs (http:pool-prune (hash-ref *http-pool* key (list)) now))
-             (total (http:pool-total *http-pool*)))
-        (if (and (< (length xs) *http-pool-max*)
-                 (< total *http-pool-max-total*))
-            (set! *http-pool* (hash-set *http-pool* key (cons (cons sock now) xs)))
-            (begin
-              (http:close-sock sock)
-              (metrics:inc! "http_client_pool_evicted_total")))
-        #t)))
+      (http:with-pool-lock
+       (lambda ()
+         (let* ((now (monotonic-ms))
+                (xs (http:pool-prune (hash-ref *http-pool* key (list)) now))
+                (total (http:pool-total *http-pool*)))
+           (if (and (< (length xs) *http-pool-max*)
+                    (< total *http-pool-max-total*))
+               (hash-set! *http-pool* key (cons (cons sock now) xs))
+               (begin
+                 (http:close-sock sock)
+                (metrics:inc! "http_client_pool_evicted_total")))
+          #t)))))
 
 (define (http:pool-close!)
   (let loop ((ks (hash-keys *http-pool*)))
@@ -358,7 +371,10 @@
           (for-each (lambda (e) (http:close-sock (car e)))
                     (hash-ref *http-pool* (car ks) (list)))
           (loop (cdr ks)))))
-  (set! *http-pool* (hash))
+  (let loop ((ks (hash-keys *http-pool*)))
+    (if (null? ks)
+        #t
+        (begin (hash-remove! *http-pool* (car ks)) (loop (cdr ks)))))
   #t)
 
 (define (http:pool-stats)

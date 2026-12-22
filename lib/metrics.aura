@@ -55,7 +55,13 @@
         "ticket_queue_dropped_total" "db_roundtrips_total" "db_ping_total"
         "http_client_requests_total" "http_client_conn_new_total"
         "http_client_conn_reused_total" "http_client_conn_reconnect_total"
-        "http_client_pool_evicted_total" "http_client_chunked_total"))
+        "http_client_pool_evicted_total" "http_client_chunked_total"
+        "snapshot_ticket_cache_hit_total" "snapshot_ticket_cache_miss_total"
+        "db_pool_roundtrips_total" "db_pool_pings_total" "db_pool_reuses_total"
+        "db_pool_opens_total" "db_pool_probes_total" "db_pool_wait_count"
+        "db_pool_wait_total_ms" "db_pool_wait_max_ms" "db_pool_queue_length"
+        "db_pool_acquires_total" "db_pool_timeouts_total" "db_pool_active"
+        "db_pool_idle" "db_pool_size" "db_pool_min_size"))
 
 (define *cells*
   (let loop ((ns metric-names) (h (hash)))

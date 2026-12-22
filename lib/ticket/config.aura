@@ -44,11 +44,15 @@
                    (lit-rows maps) "))")))
 
 (define *runtime-cache* (hash))
+(define *runtime-version* (atomic:counter 1))
 (define *ticket-cache-enabled* (not (string=? (env-str "CS_TICKET_CACHE" "1") "0")))
 (define (ticket-cache-on?) *ticket-cache-enabled*)
+(define (ticket:runtime-version) (atomic:counter-value *runtime-version*))
 
 (define (ticket:reset-runtime-cache!)
-  (set! *runtime-cache* (hash))
+  (for-each (lambda (k) (hash-remove! *runtime-cache* k))
+            (hash-keys *runtime-cache*))
+  (atomic:add! *runtime-version* 1)
   #t)
 
 (define (ticket:install-raw! src)
@@ -150,7 +154,7 @@
             (let ((view (ticket:runtime-build tenant)))
               (metrics:inc! "ticket_runtime_cache_miss_total")
               (if view
-                  (set! *runtime-cache* (hash-set *runtime-cache* tenant view))
+                  (hash-set! *runtime-cache* tenant view)
                   #f)
               view)))))
 

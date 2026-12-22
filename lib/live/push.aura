@@ -18,6 +18,8 @@
            (string-append (number->string (current-time-ms))
                           "-" (env-str "CS_HTTP_PORT" "0"))))
 
+; Mutable hashes: hash-set!/hash-remove! update one table under its shard lock
+; without COW-copying the whole map and publishing it through a global set!.
 (define *last-stages* (hash))
 (define (live:last-stage tenant call)
   (hash-ref *last-stages* (string-append tenant "|" call) #f))
@@ -130,7 +132,7 @@
                      (let ((v (hash-ref *live-views* key #f)))
                        (if v
                            (let ((next (if (hash? delta) (live:apply-delta! v delta) v)))
-                             (set! *live-views* (hash-set *live-views* key next))
+                             (hash-set! *live-views* key next)
                              next)
                            #f))))))
     (if cached
@@ -142,17 +144,17 @@
                 (lambda ()
                   (let ((again (hash-ref *live-views* key #f)))
                     (if again
-                        (let ((next (if (hash? delta) (live:apply-delta! again delta) again)))
-                          (set! *live-views* (hash-set *live-views* key next))
-                          next)
+                         (let ((next (if (hash? delta) (live:apply-delta! again delta) again)))
+                           (hash-set! *live-views* key next)
+                           next)
                         (begin
-                          (set! *live-views* (hash-set *live-views* key fresh))
+                          (hash-set! *live-views* key fresh)
                           fresh))))))))))
 (define (live:forget-call! tenant call)
   (let ((key (string-append tenant "|" call)))
     (live:with-cache-lock!
-      (lambda () (set! *live-views* (hash-remove *live-views* key))))
-    (set! *last-stages* (hash-remove *last-stages* key))
+      (lambda () (hash-remove! *live-views* key)))
+    (hash-remove! *last-stages* key)
     #t))
 
 (define (live:instance-id) *instance-id*)
@@ -192,7 +194,7 @@
          (stage (car parts))
          (delta (cadr parts)))
     (if stage
-        (set! *last-stages* (hash-set *last-stages* (string-append tenant "|" call) stage))
+        (hash-set! *last-stages* (string-append tenant "|" call) stage)
         #f)
     (if (not (hub:has-subscribers? tenant call))
         #f
@@ -208,13 +210,9 @@
   (let ((payload (json-encode (hash "tenant" tenant
                                     "call" call
                                     "origin" *instance-id*))))
-    ; pg_notify needs no row-level security context; skipping the tenant
-    ; transaction turns three round trips into one.
-    (db:with-tenant ""
-      (lambda ()
-        (db:with pool
-          (lambda (c)
-            (pg-notify c live-channel payload)))))))
+    ; pg_notify needs no row-level security context; never mutate the
+    ; request-global tenant cell from the notifier fiber.
+    (db:notify pool live-channel payload)))
 
 (define (live:handle-payload! pool payload)
   (let ((h (try (json-parse payload) (catch (e) #f))))
@@ -225,8 +223,7 @@
               (origin (hash-ref h "origin" "")))
           (if (and (string? tenant) (string? call)
                    (not (string=? origin *instance-id*)))
-              (db:with-tenant tenant
-                (lambda () (live:publish-local! pool tenant call)))
+              (live:publish-local! pool tenant call)
               #f)))))
 
 (define (live:listener-loop pool cfg)
@@ -337,6 +334,6 @@
   (let* ((parts (live:arg-parts args))
          (st (car parts))
          (delta (cadr parts)))
-    (try (fiber:spawn (lambda () (db:with-tenant tenant (lambda () (live:push! pool tenant call st delta)))))
+    (try (fiber:spawn (lambda () (live:push! pool tenant call st delta)))
          (catch (e) #f))
     #t))

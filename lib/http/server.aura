@@ -280,9 +280,14 @@
                                 (begin
                                   (pipeline:push-live! tenant call stage delta)
                                   (if final?
-                                      (if (string=? speaker "customer")
-                                          (pipeline:enqueue-kb! *pool* tenant call seg text v rules-ms)
-                                          (pipeline:enqueue-ticket! *pool* tenant call rules-ms))
+                                      (begin
+                                        ; #96: ticket refresh is independent of
+                                        ; KB/LLM; enqueue immediately (debounced
+                                        ; per call in its own worker queue).
+                                        (pipeline:enqueue-ticket! *pool* tenant call rules-ms)
+                                        (if (string=? speaker "customer")
+                                            (pipeline:enqueue-kb! *pool* tenant call seg text v rules-ms)
+                                            #f))
                                       #f))))))
                       #f)
                   (json-out 200 row))))))))))

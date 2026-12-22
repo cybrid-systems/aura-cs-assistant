@@ -70,7 +70,7 @@
             hit
             (let ((res (kb:features-compute text)))
               (if (< (hash-length *features-cache*) 1024)
-                  (set! *features-cache* (hash-set *features-cache* text res))
+                  (hash-set! *features-cache* text res)
                   #f)
               res)))))
 

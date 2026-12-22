@@ -139,19 +139,9 @@ class WSConn:
         hdr = bytes([0x8A]) + bytes([0x80 | n])
         self.sock.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
 
-    def read(self) -> list[str]:
+    def _parse_buffered(self) -> list[str]:
+        """Consume every complete frame already in self.buf; keep partial bytes."""
         out: list[str] = []
-        try:
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                self.closed = True
-                return out
-            self.buf += chunk
-        except socket.timeout:
-            return out
-        except OSError:
-            self.closed = True
-            return out
         while len(self.buf) >= 2:
             b1, b2 = self.buf[0], self.buf[1]
             opcode = b1 & 0x0F
@@ -189,6 +179,31 @@ class WSConn:
                     self._pong(payload)
                 except Exception:
                     self.closed = True
+        return out
+
+    def read_buffered(self) -> list[str]:
+        """Frames already complete in user space (e.g. leftover after 101)."""
+        return self._parse_buffered()
+
+    def read(self) -> list[str]:
+        # Never block for socket readability when a complete frame is already
+        # buffered (notably the snapshot in handshake leftover).
+        out = self._parse_buffered()
+        if out or self.closed:
+            return out
+        try:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                self.closed = True
+                return self._parse_buffered()
+            self.buf += chunk
+        except socket.timeout:
+            # Timeout must still flush any complete frames in self.buf.
+            return self._parse_buffered()
+        except OSError:
+            self.closed = True
+            return self._parse_buffered()
+        out.extend(self._parse_buffered())
         return out
 
     def close(self) -> None:
@@ -512,6 +527,22 @@ def main() -> int:
     def ws_reader():
         nonlocal received, snaps, pushes
         while not ws_stop.is_set():
+            # Drain user-space buffers before waiting on socket readability:
+            # a snapshot can arrive in the same TCP segment as the 101 reply.
+            buffered = False
+            for w in list(wss):
+                if w.closed:
+                    continue
+                for msg in w.read_buffered():
+                    buffered = True
+                    with ws_lock:
+                        received += 1
+                        if '"type":"snapshot"' in msg:
+                            snaps += 1
+                        elif '"type":"update"' in msg:
+                            pushes += 1
+            if buffered:
+                continue
             readable = []
             try:
                 readable, _, _ = select.select([w.sock for w in wss if not w.closed], [], [], 0.05)

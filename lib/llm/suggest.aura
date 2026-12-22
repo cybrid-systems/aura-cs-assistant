@@ -33,13 +33,23 @@
     (if (or (>= i n) (null? ys))
         (reverse acc)
         (loop (+ i 1) (cdr ys) (cons (car ys) acc)))))
+(define (llm:trim-recent! keep-key)
+  (when (> (hash-length *llm-recent-cache*) *llm-recent-max-calls*)
+    (let loop ((ks (hash-keys *llm-recent-cache*)))
+      (when (and (> (hash-length *llm-recent-cache*) *llm-recent-max-calls*)
+                 (pair? ks))
+        (let ((victim (car ks)))
+          (if (string=? victim keep-key)
+              (loop (cdr ks))
+              (begin
+                (hash-remove! *llm-recent-cache* victim)
+                (loop (cdr ks)))))))))
+
 (define (llm:reset-recent! tenant call)
-  (set! *llm-recent-cache*
-        (hash-set *llm-recent-cache* (llm:recent-key tenant call) (list)))
+  (hash-set! *llm-recent-cache* (llm:recent-key tenant call) (list))
   #t)
 (define (llm:forget-recent! tenant call)
-  (set! *llm-recent-cache*
-        (hash-remove *llm-recent-cache* (llm:recent-key tenant call)))
+  (hash-remove! *llm-recent-cache* (llm:recent-key tenant call))
   #t)
 (define (llm:remember-segment! pool tenant call seg speaker text)
   (let* ((key (llm:recent-key tenant call))
@@ -49,16 +59,16 @@
                    (llm:recent-from-db pool tenant call)))
          (entry (hash "segment_index" (as-int seg)
                       "speaker" (if (string? speaker) speaker "")
-                      "text" (if (string? text) text "")))
-         (next (llm:recent-take *llm-recent-limit*
-                                (llm:recent-insert entry base)))
-         (cache (if (and (not known?)
-                         (>= (hash-length *llm-recent-cache*) *llm-recent-max-calls*)
-                         (pair? (hash-keys *llm-recent-cache*)))
-                    (hash-remove *llm-recent-cache*
-                                 (car (hash-keys *llm-recent-cache*)))
-                    *llm-recent-cache*)))
-    (set! *llm-recent-cache* (hash-set cache key next))
+                      "text" (if (string? text) text ""))))
+    ; Per-key atomic RMW: concurrent segments for the same call merge without
+    ; lost updates; only the small new list value is promoted, never the cache.
+    (atomic:hash-update!
+      *llm-recent-cache* key
+      (lambda (rows)
+        (llm:recent-take *llm-recent-limit*
+                         (llm:recent-insert entry (if (list? rows) rows (list)))))
+      base)
+    (llm:trim-recent! key)
     #t))
 (define (llm:recent-from-db pool tenant call)
   (let* ((t (db:sql-quote (string-append tenant "")))
@@ -83,8 +93,11 @@
         (llm:recent-public hit)
         (let ((rows (llm:recent-from-db pool tenant call)))
           (if (pair? rows)
-              (set! *llm-recent-cache*
-                    (hash-set *llm-recent-cache* key rows))
+              (begin
+                (atomic:hash-update! *llm-recent-cache* key
+                  (lambda (cur) (if (list? cur) cur rows))
+                  #f)
+                (llm:trim-recent! key))
               #f)
           (llm:recent-public rows)))))
 
@@ -116,22 +129,35 @@
         (string-append "先确认客户诉求,再参考:「" (substring snippet 0 (min 80 (string-length snippet))) "」给出可执行下一步。")
         "先确认订单/账号状态和客户诉求,再给出退款、发货或报修的可执行下一步。")))
 
+(define llm-suggest-system
+  "你是中文客服实时话术助手。只输出一条给坐席的、礼貌、具体、可立即照做的建议,不超过80字。不要输出JSON。")
+
+(define *llm-suggest-insert-sql*
+  "WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2) INSERT INTO llm_suggestions (tenant_id, call_id, segment_index, source, model, body, created_at_ms, kb_refs, latency_ms) SELECT $1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9 FROM cfg WHERE cfg.ok IS NOT NULL RETURNING id")
+
+(define (llm:prompt-recent recent)
+  (string-join
+    (map (lambda (r)
+           (string-append (hash-ref r "speaker" "") ": "
+                          (hash-ref r "text" "") "\n"))
+         (reverse recent))
+    ""))
+
+(define (llm:prompt-knowledge chunks)
+  (string-join
+    (map (lambda (c)
+           (string-append "- " (hash-ref c "title" "")
+                          ": " (hash-ref c "snippet" "") "\n"))
+         chunks)
+    ""))
+
 (define (llm:suggest-data! pool tenant call seg text chunks recent . guard)
   (let* ((t0 (current-time-ms))
-         (context (let loop ((rs (reverse recent)) (acc ""))
-                    (if (null? rs) acc
-                        (loop (cdr rs)
-                              (string-append acc (hash-ref (car rs) "speaker" "") ": "
-                                             (hash-ref (car rs) "text" "") "\n")))))
-         (knowledge (let loop ((cs chunks) (acc ""))
-                      (if (null? cs) acc
-                          (loop (cdr cs)
-                                (string-append acc "- " (hash-ref (car cs) "title" "")
-                                               ": " (hash-ref (car cs) "snippet" "") "\n")))))
-         (system "你是中文客服实时话术助手。只输出一条给坐席的、礼貌、具体、可立即照做的建议,不超过80字。不要输出JSON。")
+         (context (llm:prompt-recent recent))
+         (knowledge (llm:prompt-knowledge chunks))
          (user (string-append "通话上下文:\n" context "\n知识库:\n" knowledge
                               "\n客户刚说:\n" (if (string? text) text "") "\n给坐席的下一步建议:"))
-         (r (llm:complete system user 220))
+         (r (llm:complete llm-suggest-system user 220))
          (degraded (not (hash-ref r "ok" #f)))
          (suggestion (if degraded (llm:fallback-suggestion chunks)
                          (let ((t (hash-ref r "text" "")))
@@ -144,20 +170,21 @@
     (if (and (pair? guard) (not ((car guard))))
         #f
         (let* ((now (as-int (current-time-ms)))
-               (refs-json (json-encode (json-array (chunk-refs chunks))))
-               (sql (string-append
-                      "INSERT INTO llm_suggestions (tenant_id, call_id, segment_index, source, model, body, created_at_ms, kb_refs, latency_ms) VALUES ("
-                      (db:sql-value tenant) "," (db:sql-value call) ","
-                      (db:sql-value (as-int seg)) "," (db:sql-value source) ","
-                      (db:sql-value model) "," (db:sql-value suggestion) ","
-                      (db:sql-value now) "," (db:sql-value refs-json) "::jsonb,"
-                      (db:sql-value (as-int (- now t0))) ") RETURNING id"))
-               (rows (db:tenant-script-rows pool tenant sql))
-               (id (if (and (pair? rows) (pair? (car rows))) (list-ref (car rows) 0) 0)))
+               (ref-list (chunk-refs chunks))
+               (refs-json (json-encode (json-array ref-list)))
+               (row (db:with-tenant-autocommit pool tenant
+                      (lambda (c)
+                        (db:one c *llm-suggest-insert-sql*
+                                (list (string-append tenant "")
+                                      (string-append call "")
+                                      (as-int seg) source model suggestion
+                                      now refs-json
+                                      (as-int (- now t0)))))))
+               (id (if (and (pair? row) (pair? (car row))) (list-ref (car row) 0) 0)))
           (hash "id" id "segment_index" seg "text" suggestion "source" source
                 "model" model "created_at_ms" now "feedback" "" "final_text" ""
                 "degraded" degraded "status" (hash-ref r "status" 0)
-                "refs" (json-array (chunk-refs chunks)))))))
+                "refs" (json-array ref-list))))))
 
 (define (llm:suggest! pool tenant call seg text)
   (let ((chunks (try (kb:search pool tenant text 3) (catch (e) (list))))

@@ -15,18 +15,25 @@
                   (+ n 1)
                   n)))))
 
-(define (policy:run-escalations tenant text seg alerts speaker)
+(define (policy:run-escalations-counts tenant text seg hit-count urgent-hits speaker)
   (let* ((t0 (current-time-ms))
          (hits (policy:evaluate-escalations
                  (policy:active tenant)
                  (hash "text" (if (string? text) text "")
                        "segment" (if (number? seg) (as-int seg) 0)
-                       "hits" (if (list? alerts) (length alerts) 0)
-                       "urgent-hits" (policy:count-level alerts "urgent")
+                       "hits" (if (number? hit-count) (as-int hit-count) 0)
+                       "urgent-hits" (if (number? urgent-hits) (as-int urgent-hits) 0)
                        "text-length" (if (string? text) (string-length text) 0)
                        "speaker" (if (string? speaker) speaker ""))))
          (ms (- (current-time-ms) t0)))
     (hash "hits" hits "ms" ms)))
+
+(define (policy:run-escalations tenant text seg alerts speaker)
+  (policy:run-escalations-counts
+    tenant text seg
+    (if (list? alerts) (length alerts) 0)
+    (policy:count-level alerts "urgent")
+    speaker))
 
 (define (policy:cols-sql base cols)
   (let loop ((j 1) (acc ""))

@@ -122,8 +122,7 @@
             (if (string=? hit "") #f hit)
             (let ((v (slot:extract-uncached kind pattern text)))
               (if (< (hash-length *slot-extract-cache*) 2048)
-                  (set! *slot-extract-cache*
-                        (hash-set *slot-extract-cache* ck (if (string? v) v "")))
+                  (hash-set! *slot-extract-cache* ck (if (string? v) v ""))
                   #f)
               v)))))
 

@@ -32,7 +32,8 @@
 (define *versions* (hash))
 (define *versions-lock* (atomic:counter 0))
 ; KB 合并：同一 call 只保留最新 final；队列里只放一个唤醒任务。
-; map 的读写都在一个 1 槽 channel 锁内；hash-set/hash-remove 是 copy-on-write。
+; map 是 mutable hash，所有读写仍在 1 槽 channel 锁内；修改单键不复制整表、
+; 不经全局 set! 发布。
 (define *kb-latest* (hash))
 (define *kb-processed* (hash))
 (define *kb-inflight* (hash))
@@ -150,10 +151,9 @@
               #f
               (begin
                 (atomic:add! *live-depth* -1)
-                (try (db:with-tenant (car task)
-                       (lambda () (live:push! *pipeline-pool* (car task) (cadr task)
-                                               (list-ref task 2)
-                                               (if (>= (length task) 4) (list-ref task 3) #f))))
+                (try (live:push! *pipeline-pool* (car task) (cadr task)
+                                 (list-ref task 2)
+                                 (if (>= (length task) 4) (list-ref task 3) #f))
                      (catch (e) #f))
                 (loop)))))))
 
@@ -166,11 +166,11 @@
                      "enq" (as-int (current-time-ms))))
          (enqueue? (kb-map-locked
                      (lambda ()
-                       (set! *kb-latest* (hash-set *kb-latest* call item))
+                       (hash-set! *kb-latest* call item)
                        (if (hash-ref *kb-queued* call #f)
                            (begin (metrics:inc! "kb_coalesced_total") #f)
                            (begin
-                             (set! *kb-queued* (hash-set *kb-queued* call #t))
+                             (hash-set! *kb-queued* call #t)
                              #t))))))
     (if (not enqueue?)
         #f
@@ -181,7 +181,7 @@
           (if (not ok)
               (kb-map-locked
                 (lambda ()
-                  (set! *kb-queued* (hash-remove *kb-queued* call))))
+                  (hash-remove! *kb-queued* call)))
               #f)
           ok))))
 
@@ -197,14 +197,13 @@
                           (due (if (hash? cur)
                                    (hash-ref cur "due" (+ now debounce))
                                    (+ now debounce))))
-                     (set! *ticket-latest*
-                           (hash-set *ticket-latest* call
-                                     (hash "tenant" tenant "call" call
-                                           "due" due "enq" now)))
+                     (hash-set! *ticket-latest* call
+                                (hash "tenant" tenant "call" call
+                                      "due" due "enq" now))
                      (if (hash-ref *ticket-queued* call #f)
                          (begin (metrics:inc! "ticket_coalesced_total") #f)
                          (begin
-                           (set! *ticket-queued* (hash-set *ticket-queued* call #t))
+                           (hash-set! *ticket-queued* call #t)
                            #t)))))))
     (if (not enq?)
         #f
@@ -216,8 +215,8 @@
               (let ((entry (ticket-map-locked
                              (lambda ()
                                (let ((it (hash-ref *ticket-latest* call #f)))
-                                 (set! *ticket-queued* (hash-remove *ticket-queued* call))
-                                 (set! *ticket-latest* (hash-remove *ticket-latest* call))
+                                 (hash-remove! *ticket-queued* call)
+                                 (hash-remove! *ticket-latest* call)
                                  it)))))
                 (if (hash? entry)
                     (let ((tt (current-time-ms)))
@@ -264,12 +263,12 @@
                           (if (> wait 0) (fiber:sleep wait) #f))
                         (let ((entry (ticket-map-locked
                                        (lambda ()
-                                         (let ((it (hash-ref *ticket-latest* call #f)))
-                                           (set! *ticket-queued* (hash-remove *ticket-queued* call))
-                                           (if (hash? it)
-                                               (set! *ticket-latest* (hash-remove *ticket-latest* call))
-                                               #f)
-                                           it)))))
+                                          (let ((it (hash-ref *ticket-latest* call #f)))
+                                            (hash-remove! *ticket-queued* call)
+                                            (if (hash? it)
+                                                (hash-remove! *ticket-latest* call)
+                                                #f)
+                                            it)))))
                           (if (hash? entry)
                               (pipeline:ticket-run-entry! entry call)
                               #f)))
@@ -317,20 +316,19 @@
                   (pipeline:enqueue-kb-write! *pipeline-pool* tenant call seg text
                                               (if (list? hits) hits (list))
                                               (as-int (current-time-ms)))
-                  ; 工单刷新独立 worker，并按 call_id 合并防抖。
-                  (pipeline:enqueue-ticket! *pipeline-pool* tenant call rules-ms)
+                  ; 工单刷新由 h-segment 直接入独立 ticket worker，不再等 KB 完成。
                   #t)))))))
 
 (define (kb-clear-call! call)
-  (set! *kb-inflight* (hash-remove *kb-inflight* call))
-  (set! *kb-queued* (hash-remove *kb-queued* call))
-  (set! *kb-latest* (hash-remove *kb-latest* call))
-  (set! *kb-processed* (hash-remove *kb-processed* call))
+  (hash-remove! *kb-inflight* call)
+  (hash-remove! *kb-queued* call)
+  (hash-remove! *kb-latest* call)
+  (hash-remove! *kb-processed* call)
   #f)
 
 (define (kb-clear-inflight! call)
-  (set! *kb-inflight* (hash-remove *kb-inflight* call))
-  (set! *kb-queued* (hash-remove *kb-queued* call))
+  (hash-remove! *kb-inflight* call)
+  (hash-remove! *kb-queued* call)
   #f)
 
 (define (kb-next-item! call)
@@ -347,7 +345,7 @@
                    (lambda ()
                      (if (hash-ref *kb-inflight* call #f)
                          #f
-                         (begin (set! *kb-inflight* (hash-set *kb-inflight* call #t)) #t))))))
+                         (begin (hash-set! *kb-inflight* call #t) #t))))))
     (if (not claimed)
         #f
         (let loop ()
@@ -362,8 +360,7 @@
                       (begin
                         (kb-map-locked
                           (lambda ()
-                            (set! *kb-processed*
-                                  (hash-set *kb-processed* call (hash-ref item "version" 0)))))
+                            (hash-set! *kb-processed* call (hash-ref item "version" 0))))
                         (loop))
                       (begin
                         (kb-map-locked (lambda () (kb-clear-inflight! call)))
@@ -506,17 +503,17 @@
   (if *kb-map-lock*
       (kb-map-locked
         (lambda ()
-          (set! *kb-latest* (hash-remove *kb-latest* call))
-          (set! *kb-processed* (hash-remove *kb-processed* call))
-          (set! *kb-inflight* (hash-remove *kb-inflight* call))
-          (set! *kb-queued* (hash-remove *kb-queued* call))
+          (hash-remove! *kb-latest* call)
+          (hash-remove! *kb-processed* call)
+          (hash-remove! *kb-inflight* call)
+          (hash-remove! *kb-queued* call)
           #t))
       #f)
   (if *ticket-map-lock*
       (ticket-map-locked
         (lambda ()
-          (set! *ticket-latest* (hash-remove *ticket-latest* call))
-          (set! *ticket-queued* (hash-remove *ticket-queued* call))
+          (hash-remove! *ticket-latest* call)
+          (hash-remove! *ticket-queued* call)
           #t))
       #f)
   #t)

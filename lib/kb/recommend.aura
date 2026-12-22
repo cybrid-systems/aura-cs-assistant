@@ -15,7 +15,8 @@
 (define kb:search-k 5)
 (define *vector-ready* #f)
 ; 文档/反馈缓存按库内版本键失效，跨实例更新也能在下一查询看到。
-; hash-set 是 copy-on-write：发布新表而不是原地改，读者只会看到旧/新完整表。
+; 表本身是 mutable hash：单键 hash-set!/hash-remove! 由运行时按表锁保护，
+; 不再复制整张缓存并通过全局 set! 发布。
 (define *kb-docs-cache* (hash))
 (define *kb-feedback-cache* (hash))
 
@@ -27,8 +28,8 @@
 ; are picked up after the bounded TTL.
 (define (kb:invalidate-cache! tenant)
   (let ((t (string-append tenant "")))
-    (set! *kb-docs-cache* (hash-remove *kb-docs-cache* t))
-    (set! *kb-feedback-cache* (hash-remove *kb-feedback-cache* t))
+    (hash-remove! *kb-docs-cache* t)
+    (hash-remove! *kb-feedback-cache* t)
     #t))
 
 (define (kb-cache-fresh? hit now)
@@ -110,7 +111,7 @@
                      "docs" docs "prep" (kb:prepare-docs docs)
                      "checked_at" now)))
       (if (and (kb-cache-on?) (string? key))
-          (set! *kb-docs-cache* (hash-set *kb-docs-cache* tenant rec))
+          (hash-set! *kb-docs-cache* tenant rec)
           #f)
       rec)))
 
@@ -162,7 +163,7 @@
 hit
 (let ((vp (pg-vector-binary vec)))
 (if (< (hash-length *query-vec-bin-cache*) 256)
-(set! *query-vec-bin-cache* (hash-set *query-vec-bin-cache* query vp))
+(hash-set! *query-vec-bin-cache* query vp)
 #f)
 vp))))
 
@@ -174,7 +175,7 @@ vp))))
             hit
             (let ((vec (embed:text query)))
               (if (< (hash-length *query-vec-cache*) 256)
-                  (set! *query-vec-cache* (hash-set *query-vec-cache* query vec))
+                  (hash-set! *query-vec-cache* query vec)
                   #f)
               vec)))))
 
@@ -204,11 +205,13 @@ vp))))
                  (string=? (hash-ref ce "docs_key" "") dkey))
             (hash-ref ce "rows" (list))
             'miss))))
-(define (kb-result-cache-add cache key dkey rows)
+(define (kb-result-cache-put! cache key dkey rows)
   (if (and (string? key) (string? dkey)
            (or (not (eq? (hash-ref cache key 'miss) 'miss))
                (< (hash-length cache) *kb-result-cache-max*)))
-      (hash-set cache key (hash "docs_key" dkey "rows" rows))
+      (begin
+        (hash-set! cache key (hash "docs_key" dkey "rows" rows))
+        cache)
       cache))
 
 ; Issue #85: TTL cache avoids the 3-way version-key aggregate SQL on the
@@ -269,7 +272,7 @@ vp))))
               docs-hit)
              ((and docs-hit dkey (string=? (hash-ref docs-hit "key" "") dkey))
               (let ((rec (hash-set docs-hit "checked_at" now)))
-                (set! *kb-docs-cache* (hash-set *kb-docs-cache* tenant rec))
+                (hash-set! *kb-docs-cache* tenant rec)
                 (metrics:inc! "kb_docs_cache_hit_total")
                 rec))
              (else
@@ -291,13 +294,11 @@ vp))))
                   (else
                    (let ((res (kb:fuse bm vh k)))
                      (if (and cache? dkey)
-                         (set! *fuse-cache*
-                               (kb-result-cache-add *fuse-cache* res-key dkey res)))
+                         (kb-result-cache-put! *fuse-cache* res-key dkey res))
                      res))))
          (t-fuse (current-time-ms)))
     (if (and cache? dkey (or (not ttl-hit?) need-vec?))
-        (set! *vec-hit-cache*
-              (kb-result-cache-add *vec-hit-cache* res-key dkey vec-rows))
+        (kb-result-cache-put! *vec-hit-cache* res-key dkey vec-rows)
         #f)
     (if need-keys? (metrics:inc! "kb_cache_version_check_total") #f)
     (metrics:observe! "kb_cache_key_ms" key-ms)
@@ -364,7 +365,7 @@ vp))))
            (hash-ref hit "table"))
           (same?
            (let ((rec (hash-set hit "checked_at" now)))
-             (set! *kb-feedback-cache* (hash-set *kb-feedback-cache* tenant rec))
+             (hash-set! *kb-feedback-cache* tenant rec)
              (metrics:inc! "kb_feedback_cache_hit_total")
              (hash-ref rec "table")))
           (else
@@ -372,9 +373,8 @@ vp))))
              (metrics:inc! "kb_feedback_cache_miss_total")
              (metrics:inc! "kb_cache_reload_total")
              (if (string? key)
-                 (set! *kb-feedback-cache*
-                       (hash-set *kb-feedback-cache* tenant
-                                 (hash "key" key "table" table "checked_at" now)))
+                 (hash-set! *kb-feedback-cache* tenant
+                            (hash "key" key "table" table "checked_at" now))
                  #f)
              table))))))
 

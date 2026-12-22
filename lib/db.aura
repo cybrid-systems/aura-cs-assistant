@@ -10,6 +10,7 @@
 (require "std/list" all:)
 (require "std/string" all:)
 (require "lib/metrics")
+(require "lib/util")
 
 ; Optional native DataRow decoder (vendor/aura-pg/native). Only attempt the
 ; dlopen when the artifact exists: missing library or an older host falls back
@@ -399,6 +400,9 @@
     rls-tables))
 
 (define (db:open cfg)
+  ; #30: configurable capacity + startup prewarm + min resident. Defaults raise
+  ; the hot-path pool from the old fixed 16 lazy slots; AURA_PG_POOL_* env knobs
+  ; in aura-pg remain available as deployment overrides.
   (pg-pool-open 16
     (lambda ()
       (pg-connect (hash-ref cfg "pg-host")
@@ -406,13 +410,36 @@
                   (hash-ref cfg "pg-user")
                   (hash-ref cfg "pg-database")
                   (hash-ref cfg "pg-password")))
-    (list (cons 'health-check 'lazy) (cons 'health-check-ms 5000))))
+    (list (cons 'max-size (env-num "CS_PG_POOL_SIZE" 32))
+          (cons 'min-connections (env-num "CS_PG_POOL_MIN" 16))
+          (cons 'prewarm (not (string=? (env-str "CS_PG_POOL_PREWARM" "1") "0")))
+          (cons 'wait-ms (env-num "CS_PG_POOL_WAIT_MS" 30000))
+          (cons 'health-check 'lazy)
+          (cons 'health-check-ms 5000))))
 
 (define (db:refresh-pool-metrics! pool)
   (if pool
-      (let ((ms (pg-pool-metrics pool)))
+      (let* ((ms (pg-pool-metrics pool))
+             (st (pg-pool-stats pool))
+             (size (cdr (assq 'size st))))
         (metrics:set! "db_roundtrips_total" (cdr (assq 'roundtrips ms)))
         (metrics:set! "db_ping_total" (cdr (assq 'pings ms)))
+        (metrics:set! "db_pool_roundtrips_total" (cdr (assq 'roundtrips ms)))
+        (metrics:set! "db_pool_pings_total" (cdr (assq 'pings ms)))
+        (metrics:set! "db_pool_reuses_total" (cdr (assq 'reuses ms)))
+        (metrics:set! "db_pool_opens_total" (cdr (assq 'opens ms)))
+        (metrics:set! "db_pool_probes_total" (cdr (assq 'probes ms)))
+        (metrics:set! "db_pool_wait_count" (cdr (assq 'wait-count ms)))
+        (metrics:set! "db_pool_wait_total_ms" (cdr (assq 'wait-total-ms ms)))
+        (metrics:set! "db_pool_wait_max_ms" (cdr (assq 'wait-max-ms ms)))
+        (metrics:set! "db_pool_queue_length" (cdr (assq 'queue-length ms)))
+        (metrics:set! "db_pool_acquires_total" (cdr (assq 'acquires ms)))
+        (metrics:set! "db_pool_timeouts_total" (cdr (assq 'timeouts ms)))
+        (metrics:set! "db_pool_active" (cdr (assq 'active ms)))
+        (metrics:set! "db_pool_idle" (cdr (assq 'idle ms)))
+        (metrics:set! "db_pool_size" size)
+        ; aura-pg exposes min-connections in pool-stats? keep env/default
+        (metrics:set! "db_pool_min_size" (env-num "CS_PG_POOL_MIN" 16))
         #t)
       #f))
 
@@ -534,6 +561,14 @@
 (define (db:with-admin pool proc)
   (db:with-admin* (lambda () (db:with pool proc))))
 
+; Background NOTIFY does not need RLS context and must not touch the
+; request-global tenant cell while request fibers are running.
+(define (db:notify pool channel payload)
+  (pg-with-connection pool
+    (lambda (c)
+      (db:ensure-clean! c)
+      (pg-notify c channel payload))))
+
 ; Issue #26/#79: quote a value as a PostgreSQL literal for scripted read paths.
 (define (db:sql-quote v) (pg-quote-literal v))
 
@@ -550,20 +585,23 @@
 ; simple-query round trip. Returns each statement's row list (only results
 ; with a RowDescription; BEGIN/SET/COMMIT are skipped). Used by intake:live
 ; and the suggestions endpoint so they do not pay 12/5 sequential RTTs.
+; Issue #31/#95: dynamic script statements run as an extended-query batch
+; (BEGIN + SET LOCAL + prepared/unnamed statements + COMMIT in ONE Sync/RTT).
+; Dynamic SQL uses unnamed statements ((cache . #f)) so literal call ids do not
+; grow the per-connection named-plan cache.
 (define (db:tenant-script-results pool tenant sqls)
   (let ((t-wait (current-time-ms)))
     (pg-with-connection pool
       (lambda (c)
         (metrics:observe! "db_conn_wait_ms" (- (current-time-ms) t-wait))
         (db:ensure-clean! c)
-        (let* ((script (string-append
-                        "BEGIN; SET LOCAL app.tenant_id = " (db:sql-quote (string-append tenant "")) "; SET LOCAL app.admin = '0'; "
-                        (db:script-body sqls) ";\nCOMMIT;"))
-               (t-txn (current-time-ms))
-               (results (try (pg-query c script)
-                             (catch (e)
-                               (try (pg-query c "ROLLBACK") (catch (e2) #f))
-                               (raise e)))))
+        (let* ((t-txn (current-time-ms))
+               (results (pg-execute-batch
+                         c
+                         (map (lambda (sql) (list sql (list))) sqls)
+                         (list (cons 'tenant (string-append tenant ""))
+                               (cons 'admin #f)
+                               (cons 'cache #f)))))
           (metrics:observe! "db_txn_ms" (- (current-time-ms) t-txn))
           (let loop ((rs results) (acc (list)))
             (if (null? rs)

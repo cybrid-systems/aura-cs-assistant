@@ -175,6 +175,10 @@
 (define *onnx-loaded* #f)
 (define *onnx-handle* #f)
 (define *onnx-dim* 0)
+(define *onnx-lock*
+  (let ((ch (channel:create 1)))
+    (channel:send ch 'onnx)
+    ch))
 
 ; 原生库由 aura-onnx 自己查找（包目录 / .native 制品 / 工作目录），
 ; 这里不再手工设置 AURA_ONNX_EXT。编出来的 .so 放在项目的 native/，
@@ -231,13 +235,46 @@
       (error (if (string? v) v "onnx 向量化失败"))
       v))
 
-(define (embed:ensure-onnx! model vocab)
+(define (embed:ensure-onnx-unlocked! model vocab)
   (embed:load-onnx!)
   (if *onnx-handle*
       *onnx-handle*
       (let ((emb (embed:raise (onnx:make-embedder (embed:onnx-opts model vocab)))))
         (set! *onnx-handle* emb)
         emb)))
+
+; #96: single-flight embedder initialization. Concurrent first requests (and
+; the startup warm) serialize on a channel token; failed init releases it.
+(define (embed:ensure-onnx! model vocab)
+  (if *onnx-handle*
+      *onnx-handle*
+      (begin
+        (channel:recv *onnx-lock*)
+        (let ((r (try (cons #t (if *onnx-handle*
+                                   *onnx-handle*
+                                   (embed:ensure-onnx-unlocked! model vocab)))
+                      (catch (e) (cons #f e)))))
+          (channel:send *onnx-lock* 'onnx)
+          (if (car r) (cdr r) (raise (cdr r)))))))
+
+; Explicit startup warm (app:start calls this before listening). Only ONNX
+; needs it; local-hash/http engines are stateless.
+(define (embed:warm!)
+  (if (not (string=? *embed-engine* "onnx"))
+      #t
+      (let ((model *embed-model-path*)
+            (vocab *embed-vocab-path*))
+        (if (or (string=? model "") (string=? vocab ""))
+            (error "onnx 向量化缺少 CS_EMBED_MODEL_PATH 或 CS_EMBED_VOCAB_PATH")
+            (let* ((h (embed:ensure-onnx! model vocab))
+                   (vec (embed:raise (onnx:embed h "")))
+                   (n (vector-length vec)))
+              (if (and (> *onnx-dim* 0) (not (= *onnx-dim* n)))
+                  (error "onnx 向量维度前后不一致")
+                  (begin
+                    (set! *onnx-dim* n)
+                    (embed:check-dim! vec)
+                    #t)))))))
 
 ; 重复关闭是成功。没打开过也是成功。aura-onnx 自己的终结器会在进程退出时再关一次。
 (define (embed:close!)

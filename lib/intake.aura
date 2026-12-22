@@ -193,37 +193,31 @@
                   (hash "call_id" call "state" "closed" "ended_at_ms" ended))
                 #f)))))))
 
-(define (intake:segment-script-sqls tenant call seg speaker text start-ms end-ms)
-  (let ((t (db:sql-quote tenant))
-        (k (db:sql-quote call))
-        (s (number->string (as-int seg)))
-        (sp (db:sql-quote speaker))
-        (tx (db:sql-quote text))
-        (start (number->string (as-int start-ms)))
-        (end (number->string (as-int end-ms))))
-    (list
-      (string-append "SELECT state FROM call_sessions WHERE tenant_id = " t " AND call_id = " k)
-      (string-append
-        "INSERT INTO transcript_segments (tenant_id, call_id, segment_index, speaker, body, start_ms, end_ms, is_final) "
-        "SELECT " t ", " k ", " s ", " sp ", " tx ", " start ", " end ", FALSE "
-        "FROM call_sessions WHERE tenant_id = " t " AND call_id = " k " "
-        "ON CONFLICT (tenant_id, call_id, segment_index) DO NOTHING RETURNING segment_index"))))
+; Issue #95: plain non-final segments are one cached prepared CTE with the RLS
+; set_config + session check + INSERT in a single RTT.
+(define intake:sql-segment-plain
+  "WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2), s AS (SELECT state FROM call_sessions WHERE tenant_id = $1 AND call_id = $2 AND (SELECT ok FROM cfg) IS NOT NULL), ins AS (INSERT INTO transcript_segments (tenant_id, call_id, segment_index, speaker, body, start_ms, end_ms, is_final) SELECT $1, $2, $3, $4, $5, $6, $7, FALSE FROM s ON CONFLICT (tenant_id, call_id, segment_index) DO NOTHING RETURNING segment_index) SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM ins)")
 
-; Non-final segments are the common path: SELECT state + INSERT in one
-; scripted transaction/round trip instead of BEGIN/SET/SELECT/INSERT/COMMIT.
 (define (intake:segment-plain pool tenant call seg speaker text start-ms end-ms)
-  (let* ((rs (db:tenant-script-results
-               pool tenant
-               (intake:segment-script-sqls tenant call seg speaker text start-ms end-ms))))
-    (if (or (null? rs) (null? (car rs)))
+  (let ((row (db:with-tenant-autocommit pool tenant
+               (lambda (c)
+                 (db:one c intake:sql-segment-plain
+                          (list (string-append tenant "")
+                                (string-append call "")
+                                (as-int seg) (string-append speaker "")
+                                (string-append text "")
+                                (as-int start-ms) (as-int end-ms)))))))
+    (if (not row)
         #f
-        (if (or (< (length rs) 2) (null? (cadr rs)))
-            (hash "status" "duplicate" "alerts" (json-array (list)))
-            (hash "status" "stored"
-                  "alerts" (json-array (list))
-                  "escalations" (json-array (list))
-                  "escalation_ms" 0
-                  "risk_events" (list))))))
+        (if (= 0 (list-ref row 0))
+            #f
+            (if (= 0 (list-ref row 1))
+                (hash "status" "duplicate" "alerts" (json-array (list)))
+                (hash "status" "stored"
+                      "alerts" (json-array (list))
+                      "escalations" (json-array (list))
+                      "escalation_ms" 0
+                      "risk_events" (list)))))))
 
 (define (intake:segment-final-tx pool tenant call seg speaker text start-ms end-ms do-refresh)
   (db:with-tenant-fixed pool tenant
@@ -290,16 +284,61 @@
                obj))
            hits))))
 
+(define (intake:escalation-json-obj h)
+  (hash "rule" (hash-ref h "rule" "")
+        "level" (hash-ref h "level" "")
+        "priority" (as-int (hash-ref h "priority" 0))
+        "tags" (hash-ref h "tag_text" "")
+        "trace" (json-array (hash-ref h "trace" (list)))))
+
 (define (intake:escalations->json hits)
   (json-encode
     (json-array
-      (map (lambda (h)
-             (hash "rule" (hash-ref h "rule" "")
-                   "level" (hash-ref h "level" "")
-                   "priority" (as-int (hash-ref h "priority" 0))
-                   "tags" (hash-ref h "tag_text" "")
-                   "trace" (json-array (hash-ref h "trace" (list)))))
-           hits))))
+      (map intake:escalation-json-obj hits))))
+
+; Policy escalation only depends on (text, segment, speaker, alerts-count,
+; urgent-count). Precompute the result for every possible inserted-alert
+; count combination so the single prepared CTE can insert the right
+; policy_escalations rows after its alert-debounce check in the same RTT.
+(define (intake:escalation-map tenant text seg hs speaker)
+  (let* ((urgent-total
+           (let loop ((xs hs) (n 0))
+             (if (null? xs)
+                 n
+                 (let ((row (car xs)))
+                   (loop (cdr xs)
+                         (if (and (list? row) (>= (length row) 4)
+                                  (string? (list-ref row 3))
+                                  (string=? (list-ref row 3) "urgent"))
+                             (+ n 1)
+                             n))))))
+         (plain-total (- (length hs) urgent-total))
+         (results (hash))
+         (sql-map (hash)))
+    (let loop-u ((u 0))
+      (when (<= u urgent-total)
+        (let loop-n ((nu 0))
+          (when (<= nu plain-total)
+            (let* ((n (+ u nu))
+                   (key (string-append (number->string n) ":" (number->string u)))
+                   (esc (policy:run-escalations-counts tenant text seg n u speaker))
+                   (hits (hash-ref esc "hits" (list))))
+              (hash-set! results key esc)
+              (hash-set! sql-map key (json-array (map intake:escalation-json-obj hits)))
+              (loop-n (+ nu 1)))))
+        (loop-u (+ u 1))))
+    (cons results (json-encode sql-map))))
+
+(define intake:sql-segment-final-merged
+  (string-append
+    "WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2), "
+    "s AS (SELECT state FROM call_sessions WHERE tenant_id = $1 AND call_id = $2 AND (SELECT ok FROM cfg) IS NOT NULL), "
+    "ins AS (INSERT INTO transcript_segments (tenant_id, call_id, segment_index, speaker, body, start_ms, end_ms, is_final) SELECT $1, $2, $3, $4, $5, $6, $7, TRUE FROM s ON CONFLICT (tenant_id, call_id, segment_index) DO NOTHING RETURNING segment_index), "
+    "a AS (INSERT INTO alerts (tenant_id, call_id, segment_index, anchor_index, rule_id, word, level, speaker, at_ms) SELECT $1, $2, $3, $3, v.rule_id, v.word, v.level, $4, $7 FROM ins CROSS JOIN jsonb_to_recordset($8::jsonb) AS v(rule_id bigint, word text, level text) WHERE NOT EXISTS (SELECT 1 FROM alerts old WHERE old.tenant_id = $1 AND old.call_id = $2 AND old.word = v.word AND abs(old.at_ms - $7) < $9) RETURNING id, word, level, speaker, at_ms), "
+    "ac AS (SELECT (SELECT count(*) FROM a) AS n, (SELECT count(*) FROM a WHERE level = 'urgent') AS u), "
+    "esc AS (INSERT INTO policy_escalations (tenant_id, call_id, segment_index, rule_name, level, priority, tags, trace, created_at_ms) SELECT $1, $2, $3, v.rule, v.level, v.priority, v.tags, v.trace, $10 FROM ac CROSS JOIN jsonb_to_recordset(COALESCE(($11::jsonb) -> (ac.n::text || ':' || ac.u::text), '[]'::jsonb)) AS v(rule text, level text, priority int, tags text, trace jsonb) WHERE EXISTS (SELECT 1 FROM ins) ON CONFLICT (tenant_id, call_id, segment_index, rule_name) DO NOTHING), "
+    "risk AS (INSERT INTO risk_events (tenant_id, call_id, rule_key, level, detail, status, created_at_ms) SELECT $1, $2, 'urgent_alert', $12, '出现 ' || q.n || ' 条 urgent 告警', 'open', $10 FROM (SELECT (SELECT count(*) FROM alerts WHERE tenant_id = $1 AND call_id = $2 AND level = 'urgent') + (SELECT count(*) FROM a WHERE level = 'urgent') AS n) q WHERE $13::boolean AND EXISTS (SELECT 1 FROM ins) AND q.n > 0 ON CONFLICT (tenant_id, call_id, rule_key) DO NOTHING RETURNING id, call_id, rule_key, level, detail, status, created_at_ms, handled_by, handled_at_ms) "
+    "SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM ins), COALESCE((SELECT json_agg(json_build_array(id, word, level, speaker, at_ms) ORDER BY id) FROM a), '[]')::text, (SELECT count(*) FROM a), (SELECT count(*) FROM a WHERE level = 'urgent'), COALESCE((SELECT json_agg(json_build_array(id, call_id, rule_key, level, detail, status, created_at_ms, handled_by, handled_at_ms)) FROM risk), '[]')::text"))
 
 (define (intake:risk-row->hash r)
   (hash "id" (list-ref r 0)
@@ -312,6 +351,11 @@
         "handled_by" (if (string? (list-ref r 7)) (list-ref r 7) "")
         "handled_at_ms" (if (number? (list-ref r 8)) (list-ref r 8) 0)))
 
+(define (intake:escalations-for-counts esc-results tenant text seg n u speaker)
+  (let ((key (string-append (number->string n) ":" (number->string u))))
+    (let ((hit (hash-ref esc-results key #f)))
+      (if (hash? hit) hit (policy:run-escalations-counts tenant text seg n u speaker)))))
+
 (define (intake:segment-final-script pool tenant call seg speaker text start-ms end-ms do-refresh rules)
   (let* ((raw-hits (intake:hits tenant text))
          (hs (alert-dedupe-rows raw-hits))
@@ -319,80 +363,82 @@
          (start-i (as-int start-ms))
          (end-i (as-int end-ms))
          (risk-on? (risk:rule-enabled? rules "urgent_alert"))
-         (risk-lvl (if risk-on? (risk:rule-level rules "urgent_alert" "urgent") "urgent")))
-    (db:with-tenant-fixed pool tenant
-      (lambda (c)
-        (let ((row (if (null? hs)
-                       (db:one c intake:sql-segment-final-plain
-                               (list tenant call seg-i speaker text start-i end-i))
-                       (db:one c intake:sql-segment-final-alerts
-                               (list tenant call seg-i speaker text start-i end-i
-                                     (intake:hits->json hs) (as-int alert:debounce-ms))))))
-          (if (not row)
-              #f
-              (if (= 0 (list-ref row 0))
-                  #f
-                  (if (= 0 (list-ref row 1))
-                      (hash "status" "duplicate" "alerts" (json-array (list)))
-                      (let* ((alert-rows (if (string? (list-ref row 2))
-                                             (json-rows (list-ref row 2))
-                                             (list)))
-                             (by (let ((h (hash)))
-                                   (let loop ((rs alert-rows))
-                                     (if (null? rs)
-                                         h
-                                         (let ((r (car rs)))
-                                           (hash-set! h (list-ref r 1) r)
-                                           (loop (cdr rs)))))))
-                             (alerts (let loop ((xs hs) (acc (list)))
-                                       (if (null? xs)
-                                           (reverse acc)
-                                           (let* ((hr (car xs))
-                                                  (word (alert:word hr))
-                                                  (got (hash-ref by word #f)))
-                                             (if (not got)
-                                                 (loop (cdr xs) acc)
-                                                 (let ((level (list-ref got 2))
-                                                       (who (list-ref got 3))
-                                                       (when-ms (list-ref got 4)))
-                                                   (event:emit! "alert.hit" tenant call
-                                                                (hash "word" word "level" level
-                                                                      "segment_index" seg "speaker" who))
-                                                   (loop (cdr xs)
-                                                         (cons (hash "id" (list-ref got 0)
-                                                                     "segment_index" seg
-                                                                     "anchor_index" seg
-                                                                     "word" word
-                                                                     "level" level
-                                                                     "speaker" who
-                                                                     "at_ms" when-ms)
-                                                               acc))))))))
-                             (esc (policy:run-escalations tenant text seg alerts speaker))
-                             (esc-hits (hash-ref esc "hits" (list)))
-                             (now (as-int (current-time-ms)))
-                             (risk-rows
-                               (cond ((and (pair? esc-hits) risk-on?)
-                                      (db:all c intake:sql-escalations-and-risk
-                                              (list tenant call seg-i now (intake:escalations->json esc-hits) risk-lvl)))
-                                     ((pair? esc-hits)
-                                      (db:exec c intake:sql-escalations-only
-                                               (list tenant call seg-i now (intake:escalations->json esc-hits)))
-                                      (list))
-                                     (risk-on?
-                                      (db:all c intake:sql-risk-only
-                                              (list tenant call risk-lvl now)))
-                                     (else (list)))))
-                        (if do-refresh
-                            (let ((tt (current-time-ms)))
-                              (db:savepoint-try c "sp_ticket_refresh"
-                                (lambda () (ticket:refresh! c tenant call)))
-                              (metrics:observe! "intake_ticket_ms" (- (current-time-ms) tt)))
-                            #f)
-                        (hash "status" "stored"
-                              "alerts" (json-array alerts)
-                              "escalations" (json-array esc-hits)
-                              "escalation_ms" (hash-ref esc "ms" 0)
-                              "risk_events" (map intake:risk-row->hash risk-rows)))))))))))
+         (risk-lvl (if risk-on? (risk:rule-level rules "urgent_alert" "urgent") "urgent"))
+         (escm (intake:escalation-map tenant text seg hs speaker))
+         (esc-results (car escm))
+         (esc-sql-map (cdr escm))
+         (row (db:with-tenant-autocommit pool tenant
+                (lambda (c)
+                  (db:one c intake:sql-segment-final-merged
+                          (list (string-append tenant "")
+                                (string-append call "")
+                                seg-i (string-append speaker "")
+                                (string-append text "")
+                                start-i end-i
+                                (intake:hits->json hs)
+                                (as-int alert:debounce-ms)
+                                (as-int (current-time-ms))
+                                esc-sql-map
+                                risk-lvl
+                                (if risk-on? #t #f)))))))
+    (if (not row)
+        #f
+        (if (= 0 (list-ref row 0))
+            #f
+            (if (= 0 (list-ref row 1))
+                (hash "status" "duplicate" "alerts" (json-array (list)))
+                (let* ((alert-rows (if (string? (list-ref row 2))
+                                       (json-rows (list-ref row 2))
+                                       (list)))
+                       (by (let ((h (hash)))
+                             (let loop ((rs alert-rows))
+                               (if (null? rs)
+                                   h
+                                   (let ((r (car rs)))
+                                     (hash-set! h (list-ref r 1) r)
+                                     (loop (cdr rs)))))))
+                       (alerts
+                         (let loop ((xs hs) (acc (list)))
+                           (if (null? xs)
+                               (reverse acc)
+                               (let* ((hr (car xs))
+                                      (word (alert:word hr))
+                                      (got (hash-ref by word #f)))
+                                 (if (not got)
+                                     (loop (cdr xs) acc)
+                                     (let ((level (list-ref got 2))
+                                           (who (list-ref got 3))
+                                           (when-ms (list-ref got 4)))
+                                       (event:emit! "alert.hit" tenant call
+                                                    (hash "word" word "level" level
+                                                          "segment_index" seg "speaker" who))
+                                       (loop (cdr xs)
+                                             (cons (hash "id" (list-ref got 0)
+                                                         "segment_index" seg
+                                                         "anchor_index" seg
+                                                         "word" word
+                                                         "level" level
+                                                         "speaker" who
+                                                         "at_ms" when-ms)
+                                                   acc))))))))
+                       (alert-count (list-ref row 3))
+                       (urgent-count (list-ref row 4))
+                       (esc (intake:escalations-for-counts esc-results tenant text seg
+                                                           alert-count urgent-count speaker))
+                       (esc-hits (hash-ref esc "hits" (list)))
+                       (risk-rows (if (string? (list-ref row 5))
+                                      (json-rows (list-ref row 5))
+                                      (list))))
+                  (if do-refresh
+                      (let ((tt (current-time-ms)))
+                        (try (ticket:refresh-view! pool tenant call) (catch (e) #f))
+                        (metrics:observe! "intake_ticket_ms" (- (current-time-ms) tt)))
+                      #f)
+                  (hash "status" "stored"
+                        "alerts" (json-array alerts)
+                        "escalations" (json-array esc-hits)
+                        "escalation_ms" (hash-ref esc "ms" 0)
+                        "risk_events" (map intake:risk-row->hash risk-rows))))))))
 
 (define (intake:segment pool tenant call seg speaker text start-ms end-ms final? . refresh)
   (let ((do-refresh (if (pair? refresh) (car refresh) #t)))
@@ -513,6 +559,45 @@
     "s.state, s.ended_at_ms "
     "FROM call_sessions s WHERE cfg.ok IS NOT NULL AND s.tenant_id = $1 AND s.call_id = $2) q"))
 
+; Issue #96: cache the rendered ticket JSON per call, keyed by the ticket
+; runtime-template version + raw ticket header/field JSON from the snapshot
+; query. Unchanged snapshots reuse the string and skip row-map/render/encode.
+(define *snapshot-ticket-json-cache* (hash))
+(define *snapshot-ticket-cache-max* 1024)
+
+(define (intake:snapshot-ticket-json tenant call call-state raw-header raw-fields header-rows field-rows)
+  (let* ((key (string-append (if (string? tenant) tenant (string-append tenant ""))
+                             "|" (if (string? call) call (string-append call ""))))
+         (sig (string-append (number->string (ticket:runtime-version)) "|"
+                             (if (string? call-state) call-state "") "|"
+                             (if (string? raw-header) raw-header "") "|"
+                             (if (string? raw-fields) raw-fields "")))
+         (hit (hash-ref *snapshot-ticket-json-cache* key #f)))
+    (if (and (hash? hit) (string=? (hash-ref hit "sig" "") sig))
+        (begin
+          (metrics:inc! "snapshot_ticket_cache_hit_total")
+          (hash-ref hit "json" ""))
+        (let* ((ticket (try (ticket:present-from-rows
+                              tenant call call-state
+                              (if (null? header-rows) #f (car header-rows))
+                              field-rows)
+                            (catch (e) #f)))
+               (enc (if (hash? ticket) (json-encode (intake:ready-ticket ticket)) "")))
+          (if (and (string? enc) (> (string-length enc) 0))
+              (begin
+                (if (and (not (hash-has-key? *snapshot-ticket-json-cache* key))
+                         (>= (hash-length *snapshot-ticket-json-cache*)
+                             *snapshot-ticket-cache-max*))
+                    (let ((ks (hash-keys *snapshot-ticket-json-cache*)))
+                      (when (pair? ks)
+                        (hash-remove! *snapshot-ticket-json-cache* (car ks))))
+                    #f)
+                (hash-set! *snapshot-ticket-json-cache* key
+                           (hash "sig" sig "json" enc))
+                (metrics:inc! "snapshot_ticket_cache_miss_total"))
+              #f)
+          enc))))
+
 (define (intake:snapshot-json pool tenant call . stage)
   (let ((r (try (db:with-tenant-autocommit pool tenant
                   (lambda (c)
@@ -523,20 +608,18 @@
         #f
         (let* (
                (base (list-ref r 0))
-               (header-rows (json-rows (list-ref r 1)))
-               (field-rows (json-rows (list-ref r 2)))
+               (raw-header (if (string? (list-ref r 1)) (list-ref r 1) ""))
+               (raw-fields (if (string? (list-ref r 2)) (list-ref r 2) ""))
+               (header-rows (json-rows raw-header))
+               (field-rows (json-rows raw-fields))
                (call-state (list-ref r 3))
                (ended (list-ref r 4))
                (ended-json (if (number? ended)
                                (string-append ",\"ended_at_ms\":" (number->string (as-int ended)))
                                ""))
-               (ticket (try (ticket:present-from-rows tenant call call-state
-                                                      (if (null? header-rows) #f (car header-rows))
-                                                      field-rows)
-                            (catch (e) #f)))
-               (ticket-json (if (hash? ticket)
-                                (json-encode (intake:ready-ticket ticket))
-                                ""))
+               (ticket-json (intake:snapshot-ticket-json
+                              tenant call call-state raw-header raw-fields
+                              header-rows field-rows))
                (stage-json (if (and (pair? stage) (hash? (car stage)))
                                (json-encode (car stage))
                                ""))

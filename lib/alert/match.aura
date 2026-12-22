@@ -48,7 +48,7 @@
             (dedupe-hits (ac:find-all (cdr entry) text) rows)
             (let* ((handle (ac:build (map alert:word rows)))
                    (found (ac:find-all handle text)))
-              (set! *ac-cache* (hash-set *ac-cache* key (cons rows handle)))
+              (hash-set! *ac-cache* key (cons rows handle))
               (dedupe-hits found rows))))))
 
 (define (alert:rows-for tenant rows)

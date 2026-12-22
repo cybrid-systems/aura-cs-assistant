@@ -41,7 +41,7 @@
             hit
             (let ((ts (unique-terms (kb:features query))))
               (if (< (hash-length *query-terms-cache*) 256)
-                  (set! *query-terms-cache* (hash-set *query-terms-cache* query ts))
+                  (hash-set! *query-terms-cache* query ts)
                   #f)
               ts)))))
 
@@ -240,7 +240,7 @@
             hit
             (let ((res (kb:prepared-rank query prep top-k)))
               (if (< (hash-length *bm25-rank-cache*) 512)
-                  (set! *bm25-rank-cache* (hash-set *bm25-rank-cache* ck res))
+                  (hash-set! *bm25-rank-cache* ck res)
                   #f)
               res)))))
 

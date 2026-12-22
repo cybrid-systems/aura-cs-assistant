@@ -49,6 +49,9 @@
         (error "工单配置装载失败")
         #f)
     (policy:bootstrap! pool)
+    ; #96: explicitly warm ONNX before accepting requests; embed:warm! is
+    ; single-flight, so concurrent cold requests can no longer race embedder_new.
+    (embed:warm!)
     (pipeline:start! pool)
     (llm:evo-register!)
     (let ((http (http:serve pool cfg)))
