@@ -870,7 +870,17 @@
     renderTranscript(data);
     renderStage(data);
     renderSuggestions(data.suggestions || [], reset);
-    renderTicket(data.ticket);
+    if (data.ticket) {
+      renderTicket(data.ticket);
+    } else if (reset) {
+      // #99: snapshot no longer embeds the ticket; load it from its own endpoint.
+      const call = data.call_id || ui.activeCall;
+      if (call) {
+        api("GET", "/api/v1/tickets/" + encodeURIComponent(call)).then((res) => {
+          if (res.ok && ((ui.view && ui.view.call_id) || ui.activeCall) === call) renderTicket(res.data);
+        }).catch(() => {});
+      }
+    }
     if (data.state === "closed") {
       ui.running = false;
       setStatus("通话已结束，可以确认工单");

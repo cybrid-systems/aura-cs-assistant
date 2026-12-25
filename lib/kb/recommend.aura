@@ -21,7 +21,12 @@
 (define *kb-feedback-cache* (hash))
 
 (define *kb-cache-enabled* (not (string=? (env-str "CS_KB_CACHE" "1") "0")))
-(define *kb-cache-ttl-ms* (env-num "CS_KB_CACHE_TTL_MS" 1000))
+; #100: local writes (save/rollback/remove/feedback) invalidate immediately
+; via kb:invalidate-cache!; TTL is only the cross-instance fallback and sits
+; well above the open-loop ~1s session cadence so steady-state searches hit.
+(define *kb-cache-ttl-ms* (env-num "CS_KB_CACHE_TTL_MS" 30000))
+(define (kb:set-cache-ttl-ms! ms)
+  (set! *kb-cache-ttl-ms* (if (and (number? ms) (>= ms 0)) (as-int ms) 30000)))
 (define *kb-miss-threshold* (/ (env-num "CS_KB_MISS_SCORE_MILLI" 35) 1000.0))
 
 ; Issue #85: local write paths invalidate immediately; cross-instance writers

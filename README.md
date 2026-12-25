@@ -264,7 +264,11 @@ PGUSER=cs_app PGPASSWORD=... PGDATABASE=cs_rls scripts/check-rls.sh
 
 同一通话每收一条客户 final 就递增原子版本；KB/LLM worker 在写库和推送前检查版本，过期任务分别计入 `kb_stale_dropped_total` / `llm_stale_dropped_total`。队列有界（`CS_PIPELINE_KB_QUEUE`、`CS_PIPELINE_LLM_QUEUE`、`CS_PIPELINE_LIVE_QUEUE`），满时丢弃并计 `pipeline_queue_dropped_total`；worker 数 `CS_PIPELINE_KB_WORKERS=2`、`CS_PIPELINE_LLM_WORKERS=4`、`CS_PIPELINE_LIVE_WORKERS=2`。`/api/v1/sessions/:call_id` 的 `last_stage` 保留最近一次三阶段耗时。
 
-原同步语义只保留给既有 golden 测试（`CS_PIPELINE_SYNC=1`，由 `lib/e2e_body.aura` 设置）；`aura run`/浏览器默认走异步。契约检查：
+原同步语义只保留给既有 golden 测试（`CS_PIPELINE_SYNC=1`，由 `lib/e2e_body.aura` 设置）；`aura run`/浏览器默认走异步。
+
+性能开关（#98/#99/#100）：工单主快照默认不渲染（`CS_SNAPSHOT_TICKET=1` 或 `GET /api/v1/sessions/:call_id?include=ticket` 兼容旧客户端），后台 ticket refresh 默认关闭（`CS_TICKET_BACKGROUND=1` 打开；启用时默认用独立连接池 `CS_TICKET_POOL_SIZE=2`，`CS_TICKET_REFRESH_POOL=0` 复用主池）；KB 文档/反馈缓存以写路径即时失效为主、TTL 兜底默认 `CS_KB_CACHE_TTL_MS=30000`；final customer segment 有界等待 pipeline 建议默认关闭（`CS_SUGGEST_WAIT_MS=0`，按需开启）；压测客户端 completion 轮询默认 4 ms（`--completion-poll-ms`）。
+
+契约检查：
 
 ```sh
 AURA_BIN=/path/to/aura PGHOST=127.0.0.1 PGPORT=5432 PGUSER=aura PGPASSWORD=... scripts/check-pipeline.sh
@@ -367,7 +371,7 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `POST` | `/api/v1/sessions` | `{call_id, agent_id, started_at_ms}` |
 | `POST` | `/api/v1/sessions/:call_id/segments` | `{segment_index, speaker, text, start_ms, end_ms, is_final}` |
 | `POST` | `/api/v1/sessions/:call_id/end` | `{ended_at_ms}` |
-| `GET` | `/api/v1/sessions/:call_id` | 当前转写、告警、工单和知识推荐快照 |
+| `GET` | `/api/v1/sessions/:call_id` | 当前转写、告警、知识推荐与升级快照；默认不含工单（`?include=ticket` 或 `CS_SNAPSHOT_TICKET=1` 可恢复旧行为） |
 | `GET` | `/api/v1/sessions/:call_id/events` | 同一份视图的 SSE。先一条 `snapshot`，之后每条 `update` |
 | `GET` | `/api/v1/live` | WebSocket。查询参数 `call_id`；令牌用 `Authorization` 或 `Sec-WebSocket-Protocol: bearer.<token>` |
 | `GET` | `/api/v1/healthz` | 进程存活探针 |
@@ -378,7 +382,7 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `GET` | `/api/v1/rules` | 本租户规则 |
 | `POST` | `/api/v1/rules` | `{word, level, group, enabled}`，成功后立即生效。`PUT` 返回 405，`Allow` 列出已注册方法 |
 | `GET` | `/api/v1/rules/audit` | 本租户告警规则变更记录 |
-| `GET` | `/api/v1/tickets/:call_id` | 当前草稿 |
+| `GET` | `/api/v1/tickets/:call_id` | 当前草稿（后台刷新关闭时按需重算，与旧快照的 `ticket` 字段一致） |
 | `POST` | `/api/v1/tickets/:call_id/fields` | `{field_key, value}`，人工修改，来源记为 `user` |
 | `POST` | `/api/v1/tickets/:call_id/summary` | AI 五字段摘要（LLM/本地兜底） |
 | `POST` | `/api/v1/tickets/:call_id/confirm` | 通话结束后确认。必填没填会拒绝 |

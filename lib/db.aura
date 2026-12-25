@@ -399,10 +399,27 @@
             (rls-policy table)))
     rls-tables))
 
+(define *db-cfg* #f)
+
+; #32: hot SQL registry. Modules register static hot SQLs at load; app start
+; warms them onto the pool's connections (one Parse*+Sync per connection), so
+; the first request on each connection does not pay Parse/Plan.
+(define *db-hot-sqls* (list))
+(define (db:register-hot-sql! sql)
+  (when (string? sql)
+    (unless (member sql *db-hot-sqls*)
+      (set! *db-hot-sqls* (cons sql *db-hot-sqls*))))
+  sql)
+(define (db:warm-prepared! pool)
+  (if (and pool (pair? *db-hot-sqls*))
+      (pg-pool-prepare! pool *db-hot-sqls*)
+      0))
+
 (define (db:open cfg)
   ; #30: configurable capacity + startup prewarm + min resident. Defaults raise
   ; the hot-path pool from the old fixed 16 lazy slots; AURA_PG_POOL_* env knobs
   ; in aura-pg remain available as deployment overrides.
+  (set! *db-cfg* cfg)
   (pg-pool-open 16
     (lambda ()
       (pg-connect (hash-ref cfg "pg-host")
@@ -416,6 +433,20 @@
           (cons 'wait-ms (env-num "CS_PG_POOL_WAIT_MS" 30000))
           (cons 'health-check 'lazy)
           (cons 'health-check-ms 5000))))
+
+; Isolated pool for background work (ticket refresh) when CS_TICKET_BACKGROUND=1.
+(define (db:open-aux size opts)
+  (if (not *db-cfg*)
+      #f
+      (let ((cfg *db-cfg*))
+        (pg-pool-open size
+          (lambda ()
+            (pg-connect (hash-ref cfg "pg-host")
+                        (hash-ref cfg "pg-port")
+                        (hash-ref cfg "pg-user")
+                        (hash-ref cfg "pg-database")
+                        (hash-ref cfg "pg-password")))
+          opts))))
 
 (define (db:refresh-pool-metrics! pool)
   (if pool
@@ -482,26 +513,17 @@
           r))
       (try (thunk) (catch (e) 'failed))))
 
-(define (db:ensure-clean! c)
-  (if (string=? (pg-status c) "E")
-      (try (db:exec c "ROLLBACK" (list)) (catch (e) #f))
-      #f))
-
+; Pool leases are always clean: aura-pg's pool only hands out idle
+; connections (status "I"), dropping transaction/failed ones on release, so
+; per-request leases need no extra ROLLBACK probe.
 (define (db:with-tenant-fixed pool tenant proc)
   (let ((t-wait (current-time-ms)))
     (pg-with-connection pool
       (lambda (c)
         (metrics:observe! "db_conn_wait_ms" (- (current-time-ms) t-wait))
-        (db:ensure-clean! c)
         (let ((t-txn (current-time-ms)))
-          (let ((v (if (string=? (pg-status c) "T")
-                       (begin
-                         (db:exec c
-                           "SELECT set_config('app.tenant_id', $1, true), set_config('app.admin', '0', true)"
-                           (list (string-append tenant "")))
-                         (proc c))
-                       ; Issue #26: BEGIN + SET LOCAL in one simple-query round trip.
-                       (pg-transaction-context c tenant #f (lambda () (proc c))))))
+          ; Issue #26: BEGIN + SET LOCAL in one simple-query round trip.
+          (let ((v (pg-transaction-context c tenant #f (lambda () (proc c)))))
             (metrics:observe! "db_txn_ms" (- (current-time-ms) t-txn))
             v))))))
 
@@ -512,34 +534,14 @@
     (pg-with-connection pool
       (lambda (c)
         (metrics:observe! "db_conn_wait_ms" (- (current-time-ms) t-wait))
-        (db:ensure-clean! c)
-        (if (string=? (pg-status c) "T")
-            (begin
-              (db:exec c
-                       "SELECT set_config('app.tenant_id', $1, true), set_config('app.admin', '0', true)"
-                       (list (string-append tenant "")))
-              (proc c))
-            (proc c))))))
+        (proc c)))))
 
 ; Admin work that must not depend on the process-global *ctx-admin* flag:
 ; every statement sets app.admin explicitly inside its own transaction.
 (define (db:with-admin-fixed pool proc)
   (pg-with-connection pool
     (lambda (c)
-      (db:ensure-clean! c)
-      (if (string=? (pg-status c) "T")
-          (begin
-            (db:exec c
-              "SELECT set_config('app.tenant_id', '', true), set_config('app.admin', '1', true)"
-              (list))
-            (proc c))
-          (pg-transaction-context c "" #t (lambda () (proc c)))))))
-
-(define (db:apply-context! c)
-  (db:exec c
-    "SELECT set_config('app.tenant_id', $1, true), set_config('app.admin', $2, true)"
-    (list (string-append (db:current-tenant) "")
-          (if (db:current-admin) "1" "0"))))
+      (pg-transaction-context c "" #t (lambda () (proc c))))))
 
 (define (db:transaction c proc)
   (if (string=? (pg-status c) "T")
@@ -549,13 +551,10 @@
 (define (db:with pool proc)
   (pg-with-connection pool
     (lambda (c)
-      (db:ensure-clean! c)
       (let ((tenant (string-append (db:current-tenant) ""))
             (admin (db:current-admin)))
         (if (or admin (not (string=? tenant "")))
-            (if (string=? (pg-status c) "T")
-                (begin (db:apply-context! c) (proc c))
-                (pg-transaction-context c tenant (if admin #t #f) (lambda () (proc c))))
+            (pg-transaction-context c tenant (if admin #t #f) (lambda () (proc c)))
             (proc c))))))
 
 (define (db:with-admin pool proc)
@@ -565,9 +564,7 @@
 ; request-global tenant cell while request fibers are running.
 (define (db:notify pool channel payload)
   (pg-with-connection pool
-    (lambda (c)
-      (db:ensure-clean! c)
-      (pg-notify c channel payload))))
+    (lambda (c) (pg-notify c channel payload))))
 
 ; Issue #26/#79: quote a value as a PostgreSQL literal for scripted read paths.
 (define (db:sql-quote v) (pg-quote-literal v))
@@ -594,7 +591,6 @@
     (pg-with-connection pool
       (lambda (c)
         (metrics:observe! "db_conn_wait_ms" (- (current-time-ms) t-wait))
-        (db:ensure-clean! c)
         (let* ((t-txn (current-time-ms))
                (results (pg-execute-batch
                          c

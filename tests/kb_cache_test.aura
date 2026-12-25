@@ -59,7 +59,48 @@
       (let ((v7 (metrics:value "kb_cache_version_check_total")))
         (db:with-tenant "demo" (lambda () (kb:search pool "demo" "退款 订单" 3)))
         (show "explicit-invalidate-version-check"
-              (- (metrics:value "kb_cache_version_check_total") v7))))
+              (- (metrics:value "kb_cache_version_check_total") v7)))
+      ; #100: feedback writes invalidate the KB caches immediately too.
+      (let* ((rec-id
+               (db:with-tenant-fixed pool "demo"
+                 (lambda (c)
+                   (db:exec c
+                     "INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) VALUES ($1, $2, $3, 'active', 0) ON CONFLICT (tenant_id, call_id) DO NOTHING"
+                     (list "demo" "call-fb" "agent"))
+                   (db:value c
+                     "INSERT INTO kb_recommendations (tenant_id, call_id, doc_id, chunk_index, title, snippet, source, bm25_score, vec_score, score, segment_index, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id"
+                     (list "demo" "call-fb" "refund-doc" 0 "退款说明" "x" "售后"
+                           0.0 0.0 0.0 0 1)))))
+             (v8 (metrics:value "kb_cache_version_check_total")))
+        (db:with-tenant "demo"
+          (lambda () (kb:feedback! pool "demo" rec-id "adopt" "")))
+        (db:with-tenant "demo" (lambda () (kb:search pool "demo" "退款 订单" 3)))
+        (show "feedback-invalidate-version-check"
+              (- (metrics:value "kb_cache_version_check_total") v8)))
+      ; #100: a cross-instance write (direct SQL, no local invalidate) stays
+      ; cached until the fallback TTL expires, then becomes visible.
+      (db:with-tenant-fixed pool "demo"
+        (lambda (c)
+          (db:exec-uncached c
+            "UPDATE kb_chunks SET body = $1 WHERE tenant_id = $2 AND doc_id = $3"
+            (list "跨实例更新内容" "demo" "refund-doc"))
+          (db:exec-uncached c
+            "UPDATE kb_docs SET updated_at_ms = updated_at_ms + 1, version = version + 1 WHERE tenant_id = $1 AND doc_id = $2"
+            (list "demo" "refund-doc"))
+          #t))
+      (let* ((v9 (metrics:value "kb_cache_version_check_total"))
+             (stale (db:with-tenant "demo" (lambda () (kb:search pool "demo" "退款 订单" 3)))))
+        (show "cross-instance-cached" (if (string=? (top-snippet stale) body1) "1" "0"))
+        (show "cross-instance-within-ttl-version-checks"
+              (- (metrics:value "kb_cache_version_check_total") v9)))
+      (kb:set-cache-ttl-ms! 5)
+      (fiber:sleep 15)
+      (let* ((v10 (metrics:value "kb_cache_version_check_total"))
+             (fresh (db:with-tenant "demo" (lambda () (kb:search pool "demo" "退款 订单" 3)))))
+        (show "cross-instance-ttl-visible"
+              (if (string=? (top-snippet fresh) "跨实例更新内容") "1" "0"))
+        (show "cross-instance-after-ttl-version-checks"
+              (- (metrics:value "kb_cache_version_check_total") v10))))
     (db:close pool)
     #t))
 

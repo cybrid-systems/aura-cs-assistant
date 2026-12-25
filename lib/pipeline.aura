@@ -3,6 +3,7 @@
 (require "std/string" all:)
 (require "lib/util")
 (require "lib/metrics")
+(require "lib/db")
 (require "lib/live/push")
 (require "lib/kb/recommend")
 (require "lib/llm/suggest")
@@ -23,6 +24,14 @@
 (define *ticket-ch* #f)
 (define *ticket-depth* (atomic:counter 0))
 (define *ticket-fibers* (list))
+(define *ticket-pool* #f)
+(define *ticket-pool-owned* #f)
+; #99: background ticket refresh is opt-in (CS_TICKET_BACKGROUND=1); the
+; independent GET /api/v1/tickets/:call_id endpoint refreshes on demand so
+; ticket content stays available without loading the main request path.
+(define *ticket-background-on*
+  (not (string=? (env-str "CS_TICKET_BACKGROUND" "0") "0")))
+(define (pipeline:ticket-background?) *ticket-background-on*)
 (define *ticket-latest* (hash))
 (define *ticket-queued* (hash))
 (define *ticket-map-lock* #f)
@@ -40,6 +49,56 @@
 (define *kb-inflight* (hash))
 (define *kb-queued* (hash))
 (define *kb-map-lock* #f)
+; #98 scheme A (opt-in, default off): final customer segment may wait up to
+; CS_SUGGEST_WAIT_MS for its pipeline version's suggestion to be written.
+(define *suggest-waiters* (hash))
+(define *suggest-ready* (hash))
+(define (pipeline:suggest-wait-ms)
+  (max 0 (env-num "CS_SUGGEST_WAIT_MS" 0)))
+(define (suggest-remove-waiter! call ch)
+  (kb-map-locked
+    (lambda ()
+      (hash-set! *suggest-waiters* call
+                 (let loop ((xs (hash-ref *suggest-waiters* call (list))) (acc (list)))
+                   (cond ((null? xs) (reverse acc))
+                         ((and (number? (car xs)) (= (car xs) ch)) (loop (cdr xs) acc))
+                         (else (loop (cdr xs) (cons (car xs) acc))))))
+      #t)))
+(define (pipeline:notify-suggest! call version)
+  (when *pipeline-on*
+    (let ((ws (kb-map-locked
+                (lambda ()
+                  (hash-set! *suggest-ready* call version)
+                  (let ((l (hash-ref *suggest-waiters* call (list))))
+                    (hash-remove! *suggest-waiters* call)
+                    l)))))
+      (for-each (lambda (ch) (try (channel:send ch version) (catch (e) #f))) ws))))
+(define (pipeline:cancel-suggest-waiters! call)
+  (when *pipeline-on*
+    (let ((ws (kb-map-locked
+                (lambda ()
+                  (let ((l (hash-ref *suggest-waiters* call (list))))
+                    (hash-remove! *suggest-waiters* call)
+                    l)))))
+      (for-each (lambda (ch) (try (channel:send ch -1) (catch (e) #f))) ws))))
+(define (pipeline:wait-suggest! call version timeout-ms)
+  (if (<= timeout-ms 0)
+      #f
+      (let* ((ch (channel:create 1))
+             (ready (kb-map-locked
+                      (lambda ()
+                        (if (>= (hash-ref *suggest-ready* call 0) version)
+                            #t
+                            (begin
+                              (hash-set! *suggest-waiters* call
+                                         (append (hash-ref *suggest-waiters* call (list)) (list ch)))
+                              #f))))))
+        (if ready
+            #t
+            (let ((got (try (channel:recv ch timeout-ms) (catch (e) 'timeout))))
+              (if (number? got)
+                  #t
+                  (begin (suggest-remove-waiter! call ch) #f)))))))
 
 (define (kb-map-locked thunk)
   (if (not *kb-map-lock*)
@@ -110,6 +169,7 @@
   (let ((v (+ (hash-ref *versions* call 1) 1)))
     (hash-set! *versions* call v)
     (channel:send *versions-lock* 'versions)
+    (pipeline:cancel-suggest-waiters! call)
     v))
 
 (define (pipeline:current? call version)
@@ -187,7 +247,27 @@
           ok))))
 
 (define (pipeline:refresh-ticket! tenant call)
-  (ticket:refresh-view! *pipeline-pool* tenant call))
+  (ticket:refresh-view! *ticket-pool* tenant call))
+
+(define (pipeline:open-ticket-pool pool)
+  (if (and *ticket-background-on* pool
+           (not (string=? (env-str "CS_TICKET_REFRESH_POOL" "1") "0")))
+      (let* ((n (max 1 (env-num "CS_TICKET_POOL_SIZE" 2)))
+             (aux (db:open-aux n (list (cons 'max-size n)
+                                       (cons 'min-connections (min 1 n))
+                                       (cons 'prewarm #t)
+                                       (cons 'health-check 'lazy)
+                                       (cons 'health-check-ms 5000)))))
+        (if aux (set! *ticket-pool-owned* #t) #f)
+        (if aux aux pool))
+      pool))
+
+; Background enqueue entry used by h-segment; stage1_test keeps calling
+; enqueue-ticket! directly for coalescing semantics.
+(define (pipeline:enqueue-ticket-bg! pool tenant call rules-ms)
+  (if *ticket-background-on*
+      (pipeline:enqueue-ticket! pool tenant call rules-ms)
+      #f))
 
 (define (pipeline:enqueue-ticket! pool tenant call rules-ms)
   (let* ((now (as-int (current-time-ms)))
@@ -452,7 +532,8 @@
                                 (pipeline:note! tag "llm" seg llm-ms)
                                 (live:push! *pipeline-pool* tenant call
                                             (pipeline:stage "llm" seg version rules-ms kb-ms llm-ms)
-                                            (hash "suggestions" (list sug))))))))
+                                            (hash "suggestions" (list sug)))
+                                (pipeline:notify-suggest! call version))))))
                 (loop))))))))
 
 (define (pipeline:kbwrite-persist! pool tenant call seg text hits now)
@@ -521,11 +602,14 @@
 
 (define (pipeline:start! pool)
   (set! *pipeline-pool* pool)
+  (set! *ticket-pool* (pipeline:open-ticket-pool pool))
   (set! *pipeline-on* #t)
   (set! *kb-latest* (hash))
   (set! *kb-processed* (hash))
   (set! *kb-inflight* (hash))
   (set! *kb-queued* (hash))
+  (set! *suggest-waiters* (hash))
+  (set! *suggest-ready* (hash))
   (set! *kb-map-lock* (channel:create 1))
   (channel:send *kb-map-lock* 'ok)
   (set! *kb-ch* (channel:create (as-int (env-num "CS_PIPELINE_KB_QUEUE" 1024))))
@@ -583,4 +667,8 @@
   (set! *kb-fibers* (list)) (set! *llm-fibers* (list)) (set! *live-fibers* (list)) (set! *ticket-fibers* (list))
   (set! *kbwrite-fibers* (list))
   (set! *notes-fiber* #f)
+  (when (and *ticket-pool-owned* *ticket-pool*)
+    (try (db:close *ticket-pool*) (catch (e) #f))
+    (set! *ticket-pool* #f)
+    (set! *ticket-pool-owned* #f))
   #t)

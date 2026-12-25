@@ -42,6 +42,8 @@
           (ticket:seed! pool)
           (db:mark-seeded! pool tokens))
         #f)
+    ; #32: pre-Parse registered hot SQLs on every warm/idle connection.
+    (db:warm-prepared! pool)
     (if (not (rules:reload! pool))
         (error "规则装载失败")
         #f)

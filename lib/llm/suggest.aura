@@ -134,6 +134,7 @@
 
 (define *llm-suggest-insert-sql*
   "WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2) INSERT INTO llm_suggestions (tenant_id, call_id, segment_index, source, model, body, created_at_ms, kb_refs, latency_ms) SELECT $1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9 FROM cfg WHERE cfg.ok IS NOT NULL RETURNING id")
+(db:register-hot-sql! *llm-suggest-insert-sql*)
 
 (define (llm:prompt-recent recent)
   (string-join

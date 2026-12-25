@@ -67,11 +67,22 @@
   (let ((call (hash-ref (hash-ref req "params" (hash)) "call_id" "")))
     (if (valid-id? call 64) call #f)))
 
+; #99: background refresh is off by default; the independent ticket endpoint
+; recomputes the draft on demand so its ticket body matches the previous
+; snapshot.ticket content.
+(define (ticket-get-fallback tenant call)
+  (db:with *ticket-pool*
+    (lambda (c) (ticket:present c tenant call))))
+
+(define (ticket-get-body tenant call)
+  (try (ticket:refresh-view! *ticket-pool* tenant call)
+       (catch (e) (ticket-get-fallback tenant call))))
+
 (define (h-ticket-get req)
   (let ((call (call-of req)))
     (if (not call)
         (json-out 400 (hash "error" "缺少 call_id"))
-        (let ((body (db:with *ticket-pool* (lambda (c) (ticket:present c (hash-ref req "tenant") call)))))
+        (let ((body (ticket-get-body (hash-ref req "tenant") call)))
           (if body
               (json-out 200 (ticket:ready-body body))
               (json-out 404 (hash "error" "没有这通通话")))))))

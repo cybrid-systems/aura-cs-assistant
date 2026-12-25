@@ -293,6 +293,10 @@ def main() -> int:
     # "snapshot" keeps the historical full-view poll for A/B evidence.
     ap.add_argument("--completion-probe", choices=("suggestions", "snapshot"),
                     default="suggestions")
+    # #98 scheme B: the old fixed 20 ms sleep left a whole 20 ms blind gap when
+    # the first poll missed; poll at 4 ms so an asynchronous pipeline result is
+    # visible promptly now that each poll is ~1 ms.
+    ap.add_argument("--completion-poll-ms", type=float, default=4.0)
     args = ap.parse_args()
 
     u = urllib.parse.urlparse(args.base_url)
@@ -386,7 +390,7 @@ def main() -> int:
                 with lock:
                     lat["completion"].append((time.perf_counter() - s0) * 1000.0)
                 break
-            time.sleep(0.02)
+            time.sleep(max(0.0005, args.completion_poll_ms / 1000.0))
         do(conn, "session_snapshot", "GET", f"/api/v1/sessions/{call}")
 
     def health_worker():

@@ -9,3 +9,8 @@ update-version-check 1
 rollback-visible 1
 rollback-version-check 1
 explicit-invalidate-version-check 1
+feedback-invalidate-version-check 1
+cross-instance-cached 1
+cross-instance-within-ttl-version-checks 0
+cross-instance-ttl-visible 1
+cross-instance-after-ttl-version-checks 1

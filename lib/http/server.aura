@@ -281,12 +281,18 @@
                                   (pipeline:push-live! tenant call stage delta)
                                   (if final?
                                       (begin
-                                        ; #96: ticket refresh is independent of
-                                        ; KB/LLM; enqueue immediately (debounced
-                                        ; per call in its own worker queue).
-                                        (pipeline:enqueue-ticket! *pool* tenant call rules-ms)
+                                        ; #96/#99: ticket refresh is independent
+                                        ; of KB/LLM; background queue is opt-in
+                                        ; (CS_TICKET_BACKGROUND=1), otherwise the
+                                        ; ticket endpoint refreshes on demand.
+                                        (pipeline:enqueue-ticket-bg! *pool* tenant call rules-ms)
                                         (if (string=? speaker "customer")
-                                            (pipeline:enqueue-kb! *pool* tenant call seg text v rules-ms)
+                                            (begin
+                                              (pipeline:enqueue-kb! *pool* tenant call seg text v rules-ms)
+                                              (let ((wait-ms (pipeline:suggest-wait-ms)))
+                                                (if (> wait-ms 0)
+                                                    (pipeline:wait-suggest! call v wait-ms)
+                                                    #f)))
                                             #f))
                                       #f))))))
                       #f)
@@ -306,6 +312,15 @@
                                     (if (string? state) state "")
                                     mine (hash-ref req "agent" "") n)))))))
 
+(define (include-ticket-requested? req)
+  (let ((q (hash-ref req "query" "")))
+    (if (not (string? q))
+        #f
+        (let ((v (query-get q "include")))
+          (and (string? v)
+               (or (string=? v "1") (string=? v "ticket")
+                   (string-contains? v "ticket")))))))
+
 (define (h-snapshot req)
   (let ((call (call-param req)))
     (if (not call)
@@ -313,7 +328,10 @@
         (let* ((tenant (hash-ref req "tenant"))
                (tl (current-time-ms))
                (st (live:last-stage tenant call))
-               (body (intake:snapshot-json *pool* tenant call (if (hash? st) st #f))))
+               ; #99: ticket rendering is out of the default snapshot; ask for
+               ; it with ?include=ticket or set CS_SNAPSHOT_TICKET=1.
+               (body (intake:snapshot-json *pool* tenant call (if (hash? st) st #f)
+                                           (include-ticket-requested? req))))
           (metrics:observe! "snapshot_live_ms" (- (current-time-ms) tl))
           (if body
               (json-text-out 200 body)
@@ -331,6 +349,8 @@
     "FROM (SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs, final_text "
     "FROM llm_suggestions WHERE cfg.ok IS NOT NULL AND tenant_id = $1 AND call_id = $2 ORDER BY id DESC LIMIT 5) q), '[]'::json))::text "
     "FROM cfg"))
+
+(db:register-hot-sql! *suggestions-cached-sql*)
 
 (define (h-suggestions req)
   (let ((call (call-param req)))
