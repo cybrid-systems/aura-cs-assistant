@@ -541,3 +541,113 @@ Aura 在冷启动、内存/线程、热规则变更与回滚上占优；Java 基
 
 原始数据与汇总见 `bench/java-baseline/out/`（已 gitignore）：`summary.json`、
 `summary.md`、`aura-r{1,2,3}.json`、`java-r{1,2,3}.json`、`env.json`、`rules.jsonl`。
+
+## 同机 Java vs Aura 复测（2026-12-26，Aura d3b0bd359，P0 JIT 缓存修复）
+
+Aura `main` 更新到 `d3b0bd359`（修复跨进程 JIT 磁盘缓存键污染与淘汰全量扫描，含此前的
+GC/JIT/HTTP 修复），在本机用纯 GCC 16.2.0（conda `aarch64-conda-linux-gnu-g++`）增量
+构建 `build/aura`：`./build/aura --version` 输出
+`aura dev (d3b0bd359ebf975ba72ac39095fe21a9e3c85d73)`，`build/compile_commands.json` 中共
+1924 条 GCC 编译命令、0 条 clang。PostgreSQL 19 + pgvector 0.8.7（`/tmp/pg19bench`，
+端口 54405）、JDK 21、同一 512 维 `bge-small-zh-v1.5` ONNX 模型与 mock LLM。
+全程未使用 `git stash`，也未触碰 8080/18912。
+
+复现（闭环默认口径，3 轮）与固定到达率口径（open-loop R=8，3 轮）：
+
+```sh
+# 闭环：6 会话 + 6 检索 worker + 50 路 WS，12 s HTTP + 8 s WS
+AURA_BIN=/home/parallels/code/aura/build/aura \
+PG_BIN=/tmp/pg19bench/bin PGPORT=54405 PGUSER=aura PGPASSWORD=aura \
+BENCH_DB=cs_bench_d3b0 ROUNDS=3 bash scripts/bench-java-vs-aura.sh
+
+# 固定到达率（7.04 检索/s + 0.96 会话/s + 10 health/s）
+BENCH_OPEN_LOOP=1 BENCH_OUT_DIR=/tmp/out-open-d3b0 BENCH_DB=cs_bench_d3b0_open \
+AURA_BIN=/home/parallels/code/aura/build/aura \
+PG_BIN=/tmp/pg19bench/bin PGPORT=54405 PGUSER=aura PGPASSWORD=aura \
+ROUNDS=3 bash scripts/bench-java-vs-aura.sh
+```
+
+### 闭环 3 轮中位数（HTTP 阶段 12 s 内的 QPS 与分位延迟）
+
+| 接口 | Java QPS | Aura QPS | Java P50 / P95 / P99 (ms) | Aura P50 / P95 / P99 (ms) |
+|---|---:|---:|---:|---:|
+| `/health` | 147.8 | 155.8 | 0.82 / 3.55 / 6.45 | 0.84 / 3.41 / 6.27 |
+| 会话创建 `POST /api/v1/sessions` | 121.2 | 68.8 | 1.30 / 5.32 / 8.65 | 6.68 / 20.99 / 31.09 |
+| 转写 `POST /sessions/:id/segments` | 363.5 | 206.2 | 3.19 / 45.09 / 56.44 | 12.13 / 32.97 / 47.66 |
+| 混合检索 `POST /api/v1/kb/search` | 189.2 | **819.9** | 30.84 / 40.86 / 47.41 | **5.40 / 18.65 / 28.52** |
+| 建议轮询 `GET /sessions/:id/suggestions` | 120.7 | 135.5 | 1.11 / 4.93 / 7.94 | 8.54 / 22.80 / 35.51 |
+| 端到端建议可见 `completion` | 120.7 | 68.2 | 38.05 / 55.13 / 71.72 | 40.32 / 75.65 / 107.65 |
+| 快照 `GET /sessions/:id` | 121.2 | 68.8 | 1.50 / 6.56 / 11.21 | 8.04 / 24.64 / 34.16 |
+| WS 推送 `ws_push`（8 s 阶段） | 9.0 | 9.2 | 10.02 / 20.81 / 24.68 | 8.25 / 12.86 / 18.53 |
+
+| 汇总指标（3 轮中位数） | Java 基线 | Aura d3b0bd359 |
+|---|---:|---:|
+| 冷启动到 `/health` 就绪 (ms) | 1,296（app）+ 437（sidecar）= 1,733 | **645（单进程）** |
+| 多进程 RSS 峰值 (KB) | 690,420 | 739,260（+7%） |
+| 线程峰值 | 112 | **29** |
+| HTTP 成功 / 错误 | 100% / 0 | 100% / 0 |
+| 50 路 WS 丢失帧 | 0 / 3 轮 | 0 / 3 轮 |
+| 规则热生效 `edit_apply` (ms) | 2,470 | **357** |
+| 规则回滚 (ms) | 2,814 | **64** |
+| 规则影子回放新增命中 | n/a | 50 / 50 |
+
+逐轮 Aura 范围：RSS 726,420–744,912 KB、线程 29、`/health` P50 0.74–0.85 ms、
+检索 P50 5.29–5.70 ms、会话创建 P50 6.67–7.06 ms、端到端 P50 39.4–40.4 ms。
+闭环下 Aura 检索更快，12 s 内检索完成数约为 Java 的 4 倍，额外同进程负载会抬高
+会话/快照延迟；因此同时给出固定到达率口径。
+
+### 固定到达率 3 轮中位数（R=8，QPS 由负载发生器固定）
+
+| 接口 | Java P50 / P95 / P99 (ms) | Aura P50 / P95 / P99 (ms) | Java / Aura 完成数 |
+|---|---:|---:|---|
+| `/health` | 1.17 / 4.18 / 4.62 | 1.54 / 3.26 / 5.19 | 120–121 / 120–121 |
+| 会话创建 | 2.72 / 7.12 / 7.12 | 7.41 / 16.01 / 16.01 | 12 / 12 |
+| 转写 | 4.21 / 27.11 / 28.46 | 6.37 / **14.34 / 15.29** | 36 / 36 |
+| 混合检索 | 26.87 / 36.11 / 42.21 | **6.68 / 21.23 / 40.23** | 85 / 85 |
+| 建议轮询 | 1.27 / 2.05 / 2.05 | 3.15 / 9.44 / 13.41 | 12 / 36–38（Aura 轮询次数更多） |
+| 端到端建议可见 | 24.55 / 29.72 / 29.72 | 26.90 / 54.19 / 54.19 | 12 / 12 |
+| 快照 | 1.62 / 2.21 / 2.21 | 4.19 / 6.66 / 6.66 | 12 / 12 |
+| WS 推送 | 18.16 / 25.72 / 28.33 | **8.63** / 17.85 / 29.11 | 67–72 / 72–73 |
+
+| 汇总指标（R=8，3 轮中位数） | Java 基线 | Aura d3b0bd359 |
+|---|---:|---:|
+| 冷启动到 `/health` 就绪 (ms) | 1,086（app）+ 441（sidecar）= 1,527 | **642（单进程）** |
+| 多进程 RSS 峰值 (KB) | 569,624 | **480,044** |
+| 线程峰值 | 82 | **24** |
+| 规则热生效 / 回滚 (ms) | 2,253 / 2,601 | **480 / 63** |
+| 过载丢弃 / 未完成 | 0 / 0 | 0 / 0 |
+| 50 路 WS 丢失帧 | 0 / 3 轮 | 1 / 3 轮（r2 1 帧，其余 0） |
+
+### 冷/热启动与 JIT 磁盘缓存复用核对
+
+- 端到端服务启动（同一已初始化数据库、清空/复用 `AURA_JIT_CACHE_DIR`，各 3 次）：
+  空 JIT 缓存 593 / 588 / 599 ms（中位 593 ms），复用缓存 591 / 540 / 581 ms（中位 581 ms）；
+  服务启动耗时主要由运行时初始化与 DB/HTTP 组装决定，JIT 磁盘缓存对服务就绪时间影响约 2%。
+- JIT 热代码冷/热启动基准 `tests/bench/adaptive_coldstart.py --gate` 通过：
+  cold 84.8 ms / CPU 181.0 ms（hits 0）→ warm 17.3 ms / CPU 25.7 ms（hits 48），
+  warm/cold CPU 比 0.142。
+- 跨进程缓存键稳定测试通过：`tests/python/process/test_adaptive_cache.py` 的
+  `test_cross_process_keys_stable`、`test_warm_hit`、`test_corrupt_entry`、
+  `test_body_change_not_stale` 均 ok；3 个独立进程写出的 `.auc` 文件集合完全一致且后两次命中。
+- 应用级：闭环 3 轮使用同一新建缓存目录，目录 496 个文件 / 2.1 MB；额外重复一轮完整
+  App 流量仅新增 2 个 `.auc`，没有重启累积新键。
+- 淘汰路径：设 `AURA_JIT_CACHE_MB=1`、3 个各含 60 个热函数的独立程序依次运行，
+  单轮 590.9 / 578.7 / 584.4 ms，热缓存复跑 166.7 / 162.2 ms；目录内容稳定在
+  `.auc+.seed` 1,028,782 B、`shared-code/.ausc` 1,035,472 B（各自 ≤ 1 MiB 配额），
+  没有出现淘汰全量扫描导致的写放大或停顿。
+
+### 关键剖析结论
+
+1. **Aura 已不再全面落后**：混合检索 QPS 约 Java 的 4.3 倍、P50 5.4 ms vs 30.8 ms
+   （open-loop 6.7 ms vs 26.9 ms）；冷启动约快 2 倍；线程数是 Java 的 ~1/4；
+   open-loop 下 RSS 低 16%；规则热生效/回滚快 7×/44×；WS 推送 P50 与尾延迟持平或更好。
+2. **仍低于 Java 的项是毫秒级请求路径，不是结构性瓶颈**：会话创建、快照、建议轮询在
+   open-loop 下差 2–5 ms，转写 P50 差 2 ms 但 P95 反而更好；闭环中因 Aura 检索更快带来
+   更多同进程请求，会话/快照 QPS 与 P50 被额外负载压低。现有会话创建/快照/转写已分别
+   合并为 1 条预编译 SQL（`db:register-hot-sql!`），剩余开销主要是 Aura HTTP/JSON/`aura-pg`
+   解码与解释执行，而非 PG 查询本身。
+3. **端到端 P95 仍约 54 ms（open-loop）vs Java 30 ms**：建议可见依赖异步 KB/LLM 队列及
+   4 ms 轮询；P50 已接近（26.9 vs 24.6 ms），主要是尾延迟受队列调度与轮询粒度影响。
+   未发现需要本轮继续改代码的明显吞吐瓶颈，保留该差距作为后续 Aura 请求路径/轮询调优项。
+4. **JIT 磁盘缓存 P0 修复生效**：跨进程键稳定、热命中正常；应用缓存目录规模有界，
+   超配额淘汰不再每写扫描目录，未见缓存写停顿或 RSS/延迟异常。
