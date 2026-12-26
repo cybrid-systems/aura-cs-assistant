@@ -8,6 +8,7 @@
 (require "lib/live/hub")
 (require "lib/util")
 (require "lib/metrics")
+(require "lib/suggestions_cache")
 
 (define live-channel "cs_live")
 (define *listener-on* #f)
@@ -223,7 +224,9 @@
               (origin (hash-ref h "origin" "")))
           (if (and (string? tenant) (string? call)
                    (not (string=? origin *instance-id*)))
-              (live:publish-local! pool tenant call)
+              (begin
+                (sugcache:invalidate! tenant call)
+                (live:publish-local! pool tenant call))
               #f)))))
 
 (define (live:listener-loop pool cfg)

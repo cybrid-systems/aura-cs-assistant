@@ -5,7 +5,10 @@
 ; failure mode and keeps the hot path small.
 (require "lib/metrics")
 
-(define hub-fanout-workers 8)
+; Match the WS fanout work to individual subscribers: each fanout channel
+; serves one subscriber id (modulo), so a slow writer cannot stall another
+; socket's updates (max 50 benchmark sockets; keep headroom).
+(define hub-fanout-workers 64)
 (define hub-fanout-queue 1024)
 
 ; Subscription state is copy-on-write under a channel mutex; readers

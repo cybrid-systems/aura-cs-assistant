@@ -651,3 +651,112 @@ ROUNDS=3 bash scripts/bench-java-vs-aura.sh
    未发现需要本轮继续改代码的明显吞吐瓶颈，保留该差距作为后续 Aura 请求路径/轮询调优项。
 4. **JIT 磁盘缓存 P0 修复生效**：跨进程键稳定、热命中正常；应用缓存目录规模有界，
    超配额淘汰不再每写扫描目录，未见缓存写停顿或 RSS/延迟异常。
+
+## 同机 Java vs Aura 复测（2026-12-26，Aura 7ab307c17）
+
+Aura `main` 更新到 `7ab307c17158f7b23b61d56033c43f258c2596d8`（在 `d3b0bd359` 上新增
+`fix(fiber): make pooled call-env slots exclusive per lease`），纯 GCC 16.2.0
+（conda `aarch64-conda-linux-gnu-g++`）重建 `build/aura`：
+
+```sh
+# Aura 门禁（均通过）
+python3 build.py gate                         # gate clean in 231.1s
+python3 scripts/clang_tidy_gate.py --jobs 14  # 7186 diagnostics match baseline
+
+# open-loop R=8 / 闭环，各 3 轮
+AURA_BIN=/home/parallels/code/aura/build/aura \
+PG_BIN=/tmp/pg19bench/bin PGPORT=54405 PGUSER=aura PGPASSWORD=aura \
+ROUNDS=3 BENCH_OPEN_LOOP=1 BENCH_DB=cs_final_open BENCH_OUT_DIR=/tmp/bench-open \
+  bash scripts/bench-java-vs-aura.sh
+AURA_BIN=/home/parallels/code/aura/build/aura \
+PG_BIN=/tmp/pg19bench/bin PGPORT=54405 PGUSER=aura PGPASSWORD=aura \
+ROUNDS=3 BENCH_OPEN_LOOP=0 BENCH_DB=cs_final_closed BENCH_OUT_DIR=/tmp/bench-closed \
+  bash scripts/bench-java-vs-aura.sh
+```
+
+### 根因与改动
+
+1. **WS 丢帧/偶发 404/500 的根因链（已定位并修复/规避）**：
+   - Aura `7ab307c17` 修复 flat evaluator 的线程本地 call-env 池：原实现用 LIFO
+     `depth` 复用 `Env`，fiber 在闭包调用内 yield（DB/channel 等待）并迁移 worker 或
+     与同线程 fiber 交错时，挂起栈帧仍指向已被复用的 `Env`，局部变量变 `Void`/unbound
+     （实测 `vendor/aura-pg/pool.aura: unbound variable: pool`、`vector-ref`/`string-ref`
+     类型错误、偶发 404/500）。改为 per-slot atomic ownership。
+   - 增量 GC 仍会漏标 parked M:N fiber 持有的对象：`AURA_GC_LIVENESS_VERIFY=1` 在启动/warmup
+     即可复现 `missed-mark heap=string/cell ... cycle=minor/full`。轮询/WS/DB 并发下表现为
+     `snapshot_db_error`、WS 快照失败和丢帧。`AURA_GC_INCREMENTAL=0` 后 `AURA_GC_LIVENESS_VERIFY=1`
+     及 3+3 轮压测全部干净；已在 `README.md`、`bench/run.sh`、`scripts/bench-java-vs-aura.sh`
+     固定该变量。
+   - WS fanout worker 8→64，每个订阅者独立 channel/worker，避免慢 writer 阻塞其他 socket；
+     3 轮 open-loop + 3 轮闭环均 `connections=50 / snapshots=50 / lost=0 / HTTP errors=0`。
+2. **建议轮询缓存**：新增 `lib/suggestions_cache.aura`（500 ms TTL、最多 1024 条、start/LLM
+   写入/反馈/跨实例通知失效）。修复 LLM insert 的 `RETURNING id` 解析（原实现把行列表当嵌套
+   列表，`id` 恒为 0，缓存写入会带错 id）；写入走真实 id 时热更新缓存。
+   顺序剖析：suggestions P50 **0.675 ms**，缓存命中 502 / 未命中 2；open-loop 单轮缓存
+   命中 30 / 未命中 12 / 失效 14，建议轮询 P50 由 `d3b0bd359` 的 3.15 ms 降到 **1.49 ms**。
+3. **其他热路径**：`kb:query-vector` 命中缓存时跳过 `kb:features` 分词；JSON 响应 headers
+   复用静态 hash；`CS_SNAPSHOT_TICKET` 启动时缓存；`live` 远程通知失效建议缓存。
+4. **微秒级剖析结论**：
+   - 单连接低负载顺序 P50：session_start **1.038 ms**、snapshot **1.407 ms**、
+     suggestions **0.675 ms**、search **0.635 ms**；Pg native 解码加载正常。
+   - open-loop 的剩余 2–10 ms 放大主要来自 **主机 CPU 空闲降频**：纯 Python CPU 短循环
+     back-to-back 中位 0.414 ms，每次 `sleep(0.1)` 后 **2.083 ms（约 5×）**；加持续 CPU
+     keeper 后回落到 0.459 ms。Aura open-loop 同样从 back-to-back 1.75 ms 放大到 250 ms
+     gap 9.07 ms。没有用 busy-spin hack 掩盖该环境效应；结论是继续减少每请求解释执行与 DB
+     往返，而不是修改调度忙等。
+5. **未改动项**：未改 vendor aura-pg 源码/原生扩展（实验性阻塞 poll 已回退）；未使用
+   `git stash`；未触碰 8080/18912。
+
+### 固定到达率 R=8 3 轮中位数
+
+| 接口 | Java P50 / P95 (ms) | Aura 7ab307c17 P50 / P95 (ms) | Aura d3b0bd359 P50 / P95 (ms) |
+|---|---:|---:|---:|
+| `/health` | 1.07 / 3.76 | 1.50 / 2.78 | 1.54 / 3.26 |
+| 会话创建 | 2.40 / 7.23 | 10.71 / 13.21 | 7.41 / 16.01 |
+| 转写 | 4.02 / 29.51 | 6.62 / **12.90** | 6.37 / 14.34 |
+| 混合检索 | 28.12 / 36.13 | **6.27 / 13.26** | 6.68 / 21.23 |
+| 建议轮询 | 1.27 / 1.54 | **1.49** / 6.54 | 3.15 / 9.44 |
+| 端到端建议可见 | 25.29 / 31.04 | **19.31** / 48.13 | 26.90 / 54.19 |
+| 快照 | 1.61 / 2.49 | 5.25 / 18.05 | 4.19 / 6.66 |
+| WS 推送 | 16.55 / 20.08 | **9.44 / 16.21** | 8.63 / 17.85 |
+
+| 汇总指标（R=8） | Java 基线 | Aura 7ab307c17 |
+|---|---:|---:|
+| 冷启动到 `/health` 就绪 (ms) | 1,325 | **647** |
+| 多进程 RSS 峰值 (KB) | 564,656 | **486,624** |
+| 线程峰值 | 80 | **24** |
+| HTTP 错误 | 0 | **0** |
+| 50 路 WS 丢失帧 / 快照 | 0 / 150 | **0 / 150（3 轮各 50）** |
+| 规则热生效 / 回滚 (ms) | 2,233 / 2,628 | **503 / 101** |
+
+### 闭环 3 轮中位数
+
+| 接口 | Java P50 / P95 (ms) | Aura 7ab307c17 P50 / P95 (ms) | Aura d3b0bd359 P50 / P95 (ms) |
+|---|---:|---:|---:|
+| `/health` | 0.56 / 2.97 | 0.71 / 4.82 | 0.84 / 3.41 |
+| 会话创建 | 0.90 / 3.95 | 6.06 / 22.35 | 6.68 / 20.99 |
+| 转写 | 2.01 / 35.32 | 11.00 / 35.73 | 12.13 / 32.97 |
+| 混合检索 | 25.63 / 33.90 | **4.46 / 17.99** | 5.40 / 18.65 |
+| 建议轮询 | 0.81 / 3.63 | 5.77 / 21.83 | 8.54 / 22.80 |
+| 端到端建议可见 | 30.52 / 42.33 | 39.08 / 107.56 | 40.32 / 107.65 |
+| 快照 | 1.01 / 3.88 | 8.09 / 26.16 | 8.04 / 24.64 |
+| WS 推送 | 12.14 / 16.66 | **8.78 / 12.92** | 8.25 / 12.86 |
+
+| 汇总指标（闭环） | Java 基线 | Aura 7ab307c17 |
+|---|---:|---:|
+| 冷启动到 `/health` 就绪 (ms) | 1,085 | **646** |
+| 多进程 RSS 峰值 (KB) | 670,068 | 769,248 |
+| 线程峰值 | 113 | **29** |
+| HTTP 错误 | 0 | **0（3 轮）** |
+| 50 路 WS 丢失帧 / 快照 | 0 / 150 | **0 / 150（3 轮各 50）** |
+| 规则热生效 / 回滚 (ms) | 2,219 / 2,640 | **441 / 103** |
+
+### 结论
+
+- 本轮之后 **3 轮 open-loop + 3 轮闭环全部 0 HTTP 错误、0 WS 丢帧、每轮 50/50 快照**；
+  修复了 `d3b0bd359` 的 1/3 轮偶发丢帧，并把 open-loop 建议轮询 P50 从 3.15 ms 降到
+  1.49 ms、端到端 P50 从 26.9 ms 降到 19.3 ms、P95 从 54.2 ms 降到 48.1 ms。
+- 闭环下 Aura 检索 P50 4.46 ms（Java 25.63 ms）、12 s 完成 10,791 次（Java 2,716），
+  WS 推送 P50/P95 也快于 Java；仍落后的是会话创建、快照、建议轮询与端到端 P95，
+  根因是 Aura 解释执行在空闲降频下的短 CPU 放大 + 异步 KB/LLM 队列 + 4 ms 轮询，
+  以及增量 GC 关闭后的全量 GC 停顿；后续若修复增量 GC 根扫描可进一步压缩尾延迟。

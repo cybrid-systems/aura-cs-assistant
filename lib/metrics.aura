@@ -57,6 +57,7 @@
         "http_client_conn_reused_total" "http_client_conn_reconnect_total"
         "http_client_pool_evicted_total" "http_client_chunked_total"
         "snapshot_ticket_cache_hit_total" "snapshot_ticket_cache_miss_total"
+        "sug_cache_hit_total" "sug_cache_miss_total" "sug_cache_invalidate_total"
         "db_pool_roundtrips_total" "db_pool_pings_total" "db_pool_reuses_total"
         "db_pool_opens_total" "db_pool_probes_total" "db_pool_wait_count"
         "db_pool_wait_total_ms" "db_pool_wait_max_ms" "db_pool_queue_length"

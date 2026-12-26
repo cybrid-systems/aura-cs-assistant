@@ -6,6 +6,7 @@
 (require "lib/db")
 (require "lib/kb/recommend")
 (require "lib/llm")
+(require "lib/suggestions_cache")
 
 ; Issue #87: recent final transcript context lives in a bounded per-call ring
 ; buffer populated by the segment write path; DB remains the cold fallback.
@@ -181,11 +182,18 @@
                                       (as-int seg) source model suggestion
                                       now refs-json
                                       (as-int (- now t0)))))))
-               (id (if (and (pair? row) (pair? (car row))) (list-ref (car row) 0) 0)))
-          (hash "id" id "segment_index" seg "text" suggestion "source" source
-                "model" model "created_at_ms" now "feedback" "" "final_text" ""
-                "degraded" degraded "status" (hash-ref r "status" 0)
-                "refs" (json-array ref-list))))))
+               (id (cond ((and (pair? row) (number? (car row))) (as-int (car row)))
+                         ((and (pair? row) (pair? (car row)) (number? (list-ref (car row) 0)))
+                          (as-int (list-ref (car row) 0)))
+                         (else 0)))
+               (sug (hash "id" id "segment_index" seg "text" suggestion "source" source
+                          "model" model "created_at_ms" now "feedback" "" "final_text" ""
+                          "degraded" degraded "status" (hash-ref r "status" 0)
+                          "refs" (json-array ref-list))))
+          (if (and (number? id) (> id 0))
+              (sugcache:record-suggestion! tenant call sug (as-int (current-time-ms)))
+              (sugcache:invalidate! tenant call))
+          sug))))
 
 (define (llm:suggest! pool tenant call seg text)
   (let ((chunks (try (kb:search pool tenant text 3) (catch (e) (list))))
@@ -230,5 +238,6 @@
                         (list tenant id action
                               (if (string=? action "edit") (string-trim final-text) "")
                               (as-int (current-time-ms))))
+                      (sugcache:invalidate! tenant call)
                       (cons 200 (hash "id" id "call_id" call "feedback" action
                                       "final_text" (if (string=? action "edit") (string-trim final-text) "")))))))))))

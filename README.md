@@ -36,9 +36,11 @@ export CS_HTTP_HOST=127.0.0.1 CS_HTTP_PORT=8080
 # aura-onnx。没有条目时从已提交的 vendor/ 生成本地 catalog：
 . scripts/prepare-packages.sh && . .local-packages/env
 
-aura run --preset prod --grant mutate:rebind,network,ffi
+AURA_GC_INCREMENTAL=0 aura run --preset prod --grant mutate:rebind,network,ffi
 
 启动服务时建议设置 `GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0`(bench/run.sh 已默认):长跑 800 请求的 RSS 峰值从 2.66 GB 降到 2.06 GB,不牺牲 WS。
+
+`AURA_GC_INCREMENTAL=0` 是 Aura `fba18346d` / `7ab307c17` 上的必要规避：增量 GC 在 M:N parked fiber 根扫描上会漏标（`AURA_GC_LIVENESS_VERIFY=1` 可复现 `missed-mark heap=string/cell ...`），导致偶发 HTTP 500/404、WS 快照失败和丢帧；关闭增量 GC 后 `AURA_GC_LIVENESS_VERIFY=1` 与多轮 open-loop/闭环压测均无错误。`bench/run.sh`、`scripts/bench-java-vs-aura.sh` 已默认设置该变量。
 
 ```
 

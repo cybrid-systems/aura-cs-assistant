@@ -28,6 +28,7 @@
 (require "lib/metrics")
 (require "lib/log")
 (require "lib/kafka/boot")
+(require "lib/suggestions_cache")
 
 (define *pool* #f)
 (define *page* "")
@@ -357,15 +358,19 @@
     (if (not call)
         (json-out 400 (hash "error" "缺少 call_id"))
         (let* ((tenant (hash-ref req "tenant"))
-               (row (try (db:with-tenant-autocommit *pool* tenant
-                           (lambda (c)
-                             (db:one c *suggestions-cached-sql*
-                                     (list (string-append tenant "") (string-append call "")))))
-                         (catch (e) #f)))
-               (body (if (and (pair? row) (string? (car row)))
-                         (car row)
-                         "{\"suggestions\":[]}")))
-          (json-text-out 200 body)))))
+               (now (as-int (current-time-ms)))
+               (hit (sugcache:get-text tenant call now)))
+          (if hit
+              (json-text-out 200 hit)
+              (let* ((row (try (db:with-tenant-autocommit *pool* tenant
+                                  (lambda (c)
+                                    (db:one c *suggestions-cached-sql*
+                                            (list (string-append tenant "") (string-append call "")))))
+                                (catch (e) #f)))
+                     (ok? (and (pair? row) (string? (car row))))
+                     (body (if ok? (car row) "{\"suggestions\":[]}")))
+                (if ok? (sugcache:put-json! tenant call body now) #f)
+                (json-text-out 200 body)))))))
 
 (define (h-events req)
   (let ((call (call-param req))

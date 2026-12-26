@@ -1,0 +1,115 @@
+; Short-lived in-process cache for GET /api/v1/sessions/:call_id/suggestions.
+; The console and benchmark poll this endpoint while the async LLM worker is
+; still running; serving the empty/repeated result from memory avoids a DB
+; round trip per 4 ms poll. LLM writes, feedback, call start, and remote live
+; notifications invalidate the entry immediately; a short TTL bounds any
+; out-of-band DB write staleness.
+(require "std/string" all:)
+(require "lib/util")
+(require "lib/metrics")
+
+(define *sugcache-ttl-ms* (max 0 (env-num "CS_SUGG_CACHE_TTL_MS" 500)))
+(define *sugcache-max* 1024)
+(define *sugcache* (hash))
+
+(define (sugcache-key tenant call)
+  (string-append (if (string? tenant) tenant (if (number? tenant) (number->string tenant) ""))
+                 "|"
+                 (if (string? call) call (if (number? call) (number->string call) ""))))
+
+(define (sugcache-array xs)
+  (if (null? xs) (vector) xs))
+
+(define (sugcache-list v)
+  (cond ((list? v) v)
+        ((vector? v) (vector->list v))
+        (else (list))))
+
+(define (sugcache-hash-items xs)
+  (let loop ((ys xs) (acc (list)))
+    (cond ((null? ys) (reverse acc))
+          ((hash? (car ys)) (loop (cdr ys) (cons (car ys) acc)))
+          (else (loop (cdr ys) acc)))))
+
+(define (sugcache-trim! keep-key)
+  (when (> (hash-length *sugcache*) *sugcache-max*)
+    (let loop ((ks (hash-keys *sugcache*)))
+      (when (and (> (hash-length *sugcache*) *sugcache-max*) (pair? ks))
+        (let ((victim (car ks)))
+          (if (string=? victim keep-key)
+              (loop (cdr ks))
+              (begin
+                (hash-remove! *sugcache* victim)
+                (loop (cdr ks)))))))))
+
+(define (sugcache:fresh? entry now)
+  (and (hash? entry)
+       (<= (- now (hash-ref entry "at" 0)) *sugcache-ttl-ms*)))
+
+(define (sugcache:get-text tenant call now)
+  (let ((entry (hash-ref *sugcache* (sugcache-key tenant call) #f)))
+    (if (sugcache:fresh? entry now)
+        (begin
+          (metrics:inc! "sug_cache_hit_total")
+          (hash-ref entry "json" #f))
+        (begin
+          (metrics:inc! "sug_cache_miss_total")
+          #f))))
+
+(define (sugcache:put-json! tenant call text now)
+  (when (string? text)
+    (let* ((key (sugcache-key tenant call))
+           (parsed (try (json-parse text) (catch (e) #f)))
+           (raw (if (hash? parsed) (hash-ref parsed "suggestions" (list)) (list)))
+           (items (sugcache-hash-items (sugcache-list raw))))
+      (sugcache-trim! key)
+      (hash-set! *sugcache* key
+                 (hash "items" items "json" text "at" now))
+      #t)))
+
+(define (sugcache-take n xs)
+  (let loop ((i 0) (ys xs) (acc (list)))
+    (if (or (>= i n) (null? ys))
+        (reverse acc)
+        (loop (+ i 1) (cdr ys) (cons (car ys) acc)))))
+
+(define (sugcache-prepend item items)
+  (let ((id (hash-ref item "id" 0)))
+    (let loop ((xs items) (acc (list)))
+      (cond ((null? xs) (reverse acc))
+            ((and (number? id) (> id 0) (= (hash-ref (car xs) "id" -1) id))
+             (loop (cdr xs) acc))
+            (else (loop (cdr xs) (cons (car xs) acc)))))))
+
+(define (sugcache:record-suggestion! tenant call sug now)
+  (let* ((key (sugcache-key tenant call))
+         (entry (hash-ref *sugcache* key #f)))
+    (if (not (sugcache:fresh? entry now))
+        #f
+        (let* ((refs (let ((r (hash-ref sug "refs" (list))))
+                       (cond ((vector? r) r)
+                             ((list? r) (sugcache-array r))
+                             (else (vector)))))
+               (item (hash "id" (hash-ref sug "id" 0)
+                           "segment_index" (hash-ref sug "segment_index" 0)
+                           "source" (hash-ref sug "source" "")
+                           "model" (hash-ref sug "model" "")
+                           "text" (hash-ref sug "text" "")
+                           "created_at_ms" (hash-ref sug "created_at_ms" 0)
+                           "feedback" (hash-ref sug "feedback" "")
+                           "refs" refs
+                           "final_text" (hash-ref sug "final_text" "")))
+               (merged (sugcache-take 5
+                                      (cons item
+                                            (sugcache-prepend item
+                                                              (hash-ref entry "items" (list))))))
+               (text (json-encode (hash "suggestions" (sugcache-array merged)))))
+          (sugcache-trim! key)
+          (hash-set! *sugcache* key
+                     (hash "items" merged "json" text "at" now))
+          #t))))
+
+(define (sugcache:invalidate! tenant call)
+  (metrics:inc! "sug_cache_invalidate_total")
+  (hash-remove! *sugcache* (sugcache-key tenant call))
+  #t)

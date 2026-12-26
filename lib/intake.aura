@@ -11,6 +11,12 @@
 (require "lib/risk")
 (require "lib/policy/store")
 (require "lib/policy/escalation")
+(require "lib/suggestions_cache")
+(require "lib/log")
+
+(define *snapshot-ticket-env*
+  (let ((v (env-str "CS_SNAPSHOT_TICKET" "0")))
+    (or (string=? v "1") (string=? v "true"))))
 
 (define (seg->hash row)
   (hash "segment_index" (list-ref row 0)
@@ -146,6 +152,7 @@
 
 (define (intake:start pool tenant call agent t0 . refresh)
   (let ((do-refresh (if (pair? refresh) (car refresh) #t)))
+    (sugcache:invalidate! tenant call)
     (llm:reset-recent! tenant call)
     (if (not do-refresh)
         ; Autocommit RLS-safe prepared statement: 1 cached execute, no BEGIN/SET LOCAL/COMMIT,
@@ -612,9 +619,7 @@
               #f)
           enc))))
 
-(define (snapshot-ticket-env?)
-  (let ((v (env-str "CS_SNAPSHOT_TICKET" "0")))
-    (or (string=? v "1") (string=? v "true"))))
+(define (snapshot-ticket-env?) *snapshot-ticket-env*)
 
 (define (intake:snapshot-json pool tenant call . args)
   (let* ((stage (if (and (pair? args) (hash? (car args))) (car args) #f))
@@ -655,7 +660,10 @@
                         (lambda (c)
                           (db:one c *intake-snapshot-cached-sql*
                                   (list (string-append tenant "") (string-append call "")))))
-                      (catch (e) #f))))
+                      (catch (e)
+                        (log:json! "warn" "snapshot_db_error"
+                                   (hash "error" (if (string? e) e "error")))
+                        #f))))
           (if (or (not (pair? r)) (not (string? (car r))))
               #f
               (let* ((base (list-ref r 0))

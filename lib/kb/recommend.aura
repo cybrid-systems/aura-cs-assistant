@@ -173,16 +173,18 @@ hit
 vp))))
 
 (define (kb:query-vector query)
-  (if (or (not (string? query)) (null? (kb:features query)))
+  (if (not (string? query))
       #f
       (let ((hit (hash-ref *query-vec-cache* query #f)))
         (if hit
             hit
-            (let ((vec (embed:text query)))
-              (if (< (hash-length *query-vec-cache*) 256)
-                  (hash-set! *query-vec-cache* query vec)
-                  #f)
-              vec)))))
+            (if (null? (kb:features query))
+                #f
+                (let ((vec (embed:text query)))
+                  (if (< (hash-length *query-vec-cache*) 256)
+                      (hash-set! *query-vec-cache* query vec)
+                      #f)
+                  vec))))))
 
 (define (kb:ensure-vector-script! pool)
   (if *vector-ready*
