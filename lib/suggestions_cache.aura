@@ -56,6 +56,32 @@
           (metrics:inc! "sug_cache_miss_total")
           #f))))
 
+; Seed a fresh empty entry for a newly created call so the first long-poll can
+; wait for the LLM write notification without a pointless DB round trip.
+(define (sugcache:seed-empty! tenant call now)
+  (let ((key (sugcache-key tenant call)))
+    (sugcache-trim! key)
+    (hash-set! *sugcache* key
+               (hash "items" (list) "json" "{\"suggestions\":[]}" "at" now))
+    #t))
+
+; Long-poll path: return the cached text when it already contains at least one
+; suggestion, 'empty when a fresh known-empty entry exists (skip the DB read and
+; wait for the next notification), or #f on a cache miss/stale entry.
+(define (sugcache:get-visible-text tenant call now)
+  (let ((entry (hash-ref *sugcache* (sugcache-key tenant call) #f)))
+    (if (sugcache:fresh? entry now)
+        (if (pair? (hash-ref entry "items" (list)))
+            (begin
+              (metrics:inc! "sug_cache_hit_total")
+              (hash-ref entry "json" #f))
+            (begin
+              (metrics:inc! "sug_cache_hit_total")
+              'empty))
+        (begin
+          (metrics:inc! "sug_cache_miss_total")
+          #f))))
+
 (define (sugcache:put-json! tenant call text now)
   (when (string? text)
     (let* ((key (sugcache-key tenant call))

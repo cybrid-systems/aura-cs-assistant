@@ -36,11 +36,11 @@ export CS_HTTP_HOST=127.0.0.1 CS_HTTP_PORT=8080
 # aura-onnx。没有条目时从已提交的 vendor/ 生成本地 catalog：
 . scripts/prepare-packages.sh && . .local-packages/env
 
-AURA_GC_INCREMENTAL=0 aura run --preset prod --grant mutate:rebind,network,ffi
+aura run --preset prod --grant mutate:rebind,network,ffi
 
 启动服务时建议设置 `GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0`(bench/run.sh 已默认):长跑 800 请求的 RSS 峰值从 2.66 GB 降到 2.06 GB,不牺牲 WS。
 
-`AURA_GC_INCREMENTAL=0` 是 Aura `fba18346d` / `7ab307c17` 上的必要规避：增量 GC 在 M:N parked fiber 根扫描上会漏标（`AURA_GC_LIVENESS_VERIFY=1` 可复现 `missed-mark heap=string/cell ...`），导致偶发 HTTP 500/404、WS 快照失败和丢帧；关闭增量 GC 后 `AURA_GC_LIVENESS_VERIFY=1` 与多轮 open-loop/闭环压测均无错误。`bench/run.sh`、`scripts/bench-java-vs-aura.sh` 已默认设置该变量。
+默认增量 GC 已恢复（Aura `462ff70c1` 修复了请求 arena 持有对象、脏 quiescent M:N fiber 的 sweep 快照和 RootScan continuation 根扫描三处漏标）；需要逐周期检查根扫描时可加 `AURA_GC_LIVENESS_VERIFY=1`（已完成启动、warmup、R=8 open-loop 与闭环压测 0 missed-mark 验证）。`/suggestions` 支持 `?wait_ms=` 事件驱动长轮询（上限 5000 ms，响应头 `X-Aura-Wait-Ms` 返回等待时长）。
 
 ```
 
@@ -268,7 +268,7 @@ PGUSER=cs_app PGPASSWORD=... PGDATABASE=cs_rls scripts/check-rls.sh
 
 原同步语义只保留给既有 golden 测试（`CS_PIPELINE_SYNC=1`，由 `lib/e2e_body.aura` 设置）；`aura run`/浏览器默认走异步。
 
-性能开关（#98/#99/#100）：工单主快照默认不渲染（`CS_SNAPSHOT_TICKET=1` 或 `GET /api/v1/sessions/:call_id?include=ticket` 兼容旧客户端），后台 ticket refresh 默认关闭（`CS_TICKET_BACKGROUND=1` 打开；启用时默认用独立连接池 `CS_TICKET_POOL_SIZE=2`，`CS_TICKET_REFRESH_POOL=0` 复用主池）；KB 文档/反馈缓存以写路径即时失效为主、TTL 兜底默认 `CS_KB_CACHE_TTL_MS=30000`；final customer segment 有界等待 pipeline 建议默认关闭（`CS_SUGGEST_WAIT_MS=0`，按需开启）；压测客户端 completion 轮询默认 4 ms（`--completion-poll-ms`）。
+性能开关（#98/#99/#100）：工单主快照默认不渲染（`CS_SNAPSHOT_TICKET=1` 或 `GET /api/v1/sessions/:call_id?include=ticket` 兼容旧客户端），后台 ticket refresh 默认关闭（`CS_TICKET_BACKGROUND=1` 打开；启用时默认用独立连接池 `CS_TICKET_POOL_SIZE=2`，`CS_TICKET_REFRESH_POOL=0` 复用主池）；KB 文档/反馈缓存以写路径即时失效为主、TTL 兜底默认 `CS_KB_CACHE_TTL_MS=30000`；final customer segment 有界等待 pipeline 建议默认关闭（`CS_SUGGEST_WAIT_MS=0`，按需开启）。压测客户端 Aura completion 默认通过 `/suggestions?wait_ms=1000` 长轮询并由 `X-Aura-Wait-Ms` 扣除服务端等待（`--completion-wait-ms`）；Java 基线仍使用 4 ms 轮询（`--completion-poll-ms`）。`CS_PIPELINE_KB_WORKERS` / `CS_PIPELINE_LLM_WORKERS` 默认 6。
 
 契约检查：
 
@@ -375,6 +375,7 @@ ASR 文本  --HTTP-->  接入 lib/intake
 | `POST` | `/api/v1/sessions/:call_id/end` | `{ended_at_ms}` |
 | `GET` | `/api/v1/sessions/:call_id` | 当前转写、告警、知识推荐与升级快照；默认不含工单（`?include=ticket` 或 `CS_SNAPSHOT_TICKET=1` 可恢复旧行为） |
 | `GET` | `/api/v1/sessions/:call_id/events` | 同一份视图的 SSE。先一条 `snapshot`，之后每条 `update` |
+| `GET` | `/api/v1/sessions/:call_id/suggestions` | 当前建议列表；`?wait_ms=` 事件驱动长轮询（上限 5000 ms），命中建议或超时返回，响应头 `X-Aura-Wait-Ms` 记录等待时长 |
 | `GET` | `/api/v1/live` | WebSocket。查询参数 `call_id`；令牌用 `Authorization` 或 `Sec-WebSocket-Protocol: bearer.<token>` |
 | `GET` | `/api/v1/healthz` | 进程存活探针 |
 | `GET` | `/api/v1/readyz` | PG/迁移、ONNX、LISTEN、Kafka（启用时）就绪；未就绪 503 |

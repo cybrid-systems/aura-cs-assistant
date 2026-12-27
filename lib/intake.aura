@@ -140,7 +140,7 @@
         "started_at_ms" (list-ref row 2)))
 
 (define *intake-start-cached-sql*
-  "WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2) INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) SELECT $1, $2, $3, 'active', $4::bigint FROM cfg WHERE cfg.ok IS NOT NULL ON CONFLICT (tenant_id, call_id) DO UPDATE SET tenant_id = EXCLUDED.tenant_id RETURNING agent_id, state, started_at_ms")
+  "WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2) INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) SELECT $1, $2, $3, 'active', $4::bigint FROM cfg WHERE cfg.ok IS NOT NULL ON CONFLICT (tenant_id, call_id) DO UPDATE SET tenant_id = EXCLUDED.tenant_id RETURNING (xmax = 0), agent_id, state, started_at_ms")
 (db:register-hot-sql! *intake-start-cached-sql*)
 
 (define (intake:start-sql tenant call agent t0)
@@ -160,13 +160,15 @@
         (let ((row (db:with-tenant-autocommit pool tenant
                      (lambda (c)
                        (db:one c *intake-start-cached-sql*
-                               (list (string-append tenant "")
-                                     (string-append call "")
-                                     (string-append agent "")
-                                     (as-int t0)))))))
-          (if (not row)
+                               (list tenant call agent (as-int t0)))))))
+          (if (or (not (pair? row)) (< (length row) 4))
               #f
-              (intake:start-row tenant call agent t0 row)))
+              (begin
+                (if (car row)
+                    (sugcache:seed-empty! tenant call (as-int t0))
+                    #f)
+                (intake:start-row tenant call agent t0
+                                  (list (list-ref row 1) (list-ref row 2) (list-ref row 3))))))
         (db:with-tenant-fixed pool tenant
           (lambda (c)
             (let ((row (db:transaction c
@@ -513,8 +515,8 @@
 ; drafts (they are served by GET /api/v1/tickets/:call_id or ?include=ticket).
 (define *intake-snapshot-cached-sql*
   (string-append
-    "WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2) "
-    "SELECT q.base, q.ended_at_ms FROM cfg CROSS JOIN LATERAL ("
+    "WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2), "
+    "snap AS ("
     "SELECT json_build_object('call_id', s.call_id, 'state', s.state, 'started_at_ms', s.started_at_ms, "
     "'segments', (SELECT COALESCE(json_agg(json_build_object('segment_index', segment_index, 'speaker', speaker, "
     "'text', body, 'start_ms', start_ms, 'end_ms', end_ms, 'is_final', is_final) ORDER BY segment_index), '[]'::json) "
@@ -540,7 +542,10 @@
     "FROM (SELECT id, segment_index, source, model, body, created_at_ms, feedback, kb_refs, final_text "
     "FROM llm_suggestions WHERE tenant_id = $1 AND call_id = $2 ORDER BY id DESC LIMIT 5) q))::text AS base, "
     "s.ended_at_ms "
-    "FROM call_sessions s WHERE cfg.ok IS NOT NULL AND s.tenant_id = $1 AND s.call_id = $2) q"))
+    "FROM cfg CROSS JOIN call_sessions s WHERE cfg.ok IS NOT NULL AND s.tenant_id = $1 AND s.call_id = $2) "
+    "SELECT ('{\"type\":\"snapshot\",' || substr(snap.base, 2, length(snap.base) - 2) "
+    "|| CASE WHEN snap.ended_at_ms IS NOT NULL THEN ',\"ended_at_ms\":' || snap.ended_at_ms::text ELSE '' END "
+    "|| CASE WHEN $3 <> '' THEN ',\"last_stage\":' || $3 ELSE '' END || '}')::text FROM snap"))
 (db:register-hot-sql! *intake-snapshot-cached-sql*)
 
 ; Legacy ticket-in-snapshot variant, used by ?include=ticket or
@@ -630,7 +635,7 @@
         (let ((r (try (db:with-tenant-autocommit pool tenant
                         (lambda (c)
                           (db:one c *intake-snapshot-ticket-sql*
-                                  (list (string-append tenant "") (string-append call "")))))
+                                  (list tenant call))))
                       (catch (e) #f))))
           (if (or (not (pair? r)) (not (string? (car r))))
               #f
@@ -659,26 +664,14 @@
         (let ((r (try (db:with-tenant-autocommit pool tenant
                         (lambda (c)
                           (db:one c *intake-snapshot-cached-sql*
-                                  (list (string-append tenant "") (string-append call "")))))
+                                  (list tenant call stage-json))))
                       (catch (e)
                         (log:json! "warn" "snapshot_db_error"
                                    (hash "error" (if (string? e) e "error")))
                         #f))))
-          (if (or (not (pair? r)) (not (string? (car r))))
-              #f
-              (let* ((base (list-ref r 0))
-                     (ended (list-ref r 1))
-                     (ended-json (if (number? ended)
-                                     (string-append ",\"ended_at_ms\":" (number->string (as-int ended)))
-                                     ""))
-                     (base-body (if (and (string? base) (> (string-length base) 1))
-                                    (substring base 1 (- (string-length base) 1))
-                                    "")))
-                (string-append "{\"type\":\"snapshot\""
-                               (if (string=? base-body "") "" (string-append "," base-body))
-                               ended-json
-                               (if (string=? stage-json "") "" (string-append ",\"last_stage\":" stage-json))
-                               "}")))))))
+          (if (and (pair? r) (string? (car r)))
+              (car r)
+              #f)))))
 
 (define (intake:live-sql tenant call after-seg after-alert)
   (let ((t (db:sql-quote tenant))

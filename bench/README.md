@@ -760,3 +760,125 @@ ROUNDS=3 BENCH_OPEN_LOOP=0 BENCH_DB=cs_final_closed BENCH_OUT_DIR=/tmp/bench-clo
   WS 推送 P50/P95 也快于 Java；仍落后的是会话创建、快照、建议轮询与端到端 P95，
   根因是 Aura 解释执行在空闲降频下的短 CPU 放大 + 异步 KB/LLM 队列 + 4 ms 轮询，
   以及增量 GC 关闭后的全量 GC 停顿；后续若修复增量 GC 根扫描可进一步压缩尾延迟。
+
+## 最新同机复测（2026-12-27，Aura 462ff70c1 + 默认增量 GC + 事件驱动建议）
+
+环境：14 vCPU / 39 GiB，Debian 13（6.12.122+deb13-arm64），PostgreSQL 19.0 + pgvector
+（profiling 库 `cs_final_open3` / `cs_final_closed3`，端口 54405），mock LLM，
+ONNX `bge-small-zh-v1.5`；同机跑同一 `scripts/bench-java-vs-aura.sh`，3 轮 R=8
+open-loop + 3 轮闭环。Aura 使用 **默认增量 GC**，已从 `README.md`、`bench/run.sh`、
+`scripts/bench-java-vs-aura.sh` 移除 `AURA_GC_INCREMENTAL=0` 规避，未使用 busy-spin。
+
+### 运行时根修与验证证据
+
+- Aura `462ff70c1`（`cybrid-systems/aura` main）修复三处增量 GC 漏标：
+  1. 请求 arena 拥有的 vector/cell/string/hash 及 arena closure 在 root scan 中重新 seed
+     （`evaluator_gc.cpp`），修复 `AURA_GC_LIVENESS_VERIFY=1` 报出的 arena-owned
+     vector/cell 持有 string 漏标；
+  2. `tw_stw_begin` 的 sweep 快照纳入 `dirty_since_mark` 的 quiescent M:N fiber，
+     避免 slice 间 resume 后再次 park 的 fiber 帧漏标；
+  3. RootScan continuation 每个 chunk 重新收集 collector 自身 `self_cur/self_def` 及
+     in-flight IR roots。
+- 回归测试 `tests/compiler/test_gc_liveness_verify.cpp`：新增 arena-owned vector 子对象
+  存活断言；fiber liveness matrix `{1,4,80}`（24 个组合，含睡眠/80 fiber 多 root-scan
+  chunk）。结果 **27 passed, 0 failed**。
+- Aura 本地门禁：`python3 build.py gate` **gate clean in 240.8s**；
+  `python3 scripts/clang_tidy_gate.py --jobs 14` **OK — 7186 diagnostics match baseline**。
+- 默认增量 GC + `AURA_GC_LIVENESS_VERIFY=1` 的启动/warmup、R=8 open-loop 与闭环
+  各一轮：**0 missed-mark、0 HTTP 错误、0 WS 丢帧、50/50 快照**。
+- 应用回归：`tests/ws_snapshot_test.aura`、`tests/llm_test.aura`、`tests/kafka_test.aura`
+  共 **3 passed, 0 failed**；`/sessions` 快照（含 `?include=ticket`）解析与 `wait_ms`
+  长轮询实测 200，紧凑快照前缀 `"type":"snapshot"` 保持兼容。
+
+### 本轮应用改动
+
+1. **建议长轮询（消除 4 ms 客户端轮询）**：`lib/pipeline.aura` 增加每通话 suggestion
+   sequence 与 `channel` waiter，`notify-suggest!` 在同锁内递增序号并唤醒；`h-suggestions`
+   支持 `?wait_ms`（上限 5000 ms），服务端等待后重查缓存/DB，响应头
+   `X-Aura-Wait-Ms` 报告等待时长，`loadgen.py` 从 `suggestions` 指标扣除等待时间，
+   端到端 completion 仍计完整 RTT。新会话由 `intake:start` 的 `RETURNING (xmax = 0)`
+   判断真新建并 seed 空缓存，首个长轮询不再白查一次 DB；LLM 写入更新缓存后先
+   `notify-suggest!` 再 WS fanout。
+2. **快照组装下推 SQL**：默认快照由 PostgreSQL 直接返回完整 JSON 文本（保留紧凑
+   `"type":"snapshot",` 前缀，`ended_at_ms`/`last_stage` 在 SQL 尾部拼接），去掉 Aura
+   侧 `substring` 与多次 `string-append`；`intake:start`/默认快照/ticket 快照去掉多余
+   `string-append` DB 参数拷贝。
+3. **管线并发**：`CS_PIPELINE_KB_WORKERS` / `CS_PIPELINE_LLM_WORKERS` 默认 4 → 6，
+   匹配闭环 6 会话并发；单轮 profiling 中闭环 `pipeline_llm_wait_ms` 均值约
+   0.89 → 0.68 ms、`pipeline_kb_wait_ms` 约 1.83 → 1.59 ms。
+
+### 固定到达率 R=8 3 轮中位数（同轮 Java 基线对照）
+
+| 接口 P50 / P95 (ms) | Java 基线 | Aura 462ff（默认增量 GC + 长轮询） |
+|---|---:|---:|
+| `/health` | 1.44 / 3.23 | **1.26 / 3.54** |
+| 会话创建 | **3.06 / 7.25** | 10.34 / 11.53 |
+| 转写 | **4.53 / 29.89** | 7.82 / **16.93** |
+| 混合检索 | 28.63 / 36.52 | **5.29 / 25.31** |
+| 建议请求（长轮询扣除等待） | 1.38 / 2.21 | 2.78 / 4.07 |
+| 端到端建议可见 | 25.58 / **31.49** | **20.62** / 48.35 |
+| 快照 | **1.69 / 2.90** | 4.80 / 6.56 |
+| WS 推送 | 15.48 / 21.22 | **8.78** / **20.97** |
+
+| 汇总指标（R=8） | Java 基线 | Aura 462ff |
+|---|---:|---:|
+| 冷启动到 `/health` 就绪 (ms) | 1,295（侧车另 445） | **641** |
+| 多进程 RSS 峰值 (KB) | 569,096 | **491,336** |
+| 线程峰值 | 81 | **24** |
+| HTTP 错误 | 0 | **0（3 轮）** |
+| 50 路 WS 丢失帧 / 快照 | 0 / 150 | **0 / 150（每轮 50/50）** |
+| 规则热生效 / 回滚 (ms) | 2,508 / 2,861 | **573 / 65** |
+| 规则影子回放新增命中 | n/a | **50/50** |
+
+### 闭环 3 轮中位数（同轮 Java 基线对照）
+
+| 接口 P50 / P95 (ms) | Java 基线 | Aura 462ff（默认增量 GC + 长轮询） |
+|---|---:|---:|
+| `/health` | **0.59 / 2.99** | 0.71 / 6.37 |
+| 会话创建 | **0.97 / 4.19** | 6.14 / 25.05 |
+| 转写 | **2.31 / 36.99** | 11.23 / 40.69 |
+| 混合检索 | 26.09 / 35.20 | **4.41 / 20.48** |
+| 建议请求（长轮询扣除等待） | **0.88 / 3.99** | 6.58 / 24.28 |
+| 端到端建议可见 | **31.45 / 44.77** | 35.90 / 81.19 |
+| 快照 | **1.16 / 4.63** | 7.14 / 26.84 |
+| WS 推送 | 12.16 / 16.14 | **8.07 / 12.67** |
+
+| 汇总指标（闭环） | Java 基线 | Aura 462ff |
+|---|---:|---:|
+| 冷启动到 `/health` 就绪 (ms) | 1,089（侧车另 444） | **642** |
+| 多进程 RSS 峰值 (KB) | 690,844 | 770,560 |
+| 线程峰值 | 111 | **29** |
+| HTTP 错误 | 0 | **0（3 轮）** |
+| 50 路 WS 丢失帧 / 快照 | 0 / 150 | **0 / 150（每轮 50/50）** |
+| 规则热生效 / 回滚 (ms) | 2,231 / 2,630 | **468 / 113** |
+| 规则影子回放新增命中 | n/a | **50/50** |
+
+### 相对上一轮（7ab307c17 + `AURA_GC_INCREMENTAL=0` + 4 ms 轮询）
+
+| 指标（Aura 3 轮中位数） | 上一轮 R=8 | 本轮 R=8 | 上一轮闭环 | 本轮闭环 |
+|---|---:|---:|---:|---:|
+| 会话创建 P50 | 10.71 | **10.34** | 6.06 | 6.14 |
+| 转写 P50 / P95 | 6.62 / 12.90 | 7.82 / 16.93 | 11.00 / 35.73 | 11.23 / 40.69 |
+| 混合检索 P50 / P95 | 6.27 / 13.26 | **5.29** / 25.31 | 4.46 / 17.99 | **4.41** / 20.48 |
+| 建议请求 P50 / P95 | 1.49 / 6.54 | 2.78 / **4.07** | 5.77 / 21.83 | 6.58 / 24.28 |
+| 端到端建议 P50 / P95 | 19.31 / 48.13 | 20.62 / 48.35 | 39.08 / 107.56 | **35.90 / 81.19** |
+| 快照 P50 / P95 | 5.25 / 18.05 | **4.80 / 6.56** | 8.09 / 26.16 | **7.14 / 26.84** |
+| WS 推送 P50 / P95 | 9.44 / 16.21 | **8.78** / 20.97 | 8.78 / 12.92 | **8.07 / 12.67** |
+| RSS 峰值 (KB) | 486,624 | 491,336 | 769,248 | 770,560 |
+| HTTP 错误 / WS 丢帧 / 快照 | 0 / 0 / 150 | 0 / 0 / 150 | 0 / 0 / 150 | 0 / 0 / 150 |
+
+读法与口径说明：
+
+- **长轮询后 `建议请求` 指标含义变化**：上一轮是 4 ms 客户端轮询的每请求 handler 耗时
+  （包含大量缓存命中短请求，故 P50 偏低、P95 偏高）；本轮每次完成只发一个长轮询，
+  指标已扣除服务端 `X-Aura-Wait-Ms`，但包含首个 DB/cache 检查，因此不能把 P50 差值直接
+  解读为 handler 变慢；`端到端建议可见` 始终是 customer final 到建议可见的完整 RTT，
+  闭环 P50 从 39.08→**35.90 ms**、P95 从 107.56→**81.19 ms**。
+- Open-loop 的绝对延迟受主机空闲降频影响（同轮 Java 基线 P95 也较上一轮波动约 1–2 ms），
+  逐轮对比应结合同轮 Java 列；本轮 R=8 端到端 P50 仍比 Java 快（20.62 vs 25.58 ms）。
+- 默认增量 GC 下 3+3 轮全部 **0 HTTP 错误、0 WS 丢失帧、每轮 50/50 快照**；另用
+  `AURA_GC_LIVENESS_VERIFY=1` 跑启动/warmup + open-loop/闭环压测各一轮均为
+  **0 missed-mark**，不再需要 `AURA_GC_INCREMENTAL=0`。闭环的剩余尾延迟主要来自 Aura 解释执行在短 CPU
+  突发下的空转/唤醒放大、异步 KB/LLM 队列和 6 会话并发，而不是增量 GC 停顿或 4 ms
+  轮询等待。原始数据在 `/tmp/bench-open3`、`/tmp/bench-closed3`（未入库，可按上述
+  脚本命令复跑）。

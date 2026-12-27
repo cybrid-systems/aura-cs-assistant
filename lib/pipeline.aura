@@ -53,6 +53,7 @@
 ; CS_SUGGEST_WAIT_MS for its pipeline version's suggestion to be written.
 (define *suggest-waiters* (hash))
 (define *suggest-ready* (hash))
+(define *suggest-seq* (hash))
 (define (pipeline:suggest-wait-ms)
   (max 0 (env-num "CS_SUGGEST_WAIT_MS" 0)))
 (define (suggest-remove-waiter! call ch)
@@ -69,10 +70,43 @@
     (let ((ws (kb-map-locked
                 (lambda ()
                   (hash-set! *suggest-ready* call version)
+                  (hash-set! *suggest-seq* call (+ 1 (hash-ref *suggest-seq* call 0)))
                   (let ((l (hash-ref *suggest-waiters* call (list))))
                     (hash-remove! *suggest-waiters* call)
                     l)))))
       (for-each (lambda (ch) (try (channel:send ch version) (catch (e) #f))) ws))))
+(define (pipeline:suggest-seq call)
+  (kb-map-locked (lambda () (hash-ref *suggest-seq* call 0))))
+; Long-poll helper for GET /suggestions?wait_ms=: wake on the next suggestion
+; write, returning 'changed if the sequence moved past seq0, 'disabled when the
+; pipeline is off, or 'timeout. The waiter is registered under the same lock
+; that notify-suggest! bumps the sequence in, so a write between the caller's
+; DB read and this wait is never lost.
+(define (pipeline:wait-suggest-change! call seq0 timeout-ms)
+  (cond
+    ((not *pipeline-on*) 'disabled)
+    ((<= timeout-ms 0) 'timeout)
+    (else
+     (let* ((ch (channel:create 1))
+            (state (kb-map-locked
+                     (lambda ()
+                       (let ((cur (hash-ref *suggest-seq* call 0)))
+                         (if (not (= cur seq0))
+                             'changed
+                             (begin
+                               (hash-set! *suggest-waiters* call
+                                          (append (hash-ref *suggest-waiters* call (list))
+                                                  (list ch)))
+                               'waiting)))))))
+       (if (eq? state 'changed)
+           'changed
+           (let ((got (try (channel:recv ch timeout-ms) (catch (e) 'timeout))))
+             (if (number? got)
+                 'changed
+                 (begin
+                   (suggest-remove-waiter! call ch)
+                   (let ((cur (try (pipeline:suggest-seq call) (catch (e) 0))))
+                     (if (not (= cur seq0)) 'changed 'timeout))))))))))
 (define (pipeline:cancel-suggest-waiters! call)
   (when *pipeline-on*
     (let ((ws (kb-map-locked
@@ -530,10 +564,14 @@
                               (let ((llm-ms (- (current-time-ms) t0)))
                                 (metrics:observe! "pipeline_llm_ms" llm-ms)
                                 (pipeline:note! tag "llm" seg llm-ms)
+                                ; Wake long-poll suggestion waiters before the WS
+                                ; fanout construction: the suggestion is already
+                                ; persisted/cached, and WS subscribers are only
+                                ; rendered on their own fibers.
+                                (pipeline:notify-suggest! call version)
                                 (live:push! *pipeline-pool* tenant call
                                             (pipeline:stage "llm" seg version rules-ms kb-ms llm-ms)
-                                            (hash "suggestions" (list sug)))
-                                (pipeline:notify-suggest! call version))))))
+                                            (hash "suggestions" (list sug))))))))
                 (loop))))))))
 
 (define (pipeline:kbwrite-persist! pool tenant call seg text hits now)
@@ -610,6 +648,7 @@
   (set! *kb-queued* (hash))
   (set! *suggest-waiters* (hash))
   (set! *suggest-ready* (hash))
+  (set! *suggest-seq* (hash))
   (set! *kb-map-lock* (channel:create 1))
   (channel:send *kb-map-lock* 'ok)
   (set! *kb-ch* (channel:create (as-int (env-num "CS_PIPELINE_KB_QUEUE" 1024))))
@@ -627,11 +666,11 @@
   (set! *notes-fiber* (fiber:spawn pipeline:notes-worker))
   (set! *kb-fibers*
         (let loop ((i 0) (acc (list)))
-          (if (>= i (env-num "CS_PIPELINE_KB_WORKERS" 4)) (reverse acc)
+          (if (>= i (env-num "CS_PIPELINE_KB_WORKERS" 6)) (reverse acc)
               (loop (+ i 1) (cons (fiber:spawn pipeline:kb-worker) acc)))))
   (set! *llm-fibers*
         (let loop ((i 0) (acc (list)))
-          (if (>= i (env-num "CS_PIPELINE_LLM_WORKERS" 4)) (reverse acc)
+          (if (>= i (env-num "CS_PIPELINE_LLM_WORKERS" 6)) (reverse acc)
               (loop (+ i 1) (cons (fiber:spawn pipeline:llm-worker) acc)))))
   (set! *live-fibers*
         (let loop ((i 0) (acc (list)))
@@ -654,8 +693,8 @@
                         (if (>= i n) #t
                             (begin (try (channel:send ch 'stop) (catch (e) #f))
                                    (loop (+ i 1))))))))
-    (if *kb-ch* (send-stops *kb-ch* (env-num "CS_PIPELINE_KB_WORKERS" 4)) #f)
-    (if *llm-ch* (send-stops *llm-ch* (env-num "CS_PIPELINE_LLM_WORKERS" 4)) #f)
+    (if *kb-ch* (send-stops *kb-ch* (env-num "CS_PIPELINE_KB_WORKERS" 6)) #f)
+    (if *llm-ch* (send-stops *llm-ch* (env-num "CS_PIPELINE_LLM_WORKERS" 6)) #f)
     (if *live-ch* (send-stops *live-ch* (env-num "CS_PIPELINE_LIVE_WORKERS" 2)) #f)
     (if *ticket-ch* (send-stops *ticket-ch* (env-num "CS_PIPELINE_TICKET_WORKERS" 2)) #f)
     (if *kbwrite-ch* (send-stops *kbwrite-ch* (env-num "CS_PIPELINE_KBWRITE_WORKERS" 2)) #f))

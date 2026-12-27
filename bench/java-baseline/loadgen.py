@@ -62,7 +62,7 @@ class HttpConn:
     def _connect(self) -> None:
         self.conn = http.client.HTTPConnection(self.host, self.port, timeout=20)
 
-    def request(self, method: str, path: str, body: dict | None = None) -> tuple[int, bytes, float]:
+    def request(self, method: str, path: str, body: dict | None = None) -> tuple[int, bytes, float, dict]:
         payload = None if body is None else json.dumps(body, ensure_ascii=False).encode()
         # Do not force Accept: application/json. `/metrics` is text/plain on
         # both stacks and Spring returns 406 for a JSON-only Accept.
@@ -78,7 +78,8 @@ class HttpConn:
                 self.conn.request(method, path, body=payload, headers=headers)
                 res = self.conn.getresponse()
                 data = res.read()
-                return res.status, data, (time.perf_counter() - t0) * 1000.0
+                headers_out = {k.lower(): v for k, v in res.getheaders()}
+                return res.status, data, (time.perf_counter() - t0) * 1000.0, headers_out
             except Exception as exc:  # reconnect once on a dropped keep-alive
                 last_err = exc
                 try:
@@ -297,6 +298,11 @@ def main() -> int:
     # the first poll missed; poll at 4 ms so an asynchronous pipeline result is
     # visible promptly now that each poll is ~1 ms.
     ap.add_argument("--completion-poll-ms", type=float, default=4.0)
+    # Aura /suggestions supports ?wait_ms= channel-driven long-poll. Completion
+    # uses it instead of client-side 4 ms polling; the server reports the time
+    # spent waiting in X-Aura-Wait-Ms so the suggestions metric still measures
+    # handler/DB latency rather than intentional blocking.
+    ap.add_argument("--completion-wait-ms", type=float, default=1000.0)
     args = ap.parse_args()
 
     u = urllib.parse.urlparse(args.base_url)
@@ -320,10 +326,16 @@ def main() -> int:
            ok=(200,)) -> tuple[int, dict]:
         nonlocal total_requests
         try:
-            status, data, ms = conn.request(method, path, body)
+            status, data, ms, hdrs = conn.request(method, path, body)
+            waited_ms = 0.0
+            if name == "suggestions":
+                try:
+                    waited_ms = max(0.0, float(hdrs.get("x-aura-wait-ms", "0") or "0"))
+                except ValueError:
+                    waited_ms = 0.0
             with lock:
                 total_requests += 1
-                lat[name].append(ms)
+                lat[name].append(max(0.0, ms - waited_ms))
             if status not in ok:
                 note_error(f"{method} {path} -> {status} {data[:160]!r}")
             return status, parse_json(data)
@@ -384,13 +396,24 @@ def main() -> int:
                       if args.completion_probe == "suggestions"
                       else f"/api/v1/sessions/{call}")
         probe_name = "suggestions" if args.completion_probe == "suggestions" else "snapshot"
+        longpoll = (args.stack == "aura" and args.completion_probe == "suggestions"
+                    and args.completion_wait_ms > 0)
+        if longpoll:
+            probe_path += f"?wait_ms={int(max(1, args.completion_wait_ms))}"
         while time.time() < deadline and (poll_stop is None or not poll_stop.is_set()):
+            poll_t0 = time.perf_counter()
             st, view = do(conn, probe_name, "GET", probe_path)
             if st == 200 and view.get("suggestions"):
                 with lock:
                     lat["completion"].append((time.perf_counter() - s0) * 1000.0)
                 break
-            time.sleep(max(0.0005, args.completion_poll_ms / 1000.0))
+            if longpoll:
+                # Normally the request itself consumed wait_ms; only guard against
+                # a server that rejected/ignored ?wait_ms and returned immediately.
+                if time.perf_counter() - poll_t0 < 0.002:
+                    time.sleep(0.001)
+            else:
+                time.sleep(max(0.0005, args.completion_poll_ms / 1000.0))
         do(conn, "session_snapshot", "GET", f"/api/v1/sessions/{call}")
 
     def health_worker():
@@ -507,7 +530,7 @@ def main() -> int:
         "call_id": ws_call, "agent_id": "agent-ws", "started_at_ms": int(time.time() * 1000)})
     # metrics is text/plain, not JSON: fetch raw separately
     try:
-        status, raw0, _ = ws_conn.request("GET", "/api/v1/metrics")
+        status, raw0, _, _ = ws_conn.request("GET", "/api/v1/metrics")
         snap_before = metric(raw0, "ws_snapshot_ok_total")
         push_before = metric(raw0, "push_frames_total")
     except Exception:
@@ -581,7 +604,7 @@ def main() -> int:
         time.sleep(0.1)
     time.sleep(0.4)
     try:
-        status, raw1, _ = ws_conn.request("GET", "/api/v1/metrics")
+        status, raw1, _, _ = ws_conn.request("GET", "/api/v1/metrics")
         snap_after = metric(raw1, "ws_snapshot_ok_total")
         push_after = metric(raw1, "push_frames_total")
     except Exception:

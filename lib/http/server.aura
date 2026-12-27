@@ -315,7 +315,7 @@
 
 (define (include-ticket-requested? req)
   (let ((q (hash-ref req "query" "")))
-    (if (not (string? q))
+    (if (or (not (string? q)) (string=? q ""))
         #f
         (let ((v (query-get q "include")))
           (and (string? v)
@@ -353,24 +353,66 @@
 
 (db:register-hot-sql! *suggestions-cached-sql*)
 
+(define (suggestions-db-body tenant call now)
+  (let* ((row (try (db:with-tenant-autocommit *pool* tenant
+                      (lambda (c)
+                        (db:one c *suggestions-cached-sql*
+                                (list tenant call))))
+                    (catch (e) #f)))
+         (ok? (and (pair? row) (string? (car row))))
+         (body (if ok? (car row) "{\"suggestions\":[]}")))
+    (if ok? (sugcache:put-json! tenant call body now) #f)
+    body))
+
+(define (suggestions-visible? body)
+  (let* ((obj (try (json-parse body) (catch (e) #f)))
+         (xs (if (hash? obj) (hash-ref obj "suggestions" (list)) (list))))
+    (cond ((pair? xs) #t)
+          ((vector? xs) (> (vector-length xs) 0))
+          (else #f))))
+
+(define (suggestions-out body waited-ms)
+  (hash "status" 200
+        "body" body
+        "headers" (hash "Content-Type" "application/json; charset=utf-8"
+                        "Cache-Control" "no-store"
+                        "X-Aura-Wait-Ms" (number->string (max 0 (as-int waited-ms))))))
+
 (define (h-suggestions req)
   (let ((call (call-param req)))
     (if (not call)
         (json-out 400 (hash "error" "缺少 call_id"))
         (let* ((tenant (hash-ref req "tenant"))
-               (now (as-int (current-time-ms)))
-               (hit (sugcache:get-text tenant call now)))
-          (if hit
-              (json-text-out 200 hit)
-              (let* ((row (try (db:with-tenant-autocommit *pool* tenant
-                                  (lambda (c)
-                                    (db:one c *suggestions-cached-sql*
-                                            (list (string-append tenant "") (string-append call "")))))
-                                (catch (e) #f)))
-                     (ok? (and (pair? row) (string? (car row))))
-                     (body (if ok? (car row) "{\"suggestions\":[]}")))
-                (if ok? (sugcache:put-json! tenant call body now) #f)
-                (json-text-out 200 body)))))))
+               (q (hash-ref req "query" ""))
+               (wait-ms (max 0 (min 5000 (query-num q "wait_ms" 0))))
+               (now (as-int (current-time-ms))))
+          (if (<= wait-ms 0)
+              (let ((hit (sugcache:get-text tenant call now)))
+                (if hit
+                    (json-text-out 200 hit)
+                    (json-text-out 200 (suggestions-db-body tenant call now))))
+            (let* ((start now)
+                   (deadline (+ start wait-ms)))
+              (let loop ((waited 0))
+                (let* ((seq (pipeline:suggest-seq call))
+                       (cur (as-int (current-time-ms)))
+                       (hit (sugcache:get-visible-text tenant call cur))
+                       (body (cond
+                               ((string? hit) hit)
+                               ((eq? hit 'empty) #f)
+                               (else (suggestions-db-body tenant call cur)))))
+                  (if (or (string? hit) (and body (suggestions-visible? body)))
+                      (suggestions-out (if (string? hit) hit body) waited)
+                      (let ((rem (- deadline (as-int (current-time-ms)))))
+                        (if (<= rem 0)
+                            (suggestions-out (if body body "{\"suggestions\":[]}") waited)
+                            (let* ((w0 (as-int (current-time-ms)))
+                                   (woke (pipeline:wait-suggest-change! call seq rem))
+                                   (w1 (as-int (current-time-ms)))
+                                   (waited2 (+ waited (- w1 w0))))
+                              (if (eq? woke 'disabled)
+                                  (suggestions-out (if body body "{\"suggestions\":[]}") waited2)
+                                  (loop waited2))))))))))))))
 
 (define (h-events req)
   (let ((call (call-param req))

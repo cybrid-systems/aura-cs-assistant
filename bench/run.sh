@@ -53,7 +53,6 @@ if [ "${BENCH_ONNX:-1}" = "1" ]; then
 fi
 
 SERVER_LOG=bench/out/server.log
-AURA_GC_INCREMENTAL="${AURA_GC_INCREMENTAL:-0}" \
 "$AURA_BIN" run --preset prod --grant mutate:rebind,network,ffi >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 cleanup() {

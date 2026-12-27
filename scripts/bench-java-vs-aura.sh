@@ -136,10 +136,6 @@ ensure_pg_native() {
 start_aura() {
   ensure_pg_native
   local port="$1" reset="$2"
-  # Aura's incremental GC currently misses roots held by parked M:N fibers
-  # (AURA_GC_LIVENESS_VERIFY reports missed string/cell marks); full GC is
-  # correct and used for the benchmark.
-  AURA_GC_INCREMENTAL="${AURA_GC_INCREMENTAL:-0}" \
   GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.stack_cache_size=0}" \
   AURA_PATH="$ROOT/vendor" AURA_PKG_PROJECT="$ROOT" \
   CS_HTTP_HOST=127.0.0.1 CS_HTTP_PORT="$port" CS_RESET="$reset" CS_METRICS_PORT=0 \
