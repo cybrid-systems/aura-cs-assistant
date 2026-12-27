@@ -11,7 +11,7 @@
 ; Issue #87: recent final transcript context lives in a bounded per-call ring
 ; buffer populated by the segment write path; DB remains the cold fallback.
 (define *llm-recent-cache* (hash))
-(define *llm-recent-max-calls* 512)
+(define *llm-recent-max-calls* 4096)
 (define *llm-recent-limit* 8)
 (define (llm:recent-key tenant call)
   (string-append (if (string? tenant) tenant "") "|" (if (string? call) call "")))

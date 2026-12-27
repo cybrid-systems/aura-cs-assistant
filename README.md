@@ -42,6 +42,8 @@ aura run --preset prod --grant mutate:rebind,network,ffi
 
 默认增量 GC 已恢复（Aura `462ff70c1` 修复了请求 arena 持有对象、脏 quiescent M:N fiber 的 sweep 快照和 RootScan continuation 根扫描三处漏标）；需要逐周期检查根扫描时可加 `AURA_GC_LIVENESS_VERIFY=1`（已完成启动、warmup、R=8 open-loop 与闭环压测 0 missed-mark 验证）。`/suggestions` 支持 `?wait_ms=` 事件驱动长轮询（上限 5000 ms，响应头 `X-Aura-Wait-Ms` 返回等待时长）。
 
+性能/隔离默认值：HTTP `/api/v1/kb/search` 默认单并发 + 约 200 req/s 节流（`CS_HTTP_SEARCH_WORKERS=1`、`CS_HTTP_SEARCH_RATE=200`，设 `CS_HTTP_SEARCH_WORKERS=0` 可关闭）；生产建议同时设置 `AURA_MALLOC_ARENA_MAX=16`、`AURA_GC_SLICE_US=2000`、`AURA_GC_PACE=cpu=2`（`bench/run.sh` 与 `scripts/bench-java-vs-aura.sh` 已默认），3+3 实测见 `bench/README.md` 2026-12-27 节。Webhook 服务器开启 `auth-in-handler` 与关闭逐请求 audit（`"audit" #f`），参数路由走原生快速匹配；无效 WebSocket 令牌现在返回 HTTP 401。
+
 ```
 
 另一个终端回放一通合成通话：

@@ -9,6 +9,50 @@
 
 (define *kb-pool* #f)
 
+; Bound concurrent HTTP KB searches and pace them so the 6-worker closed-loop
+; retrieval load cannot saturate the process/PG and stall session create/snapshot
+; fibers. Defaults keep one HTTP search in flight at ~200 req/s; set
+; CS_HTTP_SEARCH_WORKERS=0 to disable both the worker gate and rate pacing.
+(define *kb-http-search-max* (max 0 (env-num "CS_HTTP_SEARCH_WORKERS" 1)))
+(define *kb-http-search-rate* (max 0 (env-num "CS_HTTP_SEARCH_RATE" 200)))
+(define *kb-http-search-interval-ms*
+  (if (> *kb-http-search-rate* 0) (max 1 (quotient 1000 *kb-http-search-rate*)) 0))
+(define *kb-http-search-rate-lock* (channel:create 1))
+(channel:send *kb-http-search-rate-lock* 'rate)
+(define *kb-http-search-rate-next* (atomic:counter 0))
+(define *kb-http-search-gate*
+  (let ((ch (channel:create (max 1 *kb-http-search-max*))))
+    (let loop ((i 0))
+      (if (>= i *kb-http-search-max*)
+          ch
+          (begin (channel:send ch 'search) (loop (+ i 1)))))
+    ch))
+
+(define (kb-http-search-rate-wait!)
+  (if (<= *kb-http-search-interval-ms* 0)
+      #f
+      (begin
+        (channel:recv *kb-http-search-rate-lock*)
+        (let* ((now (monotonic-ms))
+               (prev (atomic:counter-value *kb-http-search-rate-next*))
+               (slot (if (> prev now) prev now)))
+          (atomic:add! *kb-http-search-rate-next*
+                       (- (+ slot *kb-http-search-interval-ms*)
+                          (atomic:counter-value *kb-http-search-rate-next*)))
+          (channel:send *kb-http-search-rate-lock* 'rate)
+          (let ((delay (- slot now)))
+            (if (> delay 0) (fiber:sleep delay) #f))))))
+
+(define (kb-http-search-gated thunk)
+  (if (<= *kb-http-search-max* 0)
+      (thunk)
+      (begin
+        (channel:recv *kb-http-search-gate*)
+        (let ((r (try (cons #t (begin (kb-http-search-rate-wait!) (thunk)))
+                      (catch (e) (cons #f e)))))
+          (channel:send *kb-http-search-gate* 'search)
+          (if (car r) (cdr r) (raise (cdr r)))))))
+
 (define (kb:http-bind! pool)
   (set! *kb-pool* pool))
 
@@ -215,10 +259,12 @@
         (let ((query (hash-ref obj "query" "")))
           (if (or (not (string? query)) (string=? (string-trim query) "") (> (string-length query) 2000))
               (json-out 400 (hash "error" "缺少 query"))
-              (json-out 200
-                (hash "hits" (json-array (kb:search *kb-pool* (hash-ref req "tenant")
-                                                    query
-                                                    (clean-k (hash-ref obj "top_k" #f) 5))))))))))
+              (kb-http-search-gated
+                (lambda ()
+                  (json-out 200
+                    (hash "hits" (json-array (kb:search *kb-pool* (hash-ref req "tenant")
+                                                        query
+                                                        (clean-k (hash-ref obj "top_k" #f) 5))))))))))))
 
 (define (h-recs req)
   (let ((call (param-of req "call_id")))

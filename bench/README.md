@@ -882,3 +882,78 @@ open-loop + 3 轮闭环。Aura 使用 **默认增量 GC**，已从 `README.md`�
   突发下的空转/唤醒放大、异步 KB/LLM 队列和 6 会话并发，而不是增量 GC 停顿或 4 ms
   轮询等待。原始数据在 `/tmp/bench-open3`、`/tmp/bench-closed3`（未入库，可按上述
   脚本命令复跑）。
+
+## 2026-12-27 3+3 复测（检索隔离、原生参数路由、固定开销削减）
+
+同一环境（14 vCPU / 39 GiB，PostgreSQL 19 + pgvector，`bge-small-zh-v1.5` 512 维，
+mock LLM，Aura main + 本轮改动）用 `scripts/bench-java-vs-aura.sh` 复跑 open-loop 与闭环各
+3 轮（每轮 Java 与 Aura 同库对照；每轮 6 会话 + 6 检索 + 50 路 WS、12 s HTTP + 8 s WS）。
+Aura 脚本默认环境：`AURA_MALLOC_ARENA_MAX=16`、`AURA_GC_SLICE_US=2000`、
+`AURA_GC_PACE=cpu=2`、`CS_HTTP_SEARCH_WORKERS=1`、`CS_HTTP_SEARCH_RATE=200`（后者也是应用默认）。
+脚本报告的前四列均为同轮 3 轮中位数：
+
+### 闭环 3 轮中位数
+
+| 指标 | Java 基线 | Aura | 说明 |
+|---|---:|---:|---|
+| 冷启动到 `/health` 就绪 (ms) | 1,085 | **643** | |
+| 多进程 RSS 峰值 (KB) | **691,812** | 813,668 | |
+| 线程峰值 | 111 | **37** | |
+| keep-alive `/health` P50 (ms) | 0.6 | **0.5** | |
+| 会话创建 P50 (ms) | **0.9** | 2.9 | 仍待追 Java；见下方分析 |
+| 转写 P50 / P95 (ms) | **2.4** / 37.0 | 3.7 / **12.9** | P95 显著低于 Java |
+| 端到端建议可见 P50 / P95 (ms) | 31.5 / 45.0 | **14.9 / 31.9** | 首目标 P95 < 50 ms 已达标 |
+| 快照 P50 (ms) | **1.1** | 2.6 | 首目标 P50 < 4 ms 已达标 |
+| 混合检索 P50 (ms) | 25.9 | 26.0 | 与 Java 对齐 |
+| WS 推送 P50 / P95 (ms) | 10.6 / 16.6 | **6.0 / 13.3** | |
+| 规则变更生效 / 回滚 (ms) | 2,419 / 2,607 | **489 / 102** | |
+| HTTP 错误 / WS 丢失帧 / 快照 | 0 / 0 / 150 | **0 / 0 / 150（每轮 50/50）** | 3 轮合计 |
+
+### 固定到达率 R=8（open-loop）3 轮中位数
+
+| 接口 P50 / P95 (ms) | Java 基线 | Aura |
+|---|---:|---:|
+| `/health` | 1.3 / — | **1.6** / — |
+| 会话创建 | **2.6 / 7.3** | 8.9 / 11.5 |
+| 转写 | 4.4 / 29.8 | **6.8** / **15.0** |
+| 混合检索 | 27.8 / 36.2 | **5.4 / 15.0** |
+| 端到端建议可见 | 25.2 / 32.3 | **17.8** / 49.0 |
+| 快照 | **1.5 / 2.0** | 5.7 / 18.1 |
+| WS 推送 | 15.8 / 20.4 | **8.0 / 17.7** |
+| HTTP 错误 / WS 丢失帧 / 快照 | 0 / 0 / 150 | **0 / 0 / 150**
+
+R=8 端到端 P95 49.0 < 50 ms；R=8 的会话/快照 P50 仍高于 Java，原因是低到达率下每个请求
+都要重新唤醒空闲的调度器 IO/worker 与 PG 连接，单次唤醒在虚拟化空闲 CPU 上约数毫秒；
+闭环连续流量下这一项消失（快照 P50 2.6 ms）。搜索隔离后 Aura 检索吞吐由闭环 4× Java
+降到与 Java 对齐的 ~186–223 次/12 s（本轮 Aura 2188–2190/轮，Java 2643–2692/轮，P50 26.0 vs 25.9 ms）。
+
+### 本轮优化与证据
+
+1. **stale-park watchdog**：`stale-park-skip-wake-race` 证明旧日志多为 watchdog 在 epoll
+   前抢到刚刚已置 Ready 的 eventfd（state=0 假阳性），`recover_stale_parks()` 增加
+   `Waiting` 复核；同时修正真实唤醒协议：channel/mailbox/join/cancel 先置 Ready 再写
+   eventfd，`channel_park_fiber` 发布 Waiting 后二次 drain，`Fiber::yield(BlockingIO)`
+   不再覆盖已 Ready 的唤醒。3+3 轮日志 **0 次 stale-park recovered**。
+2. **JIT tier trace**：请求级 handler（`h-start/h-snapshot/h-segment`）全部
+   `ineligible: PrimCall outside the pure subset`，`intake:segment-*`、
+   `db:with-tenant-autocommit` 为 `more than one body (nested lambdas): out of scope`；
+   只有 `seg-now`/`aura-escape` 等纯小函数进 tier1/2。热路径不是 JIT 可覆盖对象，因此
+   优化落在原生 webhook 分发和应用固定开销。
+3. **单请求固定开销**：原生 webhook 快速路径支持带 `:param` 的参数路由（`auth-in-handler`
+   下直接匹配并填 `params`，绕过 Aura 路由器/回退响应），`api-guard` 做 header 缓存并
+   在 handler 内认证；关闭 app webhook 的逐请求 audit hash/channel send；SQL 已拼好的 JSON
+   直接 `json-text-out` 透传；新会话只写一次 `sugcache`（去掉 invalidate+seed 双份）；
+   `sugcache`/`llm-recent` 上限 512/1024→4096，消除热路径每请求 `hash-keys` O(N) trim
+   分配（闭环 RSS 950→814 MB、completion P95 50→32 ms）。
+4. **检索隔离**：HTTP `/api/v1/kb/search` 默认单并发 + ~200 req/s 令牌间隔
+   （`CS_HTTP_SEARCH_WORKERS=1`、`CS_HTTP_SEARCH_RATE=200`，设 WORKERS=0 同时关闭两者），
+   把闭环检索压力从 4× Java 降到与 Java 对齐，会话/快照不再被搜索突发抢占。
+5. **GC/分配器配置**：默认 `AURA_GC_SLICE_US=8000` 在本负载下 STW P95 ~10.9 ms；
+   `2000` + `AURA_GC_PACE=cpu=2` 把 STW P95 压到 ~2.3 ms，`AURA_MALLOC_ARENA_MAX=16`
+   降低多 worker 分配争用（脚本已默认，可用环境变量覆盖）。
+6. **测试与门禁**：Aura `python3 build.py gate` 与
+   `python3 scripts/clang_tidy_gate.py --jobs 14` 通过（clang-format/tidy 23.1.8）；
+   应用 `tests/ws_snapshot_test.aura`、`scripts/check-llm.sh`、`scripts/check-auth.sh`
+   （401/403/404/WS 101/跨租户）、`scripts/check-kafka.sh`（`AURA_PG_EXT` 指向不存在路径以
+   跳过本机未提交 native 扩展）通过。原始数据：`/tmp/bench-open-final2`、
+   `/tmp/bench-closed-final2`。

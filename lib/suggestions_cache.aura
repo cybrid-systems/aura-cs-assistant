@@ -9,7 +9,7 @@
 (require "lib/metrics")
 
 (define *sugcache-ttl-ms* (max 0 (env-num "CS_SUGG_CACHE_TTL_MS" 500)))
-(define *sugcache-max* 1024)
+(define *sugcache-max* 4096)
 (define *sugcache* (hash))
 
 (define (sugcache-key tenant call)

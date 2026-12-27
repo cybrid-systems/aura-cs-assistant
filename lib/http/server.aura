@@ -52,11 +52,34 @@
   (hash-set! req "role" (hash-ref entry "role" "agent"))
   #t)
 
+(define *auth-header-cache* (hash))
+
+(define (auth-header-entry raw)
+  (if (not (string? raw))
+      #f
+      (let ((hit (hash-ref *auth-header-cache* raw 'none)))
+        (cond
+          ((not (eq? hit 'none)) (if (eq? hit 'miss) #f hit))
+          (else
+           (let ((entry (token-entry (bearer-token raw))))
+             (hash-set! *auth-header-cache* raw (if entry entry 'miss))
+             entry))))))
+
 (define (make-auth tokens)
   (lambda (req)
-    (let ((tok (bearer-token (hash-ref (hash-ref req "headers") "authorization" ""))))
-      (let ((entry (token-entry tok)))
-        (if entry (put-identity! req entry) #f)))))
+    (let ((entry (auth-header-entry (hash-ref (hash-ref req "headers") "authorization" ""))))
+      (if entry (put-identity! req entry) #f))))
+
+(define (public-path? req)
+  (let ((p (path-of req))
+        (m (method-of req)))
+    (and (or (string=? m "GET") (string=? m "HEAD"))
+         (or (string=? p "/")
+             (string=? p "/favicon.ico")
+             (string=? p "/api/v1/health")
+             (string=? p "/api/v1/healthz")
+             (string=? p "/api/v1/readyz")
+             (string=? p "/api/v1/metrics")))))
 
 (define (tenant-of token)
   (let ((entry (token-entry token)))
@@ -145,29 +168,53 @@
        (or (string-contains? e "row-level security")
            (string-contains? e "42501"))))
 
+(define *trace-req* (trace-enabled?))
+
+(define (trace-req! phase req fid st ms)
+  (when *trace-req*
+    (display "RTREQ ") (display phase)
+    (display " ts=") (display (current-time-ms))
+    (display " fid=") (display fid)
+    (display " m=") (display (method-of req))
+    (display " p=") (display (path-of req))
+    (if (string? st) (begin (display " st=") (display st)) #f)
+    (if (number? ms) (begin (display " ms=") (display ms)) #f)
+    (newline)))
+
 (define (api-guard proc)
   (lambda (req)
-    (let ((tg0 (current-time-ms)))
+    (let* ((trace? *trace-req*)
+           (tfid (if trace? (current-fiber-id) 0))
+           (tg0 (current-time-ms)))
+    (when trace? (trace-req! "start" req tfid #f #f))
     (try
-    (db:with-tenant (hash-ref req "tenant" "")
-      (lambda ()
-      (metrics:observe! "http_guard_ms" (- (current-time-ms) tg0))
-      (let* ((roles (route-roles req))
-             (t0 (current-time-ms))
-             (resp (if (and roles (not (member? (role-of req) roles)))
-                       (json-out 403 (hash "error" "forbidden"))
-                       (try (proc req)
-                            (catch (e)
-                              (if (rls-error? e)
-                                  (try (proc req)
-                                       (catch (e2) (json-out 500 (hash "error" (if (string? e2) e2 "internal")))))
-                                  (json-out 500 (hash "error" (if (string? e) e "internal"))))))))
-             (st (resp-status resp)))
-        (metrics:inc! "http_requests_total")
-        (metrics:inc! (if (and (>= st 200) (< st 300)) "http_status_2xx_total"
-                          (if (and (>= st 400) (< st 500)) "http_status_4xx_total" "http_status_5xx_total")))
-        (metrics:observe! "http_request_duration_ms" (- (current-time-ms) t0))
-        resp)))
+    (let ((authed (or (public-path? req)
+                      (let ((entry (auth-header-entry
+                                     (hash-ref (hash-ref req "headers" (hash)) "authorization" ""))))
+                        (if entry (put-identity! req entry) #f)))))
+      (if (not authed)
+          (json-out 401 (hash "error" "缺少或无效令牌"))
+          (db:with-tenant (hash-ref req "tenant" "")
+            (lambda ()
+              (metrics:observe! "http_guard_ms" (- (current-time-ms) tg0))
+              (let* ((roles (route-roles req))
+                     (t0 (current-time-ms))
+                     (resp (if (and roles (not (member? (role-of req) roles)))
+                               (json-out 403 (hash "error" "forbidden"))
+                               (try (proc req)
+                                    (catch (e)
+                                      (if (rls-error? e)
+                                          (try (proc req)
+                                               (catch (e2) (json-out 500 (hash "error" (if (string? e2) e2 "internal")))))
+                                          (json-out 500 (hash "error" (if (string? e) e "internal"))))))))
+                     (st (resp-status resp)))
+                (metrics:inc! "http_requests_total")
+                (metrics:inc! (if (and (>= st 200) (< st 300)) "http_status_2xx_total"
+                                  (if (and (>= st 400) (< st 500)) "http_status_4xx_total" "http_status_5xx_total")))
+                (metrics:observe! "http_request_duration_ms" (- (current-time-ms) t0))
+                (when trace?
+                  (trace-req! "end" req tfid (number->string st) (- (current-time-ms) t0)))
+                resp)))))
      (catch (e)
        ; webhook 层只回 "handler failed"，这里把真正抛出的位置/内容记到服务端日志。
        (display "api-guard uncaught ") (display (method-of req))
@@ -185,7 +232,10 @@
     (if (valid-id? call 64) call #f)))
 
 (define (h-start req)
-  (let ((obj (read-json req)))
+  (let* ((t-entry (seg-now))
+         (obj (read-json req))
+         (t-parsed (seg-now)))
+    (seg-observe! "session_start_parse_ms" (- t-parsed t-entry))
     (if (not (hash? obj))
         (json-out 400 (hash "error" "invalid json"))
         (let ((call (jstr obj "call_id"))
@@ -195,7 +245,17 @@
               (json-out 400 (hash "error" "缺少 call_id、agent_id 或 started_at_ms"))
               (begin
                 (live:forget-call! (hash-ref req "tenant") call)
-                (json-out 200 (intake:start *pool* (hash-ref req "tenant") call agent t0 #f))))))))
+                (let* ((t-api (seg-now))
+                       (body (intake:start-body *pool* (hash-ref req "tenant") call agent t0))
+                       (t-enc (seg-now))
+                       (resp (if body
+                                 (json-text-out 200 body)
+                                 (json-out 500 (hash "error" "session write failed"))))
+                       (t-end (seg-now)))
+                  (seg-observe! "session_start_api_ms" (- t-enc t-api))
+                  (seg-observe! "session_start_encode_ms" (- t-end t-enc))
+                  (seg-observe! "session_start_total_ms" (- t-end t-entry))
+                  resp)))))))
 
 (define (h-end req)
   (let ((call (call-param req))
@@ -228,9 +288,59 @@
           (catch (e) #f))))
     #t))
 
+(define (h-segment-post! req call seg speaker text start-ms end-ms final? row t0)
+  (if (string=? (hash-ref row "status" "") "stored")
+      (begin
+        (let ((evs (hash-ref row "risk_events" (list))))
+          (if (pair? evs) (risk:publish-events! (hash-ref req "tenant") evs) #f))
+        (let ((rules-ms (- (current-time-ms) t0))
+              (v (if (and final? (string=? speaker "customer"))
+                     (pipeline:version! call) 0))
+              (tenant (hash-ref req "tenant")))
+          (metrics:observe! "pipeline_rules_ms" rules-ms)
+          (metrics:observe! "pipeline_escalation_ms" (hash-ref row "escalation_ms" 0))
+          (let* ((stage (pipeline:stage "rules" seg v rules-ms 0 0))
+                 (seg-row (hash "segment_index" seg "speaker" speaker "text" text
+                                "start_ms" start-ms "end_ms" end-ms "is_final" final?))
+                 (delta (hash "segment" seg-row
+                              "alerts" (hash-ref row "alerts" (list)))))
+            (hash-set! stage "escalations" (hash-ref row "escalations" (list)))
+            (hash-set! stage "escalation_ms" (hash-ref row "escalation_ms" 0))
+            (if (pipeline:sync-mode?)
+                (begin
+                  (if (and final? (string=? speaker "customer"))
+                      (begin
+                        (kb:on-customer-final! *pool* tenant call seg text)
+                        (if (llm:available?)
+                            (llm-suggest-async *pool* tenant call seg text)
+                            (llm:suggest! *pool* tenant call seg text)))
+                      #f)
+                  (if final? (live:forget-call! tenant call) #f)
+                  (live:push! *pool* tenant call stage delta))
+                (begin
+                  (pipeline:push-live! tenant call stage delta)
+                  (if final?
+                      (begin
+                        ; #96/#99: ticket refresh is independent of KB/LLM;
+                        ; background queue is opt-in (CS_TICKET_BACKGROUND=1).
+                        (pipeline:enqueue-ticket-bg! *pool* tenant call rules-ms)
+                        (if (string=? speaker "customer")
+                            (begin
+                              (pipeline:enqueue-kb! *pool* tenant call seg text v rules-ms)
+                              (let ((wait-ms (pipeline:suggest-wait-ms)))
+                                (if (> wait-ms 0)
+                                    (pipeline:wait-suggest! call v wait-ms)
+                                    #f)))
+                            #f))
+                      #f))))))
+      #f))
+
 (define (h-segment req)
-  (let ((call (call-param req))
-        (obj (read-json req)))
+  (let* ((t-entry (seg-now))
+         (call (call-param req))
+         (obj (read-json req))
+         (t-parse (seg-now)))
+    (seg-observe! "segment_parse_ms" (- t-parse t-entry))
     (cond
       ((not call) (json-out 400 (hash "error" "缺少 call_id")))
       ((not (hash? obj)) (json-out 400 (hash "error" "invalid json")))
@@ -247,57 +357,22 @@
              (let* ((t0 (current-time-ms))
                     (tenant (hash-ref req "tenant"))
                     (row (intake:segment *pool* tenant call seg speaker text start-ms end-ms final?
-                                         (pipeline:sync-mode?))))
+                                         (pipeline:sync-mode?)))
+                    (t-api (seg-now)))
+               (seg-observe! "segment_api_ms" (- t-api t0))
                (cond
                  ((not row) (json-out 404 (hash "error" "没有这通通话")))
                  (else
-                  (if (string=? (hash-ref row "status" "") "stored")
-                      (begin
-                        (let ((evs (hash-ref row "risk_events" (list))))
-                          (if (pair? evs) (risk:publish-events! tenant evs) #f))
-                        (let ((rules-ms (- (current-time-ms) t0))
-                              (v (if (and final? (string=? speaker "customer"))
-                                     (pipeline:version! call) 0)))
-                          (metrics:observe! "pipeline_rules_ms" rules-ms)
-                          (metrics:observe! "pipeline_escalation_ms" (hash-ref row "escalation_ms" 0))
-                          (let* ((stage (pipeline:stage "rules" seg v rules-ms 0 0))
-                                 (seg-row (hash "segment_index" seg "speaker" speaker "text" text
-                                                "start_ms" start-ms "end_ms" end-ms "is_final" final?))
-                                 (delta (hash "segment" seg-row
-                                              "alerts" (hash-ref row "alerts" (list)))))
-                            (hash-set! stage "escalations" (hash-ref row "escalations" (list)))
-                            (hash-set! stage "escalation_ms" (hash-ref row "escalation_ms" 0))
-                            (if (pipeline:sync-mode?)
-                                (begin
-                                  (if (and final? (string=? speaker "customer"))
-                                      (begin
-                                        (kb:on-customer-final! *pool* tenant call seg text)
-                                        (if (llm:available?)
-                                            (llm-suggest-async *pool* tenant call seg text)
-                                            (llm:suggest! *pool* tenant call seg text)))
-                                      #f)
-                                  (if final? (live:forget-call! tenant call) #f)
-                                  (live:push! *pool* tenant call stage delta))
-                                (begin
-                                  (pipeline:push-live! tenant call stage delta)
-                                  (if final?
-                                      (begin
-                                        ; #96/#99: ticket refresh is independent
-                                        ; of KB/LLM; background queue is opt-in
-                                        ; (CS_TICKET_BACKGROUND=1), otherwise the
-                                        ; ticket endpoint refreshes on demand.
-                                        (pipeline:enqueue-ticket-bg! *pool* tenant call rules-ms)
-                                        (if (string=? speaker "customer")
-                                            (begin
-                                              (pipeline:enqueue-kb! *pool* tenant call seg text v rules-ms)
-                                              (let ((wait-ms (pipeline:suggest-wait-ms)))
-                                                (if (> wait-ms 0)
-                                                    (pipeline:wait-suggest! call v wait-ms)
-                                                    #f)))
-                                            #f))
-                                      #f))))))
-                      #f)
-                  (json-out 200 row))))))))))
+                  (let* ((t-post (seg-now))
+                         (_ (h-segment-post! req call seg speaker text start-ms end-ms
+                                             final? row t0))
+                         (t-enc (seg-now))
+                         (resp (json-out 200 row))
+                         (t-end (seg-now)))
+                    (seg-observe! "segment_post_ms" (- t-enc t-post))
+                    (seg-observe! "segment_encode_ms" (- t-end t-enc))
+                    (seg-observe! "segment_total_ms" (- t-end t-entry))
+                    resp))))))))))
 
 (define (h-sessions req)
   (let* ((q (hash-ref req "query" ""))
@@ -323,20 +398,29 @@
                    (string-contains? v "ticket")))))))
 
 (define (h-snapshot req)
-  (let ((call (call-param req)))
+  (let* ((t-entry (seg-now))
+         (call (call-param req)))
     (if (not call)
         (json-out 400 (hash "error" "缺少 call_id"))
         (let* ((tenant (hash-ref req "tenant"))
                (tl (current-time-ms))
                (st (live:last-stage tenant call))
+               (t-live (current-time-ms))
+               (tl-live (- t-live tl))
                ; #99: ticket rendering is out of the default snapshot; ask for
                ; it with ?include=ticket or set CS_SNAPSHOT_TICKET=1.
                (body (intake:snapshot-json *pool* tenant call (if (hash? st) st #f)
-                                           (include-ticket-requested? req))))
-          (metrics:observe! "snapshot_live_ms" (- (current-time-ms) tl))
-          (if body
-              (json-text-out 200 body)
-              (json-out 404 (hash "error" "没有这通通话")))))))
+                                           (include-ticket-requested? req)))
+               (t-body (seg-now))
+               (resp (if body
+                         (json-text-out 200 body)
+                         (json-out 404 (hash "error" "没有这通通话"))))
+               (t-end (seg-now)))
+          (metrics:observe! "snapshot_live_ms" tl-live)
+          (seg-observe! "snapshot_stage_ms" (- t-live t-entry))
+          (seg-observe! "snapshot_encode_ms" (- t-end t-body))
+          (seg-observe! "snapshot_total_ms" (- t-end t-entry))
+          resp))))
 
 ; 建议可见性轮询只需要 suggestions，不必每次构造完整快照（片断/告警/工单/
 ; 推荐/升级各查一遍）。坐席端短轮询走这里；完整视图仍由快照接口提供。
@@ -693,7 +777,10 @@
               (hash-set! *ws* "protocol" proto)
               #f)
           (if (not (ws-auth req))
-              (begin (try (tcp-close sock) (catch (e) #f)) 'taken)
+              (hash "status" 401
+                    "body" "{\"error\":\"缺少或无效令牌\"}"
+                    "headers" (hash "Content-Type" "application/json; charset=utf-8"
+                                    "Connection" "close"))
               (begin
                 (ws:adopt! *ws* sock req (hash-ref req "unread" ""))
                 'taken)))
@@ -725,6 +812,8 @@
                     (hash "host" (hash-ref cfg "http-host")
                           "port" (hash-ref cfg "http-port")
                           "auth" (make-auth *tokens*)
+                          "auth-in-handler" #t
+                          "audit" #f
                           "max-body" 262144
                           "max-inflight" 64
                           "read-timeout-ms" 5000

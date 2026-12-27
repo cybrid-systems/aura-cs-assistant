@@ -140,7 +140,7 @@
         "started_at_ms" (list-ref row 2)))
 
 (define *intake-start-cached-sql*
-  "WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2) INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) SELECT $1, $2, $3, 'active', $4::bigint FROM cfg WHERE cfg.ok IS NOT NULL ON CONFLICT (tenant_id, call_id) DO UPDATE SET tenant_id = EXCLUDED.tenant_id RETURNING (xmax = 0), agent_id, state, started_at_ms")
+  "WITH cfg AS MATERIALIZED (SELECT set_config('app.tenant_id', $1, true) AS ok, set_config('app.admin', '0', true) AS ok2), ins AS (INSERT INTO call_sessions (tenant_id, call_id, agent_id, state, started_at_ms) SELECT $1, $2, $3, 'active', $4::bigint FROM cfg WHERE cfg.ok IS NOT NULL ON CONFLICT (tenant_id, call_id) DO UPDATE SET tenant_id = EXCLUDED.tenant_id RETURNING (xmax = 0) AS inserted, agent_id, state, started_at_ms) SELECT inserted, agent_id, state, started_at_ms, json_build_object('call_id', $2, 'agent_id', agent_id, 'state', state, 'started_at_ms', started_at_ms)::text FROM ins")
 (db:register-hot-sql! *intake-start-cached-sql*)
 
 (define (intake:start-sql tenant call agent t0)
@@ -150,18 +150,40 @@
    ", 'active', " (number->string (as-int t0))
    ") ON CONFLICT (tenant_id, call_id) DO UPDATE SET tenant_id = EXCLUDED.tenant_id RETURNING agent_id, state, started_at_ms"))
 
+(define (intake:start-cached-row pool tenant call agent t0)
+  ; Autocommit RLS-safe prepared statement: 1 cached execute, no BEGIN/SET LOCAL/COMMIT,
+  ; and no per-request SQL string concatenation/quoting.
+  (let* ((tdb (seg-now))
+         (row (db:with-tenant-autocommit pool tenant
+                (lambda (c)
+                  (db:one c *intake-start-cached-sql*
+                          (list tenant call agent (as-int t0)))))))
+    (seg-observe! "session_start_pg_ms" (- (seg-now) tdb))
+    (if (or (not (pair? row)) (< (length row) 5))
+        #f
+        row)))
+
+(define (intake:start-body pool tenant call agent t0)
+  (let ((row (intake:start-cached-row pool tenant call agent t0)))
+    (if (and (pair? row) (car row))
+        (begin
+          ; New call: overwrite any stale cache entry directly instead of
+          ; invalidate+seed (one key allocation and one hash remove less).
+          (sugcache:seed-empty! tenant call (as-int t0))
+          (llm:reset-recent! tenant call)
+          (if (string? (list-ref row 4)) (list-ref row 4) #f))
+        (begin
+          (sugcache:invalidate! tenant call)
+          (llm:reset-recent! tenant call)
+          #f))))
+
 (define (intake:start pool tenant call agent t0 . refresh)
   (let ((do-refresh (if (pair? refresh) (car refresh) #t)))
     (sugcache:invalidate! tenant call)
     (llm:reset-recent! tenant call)
     (if (not do-refresh)
-        ; Autocommit RLS-safe prepared statement: 1 cached execute, no BEGIN/SET LOCAL/COMMIT,
-        ; and no per-request SQL string concatenation/quoting.
-        (let ((row (db:with-tenant-autocommit pool tenant
-                     (lambda (c)
-                       (db:one c *intake-start-cached-sql*
-                               (list tenant call agent (as-int t0)))))))
-          (if (or (not (pair? row)) (< (length row) 4))
+        (let ((row (intake:start-cached-row pool tenant call agent t0)))
+          (if (not row)
               #f
               (begin
                 (if (car row)
@@ -210,14 +232,13 @@
 (db:register-hot-sql! intake:sql-segment-plain)
 
 (define (intake:segment-plain pool tenant call seg speaker text start-ms end-ms)
-  (let ((row (db:with-tenant-autocommit pool tenant
-               (lambda (c)
-                 (db:one c intake:sql-segment-plain
-                          (list (string-append tenant "")
-                                (string-append call "")
-                                (as-int seg) (string-append speaker "")
-                                (string-append text "")
-                                (as-int start-ms) (as-int end-ms)))))))
+  (let* ((tdb (seg-now))
+         (row (db:with-tenant-autocommit pool tenant
+                (lambda (c)
+                  (db:one c intake:sql-segment-plain
+                           (list tenant call (as-int seg) speaker text
+                                 (as-int start-ms) (as-int end-ms)))))))
+    (seg-observe! "segment_db_ms" (- (seg-now) tdb))
     (if (not row)
         #f
         (if (= 0 (list-ref row 0))
@@ -344,14 +365,12 @@
          (end-i (as-int end-ms))
          (risk-on? (risk:rule-enabled? rules "urgent_alert"))
          (risk-lvl (if risk-on? (risk:rule-level rules "urgent_alert" "urgent") "urgent"))
+         (tdb (seg-now))
          (db-res
            (db:with-tenant-autocommit pool tenant
              (lambda (c)
                (let ((row (db:one c intake:sql-segment-final-merged
-                               (list (string-append tenant "")
-                                     (string-append call "")
-                                     seg-i (string-append speaker "")
-                                     (string-append text "")
+                               (list tenant call seg-i speaker text
                                      start-i end-i
                                      (intake:hits->json hs)
                                      (as-int alert:debounce-ms)
@@ -373,6 +392,7 @@
                        (list row esc)))))))
          (row (car db-res))
          (esc (cadr db-res)))
+    (seg-observe! "segment_db_ms" (- (seg-now) tdb))
     (if (not row)
         #f
         (if (= 0 (list-ref row 0))
@@ -630,7 +650,9 @@
   (let* ((stage (if (and (pair? args) (hash? (car args))) (car args) #f))
          (include-arg (if (and (pair? args) (pair? (cdr args))) (cadr args) #f))
          (include-ticket? (or (snapshot-ticket-env?) (if include-arg #t #f)))
+         (tenc (seg-now))
          (stage-json (if (hash? stage) (json-encode stage) "")))
+    (seg-observe! "snapshot_stage_encode_ms" (- (seg-now) tenc))
     (if include-ticket?
         (let ((r (try (db:with-tenant-autocommit pool tenant
                         (lambda (c)
@@ -661,14 +683,16 @@
                                (if (string=? ticket-json "") "" (string-append ",\"ticket\":" ticket-json))
                                (if (string=? stage-json "") "" (string-append ",\"last_stage\":" stage-json))
                                "}"))))
-        (let ((r (try (db:with-tenant-autocommit pool tenant
-                        (lambda (c)
-                          (db:one c *intake-snapshot-cached-sql*
-                                  (list tenant call stage-json))))
-                      (catch (e)
-                        (log:json! "warn" "snapshot_db_error"
-                                   (hash "error" (if (string? e) e "error")))
-                        #f))))
+        (let* ((tdb (seg-now))
+               (r (try (db:with-tenant-autocommit pool tenant
+                         (lambda (c)
+                           (db:one c *intake-snapshot-cached-sql*
+                                   (list tenant call stage-json))))
+                       (catch (e)
+                         (log:json! "warn" "snapshot_db_error"
+                                    (hash "error" (if (string? e) e "error")))
+                         #f))))
+          (seg-observe! "snapshot_pg_ms" (- (seg-now) tdb))
           (if (and (pair? r) (string? (car r)))
               (car r)
               #f)))))

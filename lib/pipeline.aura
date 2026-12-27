@@ -168,6 +168,7 @@
       #f))
 
 (define (pipeline:notes-worker)
+  (trace-fiber-role! "notes")
   (let loop ()
     (if (not *notes-on*)
         #f
@@ -232,12 +233,15 @@
       #f))
 
 (define (pipeline:push-live! tenant call stage . delta)
-  (pipeline:enqueue! *live-ch* *live-depth*
-                     (env-num "CS_PIPELINE_LIVE_QUEUE" 4096)
-                     (list tenant call stage (if (pair? delta) (car delta) #f))
-                     "live_queue_dropped_total"))
+  (if (live:has-subscribers? tenant call)
+      (pipeline:enqueue! *live-ch* *live-depth*
+                         (env-num "CS_PIPELINE_LIVE_QUEUE" 4096)
+                         (list tenant call stage (if (pair? delta) (car delta) #f))
+                         "live_queue_dropped_total")
+      (begin (live:set-stage! tenant call stage) #t)))
 
 (define (pipeline:live-worker)
+  (trace-fiber-role! "live")
   (let loop ()
     (if (not *pipeline-on*)
         #f
@@ -361,6 +365,7 @@
           #f))))
 
 (define (pipeline:ticket-worker)
+  (trace-fiber-role! "ticket")
   (let loop ()
     (let ((task (try (channel:recv *ticket-ch*) (catch (e) 'stop))))
       (if (or (eq? task 'stop) (not (list? task)))
@@ -483,6 +488,7 @@
 
 ; 队列里只有同一 call 的一个唤醒任务；worker 处理时读取最新 final。
 (define (pipeline:kb-worker)
+  (trace-fiber-role! "kb")
   (let loop ()
     (if (not *pipeline-on*)
         #f
@@ -526,6 +532,7 @@
                      "llm_queue_dropped_total"))
 
 (define (pipeline:llm-worker)
+  (trace-fiber-role! "llm")
   (let loop ()
     (if (not *pipeline-on*)
         #f
@@ -606,6 +613,7 @@
             (begin (pipeline:kbwrite-persist! pool tenant call seg text hits now) #t)
             #t))))
 (define (pipeline:kbwrite-worker)
+  (trace-fiber-role! "kbwrite")
   (let loop ()
     (let ((task (try (channel:recv *kbwrite-ch*) (catch (e) 'stop))))
       (if (or (eq? task 'stop) (not (list? task)))

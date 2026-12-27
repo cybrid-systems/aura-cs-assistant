@@ -1,6 +1,7 @@
 ; 小工具：环境、JSON 字段、标识校验。只依赖 std。
 (require "std/string" all:)
 (require "std/list" all:)
+(require "lib/metrics")
 
 (define (env-str name default)
   (let ((v (try (getenv name) (catch (e) #f))))
@@ -10,6 +11,31 @@
   (cond ((not (number? n)) #f)
         ((integer? n) n)
         (else (inexact->exact (floor n)))))
+
+(define (current-fiber-id)
+  (let ((h (try (stats:get "query:scheduler-mutation-coord-stats") (catch (e) #f))))
+    (if (hash? h)
+        (let ((v (hash-ref h "current-fiber-id" 0)))
+          (if (number? v) v 0))
+        0)))
+
+(define (trace-enabled?)
+  (string=? (env-str "CS_TRACE_REQ" "0") "1"))
+
+(define *seg-timing-enabled* (string=? (env-str "CS_SEG_TIMING" "0") "1"))
+
+(define (seg-observe! name ms)
+  (when *seg-timing-enabled*
+    (metrics:observe! name ms)))
+
+(define (seg-now)
+  (if *seg-timing-enabled* (current-time-ms) 0))
+
+(define (trace-fiber-role! role)
+  (when (trace-enabled?)
+    (display "RFIBER ts=") (display (current-time-ms))
+    (display " fid=") (display (current-fiber-id))
+    (display " role=") (display role) (newline)))
 
 (define (env-num name default)
   (let ((v (try (getenv name) (catch (e) #f))))

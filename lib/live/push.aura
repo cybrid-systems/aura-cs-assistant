@@ -24,6 +24,13 @@
 (define *last-stages* (hash))
 (define (live:last-stage tenant call)
   (hash-ref *last-stages* (string-append tenant "|" call) #f))
+(define (live:set-stage! tenant call stage)
+  (if stage
+      (hash-set! *last-stages* (string-append tenant "|" call) stage)
+      #f)
+  #t)
+(define (live:has-subscribers? tenant call)
+  (hub:has-subscribers? tenant call))
 
 ; Issue #79: one full intake:live load per call, then apply stage/segment
 ; deltas in memory. Only loaded when the call has local subscribers.
@@ -153,9 +160,13 @@
                           fresh))))))))))
 (define (live:forget-call! tenant call)
   (let ((key (string-append tenant "|" call)))
-    (live:with-cache-lock!
-      (lambda () (hash-remove! *live-views* key)))
-    (hash-remove! *last-stages* key)
+    (if (hash-has-key? *live-views* key)
+        (live:with-cache-lock!
+          (lambda () (hash-remove! *live-views* key)))
+        #f)
+    (if (hash-has-key? *last-stages* key)
+        (hash-remove! *last-stages* key)
+        #f)
     #t))
 
 (define (live:instance-id) *instance-id*)
@@ -194,9 +205,7 @@
   (let* ((parts (live:arg-parts args))
          (stage (car parts))
          (delta (cadr parts)))
-    (if stage
-        (hash-set! *last-stages* (string-append tenant "|" call) stage)
-        #f)
+    (if stage (live:set-stage! tenant call stage) #f)
     (if (not (hub:has-subscribers? tenant call))
         #f
         (let ((view (live:load-view! pool tenant call delta)))
@@ -230,6 +239,7 @@
               #f)))))
 
 (define (live:listener-loop pool cfg)
+  (trace-fiber-role! "live-listener")
   (let loop ((backoff 500))
     (if (not *listener-on*)
         #f
@@ -270,6 +280,7 @@
 (define *notifier-fid* #f)
 
 (define (live:notifier-loop pool)
+  (trace-fiber-role! "live-notifier")
   (let loop ()
     (if (not *notifier-on*)
         #f

@@ -490,7 +490,7 @@
          (catch (e) (set! *ctx-admin* prev) (raise e)))))
 (define (db:with-tenant tenant thunk)
   (let ((prev-t *ctx-tenant*) (prev-a *ctx-admin*))
-    (set! *ctx-tenant* (string-append tenant ""))
+    (set! *ctx-tenant* (if (string? tenant) tenant (if (number? tenant) (number->string tenant) "")))
     (try (let ((v (thunk))) (set! *ctx-tenant* prev-t) (set! *ctx-admin* prev-a) v)
          (catch (e) (set! *ctx-tenant* prev-t) (set! *ctx-admin* prev-a) (raise e)))))
 
@@ -534,7 +534,10 @@
     (pg-with-connection pool
       (lambda (c)
         (metrics:observe! "db_conn_wait_ms" (- (current-time-ms) t-wait))
-        (proc c)))))
+        (let* ((t-exec (seg-now))
+               (v (proc c)))
+          (seg-observe! "db_exec_ms" (- (seg-now) t-exec))
+          v)))))
 
 ; Admin work that must not depend on the process-global *ctx-admin* flag:
 ; every statement sets app.admin explicitly inside its own transaction.

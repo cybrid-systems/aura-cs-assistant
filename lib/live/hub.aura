@@ -92,6 +92,7 @@
       r)))
 
 (define (hub:fanout-loop ch)
+  (trace-fiber-role! "hub-fanout")
   (let loop ()
     (let ((task (try (channel:recv ch) (catch (e) 'stop))))
       (if (or (not *fanout-on*) (eq? task 'stop) (not (list? task)))

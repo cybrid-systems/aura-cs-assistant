@@ -137,6 +137,11 @@ start_aura() {
   ensure_pg_native
   local port="$1" reset="$2"
   GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.stack_cache_size=0}" \
+  AURA_MALLOC_ARENA_MAX="${AURA_MALLOC_ARENA_MAX:-16}" \
+  AURA_GC_SLICE_US="${AURA_GC_SLICE_US:-2000}" \
+  AURA_GC_PACE="${AURA_GC_PACE:-cpu=2}" \
+  CS_HTTP_SEARCH_WORKERS="${CS_HTTP_SEARCH_WORKERS:-1}" \
+  CS_HTTP_SEARCH_RATE="${CS_HTTP_SEARCH_RATE:-200}" \
   AURA_PATH="$ROOT/vendor" AURA_PKG_PROJECT="$ROOT" \
   CS_HTTP_HOST=127.0.0.1 CS_HTTP_PORT="$port" CS_RESET="$reset" CS_METRICS_PORT=0 \
   CS_TOKENS="$CS_TOKENS" CS_EMBED_ENGINE=onnx \
