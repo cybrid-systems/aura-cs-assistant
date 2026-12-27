@@ -3,30 +3,123 @@
 (require "std/string" all:)
 (require "lib/db")
 (require "lib/util")
+(require "lib/metrics")
 (require "lib/kb/recommend")
 (require "lib/kb/import")
 (require "lib/live/push")
 
 (define *kb-pool* #f)
 
-; Bound concurrent HTTP KB searches and pace them so the 6-worker closed-loop
-; retrieval load cannot saturate the process/PG and stall session create/snapshot
-; fibers. Defaults keep one HTTP search in flight at ~200 req/s; set
-; CS_HTTP_SEARCH_WORKERS=0 to disable both the worker gate and rate pacing.
-(define *kb-http-search-max* (max 0 (env-num "CS_HTTP_SEARCH_WORKERS" 1)))
+; #101: Adaptive HTTP KB search isolation gate.
+; CS_HTTP_SEARCH_WORKERS accepts "auto" (default) or an explicit integer:
+;   0       -> disable both concurrency gate and rate pacing
+;   N (> 0) -> fixed max N concurrent HTTP KB searches
+;   "auto"  -> allow up to CS_HTTP_SEARCH_MAX_WORKERS (default 3) when core
+;              session/snapshot/segment/suggestions paths are quiet, and tighten
+;              to CS_HTTP_SEARCH_MIN_WORKERS (default 1) when core inflight
+;              reaches CS_HTTP_SEARCH_PRESSURE_THRESHOLD (default 2).
+; Rate pacing sleeps BEFORE acquiring a concurrency slot so sleep never
+; occupies a worker slot.
+(define *kb-core-inflight* (atomic:counter 0))
+(define *kb-http-search-inflight* (atomic:counter 0))
+(define *kb-http-search-gate-lock*
+  (let ((ch (channel:create 1))) (channel:send ch 'gate) ch))
+(define *kb-http-search-waiters-count* (atomic:counter 0))
+(define *kb-http-search-wake-tokens* (atomic:counter 0))
+(define *kb-http-search-wake* (channel:create 64))
+
+(define *kb-http-search-mode*
+  (let ((raw (string-trim (env-str "CS_HTTP_SEARCH_WORKERS" "auto"))))
+    (if (string=? raw "auto") 'auto 'fixed)))
+(define *kb-http-search-min*
+  (if (eq? *kb-http-search-mode* 'auto)
+      (max 1 (env-num "CS_HTTP_SEARCH_MIN_WORKERS" 1))
+      (max 0 (env-num "CS_HTTP_SEARCH_WORKERS" 1))))
+(define *kb-http-search-max*
+  (if (eq? *kb-http-search-mode* 'auto)
+      (max *kb-http-search-min* (env-num "CS_HTTP_SEARCH_MAX_WORKERS" 3))
+      *kb-http-search-min*))
+(define *kb-http-search-pressure-threshold*
+  (max 1 (env-num "CS_HTTP_SEARCH_PRESSURE_THRESHOLD" 2)))
 (define *kb-http-search-rate* (max 0 (env-num "CS_HTTP_SEARCH_RATE" 200)))
 (define *kb-http-search-interval-ms*
   (if (> *kb-http-search-rate* 0) (max 1 (quotient 1000 *kb-http-search-rate*)) 0))
 (define *kb-http-search-rate-lock* (channel:create 1))
 (channel:send *kb-http-search-rate-lock* 'rate)
 (define *kb-http-search-rate-next* (atomic:counter 0))
-(define *kb-http-search-gate*
-  (let ((ch (channel:create (max 1 *kb-http-search-max*))))
-    (let loop ((i 0))
-      (if (>= i *kb-http-search-max*)
-          ch
-          (begin (channel:send ch 'search) (loop (+ i 1)))))
-    ch))
+
+(define (kb-gate-locked thunk)
+  (channel:recv *kb-http-search-gate-lock*)
+  (let ((r (try (cons #t (thunk))
+                (catch (e) (cons #f e)))))
+    (channel:send *kb-http-search-gate-lock* 'gate)
+    (if (car r) (cdr r) (raise (cdr r)))))
+
+(define (kb:http-search-limit)
+  (if (eq? *kb-http-search-mode* 'auto)
+      (if (>= (atomic:counter-value *kb-core-inflight*)
+              *kb-http-search-pressure-threshold*)
+          *kb-http-search-min*
+          *kb-http-search-max*)
+      *kb-http-search-max*))
+
+(define (kb-wake-waiters! n)
+  (let ((waiting (atomic:counter-value *kb-http-search-waiters-count*)))
+    (let loop ((k (min n waiting)))
+      (when (and (> k 0) (< (atomic:counter-value *kb-http-search-wake-tokens*) 32))
+        (atomic:add! *kb-http-search-wake-tokens* 1)
+        (try (channel:send *kb-http-search-wake* 'go)
+             (catch (e) (atomic:add! *kb-http-search-wake-tokens* -1) #f))
+        (loop (- k 1))))
+    #t))
+
+(define (kb:core-enter!)
+  (atomic:add! *kb-core-inflight* 1)
+  (atomic:counter-value *kb-core-inflight*))
+
+(define (kb:core-leave!)
+  (atomic:add! *kb-core-inflight* -1)
+  (let ((after (atomic:counter-value *kb-core-inflight*)))
+    (when (and (eq? *kb-http-search-mode* 'auto)
+               (< after *kb-http-search-pressure-threshold*))
+      (let ((avail (- (kb:http-search-limit)
+                      (atomic:counter-value *kb-http-search-inflight*))))
+        (if (> avail 0) (kb-wake-waiters! avail) #f)))
+    after))
+
+(define (kb:core-inflight)
+  (atomic:counter-value *kb-core-inflight*))
+
+(define (kb:http-search-configure! mode min-w max-w rate pressure-threshold)
+  (kb-gate-locked
+    (lambda ()
+      (set! *kb-http-search-mode* (if (eq? mode 'auto) 'auto 'fixed))
+      (if (eq? *kb-http-search-mode* 'auto)
+          (begin
+            (set! *kb-http-search-min* (max 1 min-w))
+            (set! *kb-http-search-max* (max *kb-http-search-min* max-w)))
+          (begin
+            (set! *kb-http-search-min* (max 0 max-w))
+            (set! *kb-http-search-max* (max 0 max-w))))
+      (set! *kb-http-search-pressure-threshold* (max 1 pressure-threshold))
+      (set! *kb-http-search-rate* (max 0 rate))
+      (set! *kb-http-search-interval-ms*
+            (if (> *kb-http-search-rate* 0)
+                (max 1 (quotient 1000 *kb-http-search-rate*))
+                0))
+      (atomic:add! *kb-http-search-rate-next*
+                   (- 0 (atomic:counter-value *kb-http-search-rate-next*)))
+      #t)))
+
+(define (kb:http-search-stats)
+  (hash "mode" (if (eq? *kb-http-search-mode* 'auto) "auto" "fixed")
+        "min_workers" *kb-http-search-min*
+        "max_workers" *kb-http-search-max*
+        "limit" (kb:http-search-limit)
+        "inflight" (atomic:counter-value *kb-http-search-inflight*)
+        "core_inflight" (atomic:counter-value *kb-core-inflight*)
+        "pressure_threshold" *kb-http-search-pressure-threshold*
+        "rate" *kb-http-search-rate*))
 
 (define (kb-http-search-rate-wait!)
   (if (<= *kb-http-search-interval-ms* 0)
@@ -43,15 +136,68 @@
           (let ((delay (- slot now)))
             (if (> delay 0) (fiber:sleep delay) #f))))))
 
+(define (kb-http-search-acquire!)
+  (let loop ()
+    (let ((got? (kb-gate-locked
+                  (lambda ()
+                    (let ((lim (kb:http-search-limit))
+                          (cur (atomic:counter-value *kb-http-search-inflight*)))
+                      (if (< cur lim)
+                          (begin
+                            (atomic:add! *kb-http-search-inflight* 1)
+                            (metrics:set! "kb_http_search_inflight"
+                                          (atomic:counter-value *kb-http-search-inflight*))
+                            #t)
+                          (begin
+                            (when (< lim *kb-http-search-max*)
+                              (metrics:inc! "kb_http_search_throttled_total"))
+                            (atomic:add! *kb-http-search-waiters-count* 1)
+                            #f)))))))
+      (if got?
+          #t
+          (let ((sig (try (channel:recv *kb-http-search-wake* 20) (catch (e) 'timeout))))
+            (when (eq? sig 'go)
+              (atomic:add! *kb-http-search-wake-tokens* -1))
+            (atomic:add! *kb-http-search-waiters-count* -1)
+            (loop))))))
+
+(define (kb-http-search-release!)
+  (let ((avail (kb-gate-locked
+                 (lambda ()
+                   (atomic:add! *kb-http-search-inflight* -1)
+                   (let* ((after (max 0 (atomic:counter-value *kb-http-search-inflight*)))
+                          (lim (kb:http-search-limit)))
+                     (metrics:set! "kb_http_search_inflight" after)
+                     (max 1 (- lim after)))))))
+    (kb-wake-waiters! avail)
+    #t))
+
+(define (kb-http-search-should-pace?)
+  (and (> *kb-http-search-interval-ms* 0)
+       (or (eq? *kb-http-search-mode* 'fixed)
+           (>= (atomic:counter-value *kb-core-inflight*)
+               *kb-http-search-pressure-threshold*))))
+
 (define (kb-http-search-gated thunk)
-  (if (<= *kb-http-search-max* 0)
+  (if (and (eq? *kb-http-search-mode* 'fixed) (<= *kb-http-search-max* 0))
       (thunk)
-      (begin
-        (channel:recv *kb-http-search-gate*)
-        (let ((r (try (cons #t (begin (kb-http-search-rate-wait!) (thunk)))
-                      (catch (e) (cons #f e)))))
-          (channel:send *kb-http-search-gate* 'search)
-          (if (car r) (cdr r) (raise (cdr r)))))))
+      (let ((t-rate (current-time-ms)))
+        (when (kb-http-search-should-pace?)
+          (kb-http-search-rate-wait!)
+          (let ((rate-ms (- (current-time-ms) t-rate)))
+            (if (> rate-ms 0)
+                (metrics:observe! "kb_http_search_rate_wait_ms" rate-ms)
+                #f)))
+        (let ((t-wait (current-time-ms)))
+          (kb-http-search-acquire!)
+          (metrics:observe! "kb_http_search_wait_ms" (- (current-time-ms) t-wait))
+          (let ((r (try (cons #t (thunk))
+                        (catch (e) (cons #f e)))))
+            (kb-http-search-release!)
+            (if (car r) (cdr r) (raise (cdr r))))))))
+
+(define (kb:http-search-gated thunk)
+  (kb-http-search-gated thunk))
 
 (define (kb:http-bind! pool)
   (set! *kb-pool* pool))

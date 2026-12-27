@@ -1,0 +1,123 @@
+; #101 单元回归：HTTP 检索自适应闸门、限速不持锁、suggestions 快路径、唤醒打点与 pipeline 长跑淘汰。
+(require "std/string" all:)
+(require "lib/metrics")
+(require "lib/kb/http")
+(require "lib/pipeline")
+(require "lib/http/server")
+
+; --- 1. HTTP KB 检索自适应闸门：auto 模式下无核心压力并发=3，有核心压力收紧=1 ---
+(kb:http-search-configure! 'auto 1 3 0 2)
+(let ((st0 (kb:http-search-stats)))
+  (display "auto-idle-limit ") (display (hash-ref st0 "limit")) (newline))
+(kb:core-enter!)
+(display "auto-core1-limit ") (display (kb:http-search-limit)) (newline)
+(kb:core-enter!)
+(display "auto-core2-limit ") (display (kb:http-search-limit)) (newline)
+(kb:core-leave!)
+(display "auto-core1-again ") (display (kb:http-search-limit)) (newline)
+(kb:core-leave!)
+(display "auto-core0-again ") (display (kb:http-search-limit)) (newline)
+
+; 并发验证：auto 模式下 3 路并发检索实际峰值并发达到 3
+(let ((cur (atomic:counter 0))
+      (peak (atomic:counter 0))
+      (done (channel:create 4)))
+  (let loop ((i 0))
+    (when (< i 3)
+      (fiber:spawn
+        (lambda ()
+          (kb:http-search-gated
+            (lambda ()
+              (let ((n (atomic:add! cur 1)))
+                (when (> n (atomic:counter-value peak))
+                  (atomic:add! peak (- n (atomic:counter-value peak))))
+                (fiber:sleep 25)
+                (atomic:add! cur -1))))
+          (channel:send done 'ok)))
+      (loop (+ i 1))))
+  (channel:recv done)
+  (channel:recv done)
+  (channel:recv done)
+  (display "auto-peak-3 ") (display (atomic:counter-value peak)) (newline))
+
+; 限速不持锁验证：rate=20 (50ms 间隔) + fixed=1，在等待限速 sleep 期间 inflight 不应被占住
+(kb:http-search-configure! 'fixed 1 1 20 2)
+(let ((rate-before (metrics:value "kb_http_search_rate_wait_ms_count"))
+      (done (channel:create 2)))
+  (kb:http-search-gated (lambda () 'first))
+  (fiber:spawn
+    (lambda ()
+      (kb:http-search-gated (lambda () 'second))
+      (channel:send done 'ok)))
+  (fiber:sleep 5)
+  ; 此时第二个请求正在 rate-wait sleep，尚未获取并发槽位，inflight 应为 0
+  (display "rate-wait-no-slot ") (display (hash-ref (kb:http-search-stats) "inflight")) (newline)
+  (channel:recv done)
+  (display "rate-wait-observed ")
+  (display (if (> (metrics:value "kb_http_search_rate_wait_ms_count") rate-before) 1 0))
+  (newline))
+
+; fixed=0 关闭闸门
+(kb:http-search-configure! 'fixed 0 0 0 2)
+(display "fixed0-ok ") (display (kb:http-search-gated (lambda () 'direct))) (newline)
+(kb:http-search-configure! 'auto 1 3 200 2)
+
+; --- 2. suggestions-visible? 零解析快路径 & smaps/alloc 统计 ---
+(display "sug-empty-fast ") (display (if (suggestions-visible? "{\"suggestions\":[]}") 1 0)) (newline)
+(display "sug-empty-space ") (display (if (suggestions-visible? "{\"suggestions\": []}") 1 0)) (newline)
+(display "sug-nonempty ") (display (if (suggestions-visible? "{\"suggestions\":[{\"id\":1}]}") 1 0)) (newline)
+(display "sug-invalid ") (display (if (suggestions-visible? "not-json") 1 0)) (newline)
+(let ((sm (proc-smaps-rollup))
+      (al (proc-alloc-stats)))
+  (display "smaps-ok ") (display (if (and (hash? sm) (>= (hash-ref sm "rss_kb" -1) 0)) 1 0)) (newline)
+  (display "alloc-ok ") (display (if (and (hash? al) (>= (hash-ref al "shared_heap_bytes" -1) 0)) 1 0)) (newline))
+
+; --- 3. 唤醒链路时间戳打点 (notify -> wake) ---
+(set! *pipeline-on* #t)
+(set! *kb-map-lock* (channel:create 1))
+(channel:send *kb-map-lock* 'ok)
+(let ((wake-before (metrics:value "pipeline_notify_to_wake_ms_count"))
+      (seq0 (pipeline:suggest-seq "call-wake"))
+      (res-ch (channel:create 1)))
+  (fiber:spawn
+    (lambda ()
+      (let ((w (pipeline:wait-suggest-change! "call-wake" seq0 500)))
+        (channel:send res-ch w))))
+  (fiber:sleep 10)
+  (pipeline:notify-suggest! "call-wake" 2)
+  (let ((w (channel:recv res-ch)))
+    (display "wake-result ") (display w) (newline)
+    (display "wake-metric-inc ")
+    (display (if (> (metrics:value "pipeline_notify_to_wake_ms_count") wake-before) 1 0))
+    (newline)))
+
+; --- 4. pipeline:forget-call! 与 TTL/容量上限淘汰 ---
+(pipeline:configure-retention! 600000 4096)
+(let ((v1 (pipeline:version! "call-forget")))
+  (pipeline:notify-suggest! "call-forget" v1)
+  (display "forget-before-cur ") (display (if (pipeline:current? "call-forget" v1) 1 0)) (newline)
+  (display "forget-before-seq ") (display (if (> (pipeline:suggest-seq "call-forget") 0) 1 0)) (newline)
+  (pipeline:forget-call! "call-forget")
+  (display "forget-after-cur ") (display (if (pipeline:current? "call-forget" v1) 1 0)) (newline)
+  (display "forget-after-seq ") (display (pipeline:suggest-seq "call-forget")) (newline))
+
+; 容量上限淘汰：不调 /end 写入 12 个 call，cap=5 时 tracked_calls <= 5
+(pipeline:forget-call! "call-wake")
+(pipeline:configure-retention! 600000 5)
+(let ((ev-before (metrics:value "pipeline_calls_evicted_total")))
+  (let loop ((i 0))
+    (when (< i 12)
+      (let ((cid (string-append "call-cap-" (number->string i))))
+        (pipeline:version! cid)
+        (pipeline:notify-suggest! cid 2))
+      (loop (+ i 1))))
+  (display "cap-bounded ") (display (if (<= (pipeline:tracked-calls-count) 5) 1 0)) (newline)
+  (display "cap-evicted ") (display (if (> (metrics:value "pipeline_calls_evicted_total") ev-before) 1 0)) (newline))
+
+; TTL 过期淘汰：推进 sweep 时间超过 TTL 后全部回收
+(pipeline:configure-retention! 50 100)
+(let ((swept (pipeline:sweep-stale-calls! (+ (as-int (current-time-ms)) 200))))
+  (display "ttl-swept-pos ") (display (if (> swept 0) 1 0)) (newline)
+  (display "ttl-tracked-zero ") (display (pipeline:tracked-calls-count)) (newline))
+(set! *pipeline-on* #f)
+(display "perf101 ok") (newline)

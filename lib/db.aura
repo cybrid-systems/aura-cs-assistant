@@ -432,7 +432,7 @@
           (cons 'prewarm (not (string=? (env-str "CS_PG_POOL_PREWARM" "1") "0")))
           (cons 'wait-ms (env-num "CS_PG_POOL_WAIT_MS" 30000))
           (cons 'health-check 'lazy)
-          (cons 'health-check-ms 5000))))
+          (cons 'health-check-ms (env-num "CS_PG_POOL_HEALTH_CHECK_MS" 5000)))))
 
 ; Isolated pool for background work (ticket refresh) when CS_TICKET_BACKGROUND=1.
 (define (db:open-aux size opts)
@@ -517,27 +517,45 @@
 ; connections (status "I"), dropping transaction/failed ones on release, so
 ; per-request leases need no extra ROLLBACK probe.
 (define (db:with-tenant-fixed pool tenant proc)
-  (let ((t-wait (current-time-ms)))
-    (pg-with-connection pool
-      (lambda (c)
-        (metrics:observe! "db_conn_wait_ms" (- (current-time-ms) t-wait))
-        (let ((t-txn (current-time-ms)))
-          ; Issue #26: BEGIN + SET LOCAL in one simple-query round trip.
-          (let ((v (pg-transaction-context c tenant #f (lambda () (proc c)))))
-            (metrics:observe! "db_txn_ms" (- (current-time-ms) t-txn))
-            v))))))
+  (let ((t-wait (current-time-ms))
+        (t-exec-end 0))
+    (let ((res
+            (pg-with-connection pool
+              (lambda (c)
+                (let ((t-acq (current-time-ms)))
+                  (metrics:observe! "db_conn_wait_ms" (- t-acq t-wait))
+                  (seg-observe! "db_acquire_ms" (- t-acq t-wait))
+                  (let ((t-txn (current-time-ms)))
+                    ; Issue #26: BEGIN + SET LOCAL in one simple-query round trip.
+                    (let ((v (pg-transaction-context c tenant #f (lambda () (proc c)))))
+                      (let ((t-end (current-time-ms)))
+                        (metrics:observe! "db_txn_ms" (- t-end t-txn))
+                        (set! t-exec-end (seg-now)))
+                      v)))))))
+      (when (> t-exec-end 0)
+        (seg-observe! "db_release_ms" (- (seg-now) t-exec-end)))
+      res)))
 
 ; Issue #85: single-statement RLS-safe query path. The statement itself sets
 ; tenant-local config in a MATERIALIZED CTE; no BEGIN/COMMIT round trips.
 (define (db:with-tenant-autocommit pool tenant proc)
-  (let ((t-wait (current-time-ms)))
-    (pg-with-connection pool
-      (lambda (c)
-        (metrics:observe! "db_conn_wait_ms" (- (current-time-ms) t-wait))
-        (let* ((t-exec (seg-now))
-               (v (proc c)))
-          (seg-observe! "db_exec_ms" (- (seg-now) t-exec))
-          v)))))
+  (let ((t-wait (current-time-ms))
+        (t-exec-end 0))
+    (let ((res
+            (pg-with-connection pool
+              (lambda (c)
+                (let ((t-acq (current-time-ms)))
+                  (metrics:observe! "db_conn_wait_ms" (- t-acq t-wait))
+                  (seg-observe! "db_acquire_ms" (- t-acq t-wait))
+                  (let* ((t-exec (seg-now))
+                         (v (proc c))
+                         (t-done (seg-now)))
+                    (seg-observe! "db_exec_ms" (- t-done t-exec))
+                    (set! t-exec-end t-done)
+                    v))))))
+      (when (> t-exec-end 0)
+        (seg-observe! "db_release_ms" (- (seg-now) t-exec-end)))
+      res)))
 
 ; Admin work that must not depend on the process-global *ctx-admin* flag:
 ; every statement sets app.admin explicitly inside its own transaction.

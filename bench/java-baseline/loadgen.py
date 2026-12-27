@@ -224,13 +224,39 @@ def metric(data: bytes, name: str) -> int:
     return 0
 
 
+def read_smaps_rollup(pid: int) -> dict[str, int]:
+    out = {"rss_kb": 0, "pss_kb": 0, "anonymous_kb": 0, "private_dirty_kb": 0}
+    try:
+        with open(f"/proc/{pid}/smaps_rollup") as fh:
+            for line in fh:
+                if line.startswith("Rss:"):
+                    out["rss_kb"] = int(line.split()[1])
+                elif line.startswith("Pss:"):
+                    out["pss_kb"] = int(line.split()[1])
+                elif line.startswith("Anonymous:"):
+                    out["anonymous_kb"] = int(line.split()[1])
+                elif line.startswith("Private_Dirty:"):
+                    out["private_dirty_kb"] = int(line.split()[1])
+    except Exception:
+        pass
+    return out
+
+
 class Sample:
     def __init__(self, pids: list[int], stop: threading.Event):
         self.pids = pids
         self.stop = stop
         self.rss_peak = 0
         self.threads_peak = 0
-        self.per = {str(p): {"rss_peak_kb": 0, "threads_peak": 0} for p in pids}
+        self.smaps_peak = {"rss_kb": 0, "pss_kb": 0, "anonymous_kb": 0, "private_dirty_kb": 0}
+        self.per = {
+            str(p): {
+                "rss_peak_kb": 0,
+                "threads_peak": 0,
+                "smaps_peak": {"rss_kb": 0, "pss_kb": 0, "anonymous_kb": 0, "private_dirty_kb": 0},
+            }
+            for p in pids
+        }
         self.t = threading.Thread(target=self.run, daemon=True)
 
     def start(self):
@@ -239,6 +265,7 @@ class Sample:
     def sample_once(self):
         total_rss = 0
         total_threads = 0
+        total_smaps = {"rss_kb": 0, "pss_kb": 0, "anonymous_kb": 0, "private_dirty_kb": 0}
         for pid in self.pids:
             try:
                 with open(f"/proc/{pid}/statm") as fh:
@@ -248,6 +275,11 @@ class Sample:
                     self.per[str(pid)]["rss_peak_kb"], rss)
             except Exception:
                 pass
+            sm = read_smaps_rollup(pid)
+            for k, v in sm.items():
+                total_smaps[k] += v
+                self.per[str(pid)]["smaps_peak"][k] = max(
+                    self.per[str(pid)]["smaps_peak"][k], v)
             try:
                 threads = 0
                 with open(f"/proc/{pid}/status") as fh:
@@ -261,6 +293,8 @@ class Sample:
                 pass
         self.rss_peak = max(self.rss_peak, total_rss)
         self.threads_peak = max(self.threads_peak, total_threads)
+        for k, v in total_smaps.items():
+            self.smaps_peak[k] = max(self.smaps_peak[k], v)
 
     def run(self):
         while not self.stop.is_set():
@@ -290,6 +324,8 @@ def main() -> int:
     ap.add_argument("--open-loop-health-rate", type=float, default=10.0)
     ap.add_argument("--open-loop-concurrency", type=int, default=64)
     ap.add_argument("--open-loop-grace", type=float, default=60.0)
+    ap.add_argument("--open-loop-min-sessions", type=int, default=0,
+                    help="Extend open-loop duration so at least this many sessions are offered (avoids n=12 P95/P99 noise)")
     # Completion polling: "suggestions" hits the one-query poll endpoint;
     # "snapshot" keeps the historical full-view poll for A/B evidence.
     ap.add_argument("--completion-probe", choices=("suggestions", "snapshot"),
@@ -510,9 +546,14 @@ def main() -> int:
             threads.append(threading.Thread(target=session_worker, args=(w,), daemon=True))
         for w in range(args.search_workers):
             threads.append(threading.Thread(target=search_worker, args=(w,), daemon=True))
+    effective_duration = args.duration
+    if open_loop and args.open_loop_min_sessions > 0:
+        session_rate = args.open_loop_rate * args.open_loop_session_share
+        if session_rate > 0:
+            effective_duration = max(effective_duration, args.open_loop_min_sessions / session_rate)
     for t in threads:
         t.start()
-    time.sleep(args.duration)
+    time.sleep(effective_duration)
     # Stop HTTP load before the WS phase so the two phases are comparable.
     stop.set()
     for t in threads:
@@ -664,6 +705,7 @@ def main() -> int:
             "push_requests": k,
         },
         "rss_peak_kb": sampler.rss_peak,
+        "smaps_peak": sampler.smaps_peak,
         "threads_peak": sampler.threads_peak,
         "per_pid": sampler.per,
         "errors": errors,

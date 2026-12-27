@@ -54,27 +54,144 @@
 (define *suggest-waiters* (hash))
 (define *suggest-ready* (hash))
 (define *suggest-seq* (hash))
+; #101: Per-call retention tracking so *versions*, *suggest-ready*, *suggest-seq*,
+; and *suggest-waiters* stay bounded even if callers never invoke /end.
+(define *call-last-seen* (hash))
+(define *pipeline-call-ttl-ms* (max 0 (env-num "CS_PIPELINE_CALL_TTL_MS" 600000)))
+(define *pipeline-max-calls* (max 0 (env-num "CS_PIPELINE_MAX_CALLS" 4096)))
+(define *pipeline-sweep-ops* (atomic:counter 0))
+
+(define (pipeline:configure-retention! ttl-ms max-calls)
+  (set! *pipeline-call-ttl-ms* (max 0 ttl-ms))
+  (set! *pipeline-max-calls* (max 0 max-calls))
+  #t)
+
+(define (pipeline:tracked-calls-count)
+  (kb-map-locked (lambda () (hash-length *call-last-seen*))))
+
+(define (pipeline:remove-version! call)
+  (channel:recv *versions-lock*)
+  (hash-remove! *versions* call)
+  (channel:send *versions-lock* 'versions)
+  #t)
+
+(define (pipeline:evict-call-kb-locked! call)
+  (hash-remove! *kb-latest* call)
+  (hash-remove! *kb-processed* call)
+  (hash-remove! *kb-inflight* call)
+  (hash-remove! *kb-queued* call)
+  (hash-remove! *suggest-ready* call)
+  (hash-remove! *suggest-seq* call)
+  (hash-remove! *call-last-seen* call)
+  (let ((ws (hash-ref *suggest-waiters* call (list))))
+    (hash-remove! *suggest-waiters* call)
+    (metrics:set! "pipeline_tracked_calls" (hash-length *call-last-seen*))
+    ws))
+
+(define (pipeline:sweep-stale-calls! now)
+  (let* ((ttl *pipeline-call-ttl-ms*)
+         (cap *pipeline-max-calls*)
+         (res (kb-map-locked
+                (lambda ()
+                  (let* ((ks (hash-keys *call-last-seen*))
+                         (expired
+                           (if (<= ttl 0)
+                               (list)
+                               (let loop ((xs ks) (acc (list)))
+                                 (if (null? xs)
+                                     acc
+                                     (let* ((c (car xs))
+                                            (ts (hash-ref *call-last-seen* c 0)))
+                                       (if (and (not (hash-ref *kb-inflight* c #f))
+                                                (> (- now ts) ttl))
+                                           (loop (cdr xs) (cons c acc))
+                                           (loop (cdr xs) acc)))))))
+                         (waiters (list))
+                         (evicted (list)))
+                    (for-each
+                      (lambda (c)
+                        (set! waiters (append waiters (pipeline:evict-call-kb-locked! c)))
+                        (set! evicted (cons c evicted)))
+                      expired)
+                    (when (and (> cap 0) (> (hash-length *call-last-seen*) cap))
+                      (let* ((rem-ks (hash-keys *call-last-seen*))
+                             (pairs (let loop ((xs rem-ks) (acc (list)))
+                                      (if (null? xs)
+                                          acc
+                                          (let ((c (car xs)))
+                                            (if (hash-ref *kb-inflight* c #f)
+                                                (loop (cdr xs) acc)
+                                                (loop (cdr xs)
+                                                      (cons (cons c (hash-ref *call-last-seen* c 0))
+                                                            acc)))))))
+                             (sorted (sort pairs (lambda (a b) (< (cdr a) (cdr b)))))
+                             (target (max 1 (quotient (* cap 3) 4)))
+                             (need (- (hash-length *call-last-seen*) target)))
+                        (let loop ((xs sorted) (k need))
+                          (when (and (pair? xs) (> k 0))
+                            (let ((c (caar xs)))
+                              (set! waiters (append waiters (pipeline:evict-call-kb-locked! c)))
+                              (set! evicted (cons c evicted))
+                              (loop (cdr xs) (- k 1)))))))
+                    (metrics:set! "pipeline_tracked_calls" (hash-length *call-last-seen*))
+                    (cons evicted waiters)))))
+         (evicted (car res))
+         (waiters (cdr res)))
+    (when (pair? evicted)
+      (channel:recv *versions-lock*)
+      (for-each (lambda (c) (hash-remove! *versions* c)) evicted)
+      (channel:send *versions-lock* 'versions)
+      (when *ticket-map-lock*
+        (ticket-map-locked
+          (lambda ()
+            (for-each (lambda (c)
+                        (hash-remove! *ticket-latest* c)
+                        (hash-remove! *ticket-queued* c))
+                      evicted))))
+      (metrics:inc! "pipeline_calls_evicted_total" (length evicted)))
+    (for-each (lambda (ch) (try (channel:send ch -1) (catch (e) #f))) waiters)
+    (length evicted)))
+
+(define (pipeline:touch-call! call now)
+  (let ((need-sweep?
+          (kb-map-locked
+            (lambda ()
+              (hash-set! *call-last-seen* call now)
+              (let ((n (hash-length *call-last-seen*)))
+                (metrics:set! "pipeline_tracked_calls" n)
+                (or (and (> *pipeline-max-calls* 0) (> n *pipeline-max-calls*))
+                    (and (> *pipeline-call-ttl-ms* 0) (= (modulo (atomic:add! *pipeline-sweep-ops* 1) 256) 0))))))))
+    (if need-sweep?
+        (pipeline:sweep-stale-calls! now)
+        0)))
+
 (define (pipeline:suggest-wait-ms)
   (max 0 (env-num "CS_SUGGEST_WAIT_MS" 0)))
 (define (suggest-remove-waiter! call ch)
   (kb-map-locked
     (lambda ()
-      (hash-set! *suggest-waiters* call
-                 (let loop ((xs (hash-ref *suggest-waiters* call (list))) (acc (list)))
-                   (cond ((null? xs) (reverse acc))
-                         ((and (number? (car xs)) (= (car xs) ch)) (loop (cdr xs) acc))
-                         (else (loop (cdr xs) (cons (car xs) acc))))))
+      (let ((next (let loop ((xs (hash-ref *suggest-waiters* call (list))) (acc (list)))
+                    (cond ((null? xs) (reverse acc))
+                          ((and (number? (car xs)) (= (car xs) ch)) (loop (cdr xs) acc))
+                          (else (loop (cdr xs) (cons (car xs) acc)))))))
+        (if (null? next)
+            (hash-remove! *suggest-waiters* call)
+            (hash-set! *suggest-waiters* call next)))
       #t)))
 (define (pipeline:notify-suggest! call version)
   (when *pipeline-on*
-    (let ((ws (kb-map-locked
-                (lambda ()
-                  (hash-set! *suggest-ready* call version)
-                  (hash-set! *suggest-seq* call (+ 1 (hash-ref *suggest-seq* call 0)))
-                  (let ((l (hash-ref *suggest-waiters* call (list))))
-                    (hash-remove! *suggest-waiters* call)
-                    l)))))
-      (for-each (lambda (ch) (try (channel:send ch version) (catch (e) #f))) ws))))
+    (let* ((now (as-int (current-time-ms)))
+           (payload (cons version now))
+           (ws (kb-map-locked
+                 (lambda ()
+                   (hash-set! *suggest-ready* call version)
+                   (hash-set! *suggest-seq* call (+ 1 (hash-ref *suggest-seq* call 0)))
+                   (hash-set! *call-last-seen* call now)
+                   (metrics:set! "pipeline_tracked_calls" (hash-length *call-last-seen*))
+                   (let ((l (hash-ref *suggest-waiters* call (list))))
+                     (hash-remove! *suggest-waiters* call)
+                     l)))))
+      (for-each (lambda (ch) (try (channel:send ch payload) (catch (e) #f))) ws))))
 (define (pipeline:suggest-seq call)
   (kb-map-locked (lambda () (hash-ref *suggest-seq* call 0))))
 ; Long-poll helper for GET /suggestions?wait_ms=: wake on the next suggestion
@@ -101,12 +218,16 @@
        (if (eq? state 'changed)
            'changed
            (let ((got (try (channel:recv ch timeout-ms) (catch (e) 'timeout))))
-             (if (number? got)
-                 'changed
-                 (begin
-                   (suggest-remove-waiter! call ch)
-                   (let ((cur (try (pipeline:suggest-seq call) (catch (e) 0))))
-                     (if (not (= cur seq0)) 'changed 'timeout))))))))))
+             (cond
+               ((pair? got)
+                (metrics:observe! "pipeline_notify_to_wake_ms"
+                                  (max 0 (- (as-int (current-time-ms)) (cdr got))))
+                'changed)
+               ((number? got) 'changed)
+               (else
+                (suggest-remove-waiter! call ch)
+                (let ((cur (try (pipeline:suggest-seq call) (catch (e) 0))))
+                  (if (not (= cur seq0)) 'changed 'timeout))))))))))
 (define (pipeline:cancel-suggest-waiters! call)
   (when *pipeline-on*
     (let ((ws (kb-map-locked
@@ -130,9 +251,13 @@
         (if ready
             #t
             (let ((got (try (channel:recv ch timeout-ms) (catch (e) 'timeout))))
-              (if (number? got)
-                  #t
-                  (begin (suggest-remove-waiter! call ch) #f)))))))
+              (cond
+                ((pair? got)
+                 (metrics:observe! "pipeline_notify_to_wake_ms"
+                                   (max 0 (- (as-int (current-time-ms)) (cdr got))))
+                 #t)
+                ((number? got) #t)
+                (else (suggest-remove-waiter! call ch) #f)))))))
 
 (define (kb-map-locked thunk)
   (if (not *kb-map-lock*)
@@ -205,6 +330,7 @@
     (hash-set! *versions* call v)
     (channel:send *versions-lock* 'versions)
     (pipeline:cancel-suggest-waiters! call)
+    (pipeline:touch-call! call (as-int (current-time-ms)))
     v))
 
 (define (pipeline:current? call version)
@@ -256,13 +382,17 @@
                      (catch (e) #f))
                 (loop)))))))
 
-(define (pipeline:enqueue-kb! pool tenant call seg text version rules-ms . tag)
-  (let* ((tagv (if (pair? tag)
-                   (let ((v (car tag))) (if (string? v) v ""))
+(define (pipeline:enqueue-kb! pool tenant call seg text version rules-ms . rest)
+  (let* ((now (as-int (current-time-ms)))
+         (tagv (if (pair? rest)
+                   (let ((v (car rest))) (if (string? v) v ""))
                    ""))
+         (seg-t0 (if (and (pair? rest) (pair? (cdr rest)) (number? (cadr rest)))
+                     (as-int (cadr rest))
+                     now))
          (item (hash "tenant" tenant "call" call "seg" seg "text" text
                      "version" version "rules_ms" rules-ms "tag" tagv
-                     "enq" (as-int (current-time-ms))))
+                     "enq" now "seg_t0" seg-t0))
          (enqueue? (kb-map-locked
                      (lambda ()
                        (hash-set! *kb-latest* call item)
@@ -404,6 +534,7 @@
          (seg (hash-ref item "seg")) (text (hash-ref item "text"))
          (version (hash-ref item "version")) (rules-ms (hash-ref item "rules_ms"))
          (tag (hash-ref item "tag" "")) (enq (hash-ref item "enq" 0))
+         (seg-t0 (hash-ref item "seg_t0" enq))
          (t0 (current-time-ms)))
     (if (> enq 0)
         (metrics:observe! "pipeline_kb_wait_ms" (- t0 enq))
@@ -431,7 +562,7 @@
                   ; 没有 Key 时 llm:suggest-data! 会写本地模板兜底，
                   ; 慢路径仍要进入队列，坐席端才能看到降级建议。
                   (pipeline:enqueue-llm! *pipeline-pool* tenant call seg text version
-                                         (if (pair? hits) hits (list)) rules-ms kb-ms tag)
+                                         (if (pair? hits) hits (list)) rules-ms kb-ms tag seg-t0)
                   ; 命中落库交给独立队列 + 重试 worker，不阻塞 LLM 入队。
                   (pipeline:enqueue-kb-write! *pipeline-pool* tenant call seg text
                                               (if (list? hits) hits (list))
@@ -521,15 +652,18 @@
                                     (pipeline:stage "kb" seg 0 rules-ms kb-ms 0)))))
                 (loop)))))))
 
-(define (pipeline:enqueue-llm! pool tenant call seg text version chunks rules-ms kb-ms . tag)
-  (pipeline:enqueue! *llm-ch* *llm-depth*
-                     (env-num "CS_PIPELINE_LLM_QUEUE" 1024)
-                     (list tenant call seg text version chunks rules-ms kb-ms
-                           (if (pair? tag)
-                               (let ((v (car tag))) (if (string? v) v ""))
-                               "")
-                           (as-int (current-time-ms)))
-                     "llm_queue_dropped_total"))
+(define (pipeline:enqueue-llm! pool tenant call seg text version chunks rules-ms kb-ms . rest)
+  (let* ((now (as-int (current-time-ms)))
+         (tagv (if (pair? rest)
+                   (let ((v (car rest))) (if (string? v) v ""))
+                   ""))
+         (seg-t0 (if (and (pair? rest) (pair? (cdr rest)) (number? (cadr rest)))
+                     (as-int (cadr rest))
+                     0)))
+    (pipeline:enqueue! *llm-ch* *llm-depth*
+                       (env-num "CS_PIPELINE_LLM_QUEUE" 1024)
+                       (list tenant call seg text version chunks rules-ms kb-ms tagv now seg-t0)
+                       "llm_queue_dropped_total")))
 
 (define (pipeline:llm-worker)
   (trace-fiber-role! "llm")
@@ -550,6 +684,8 @@
                        (tag (if (>= (length task) 9) (list-ref task 8) ""))
                        (enq (if (and (>= (length task) 10) (number? (list-ref task 9)))
                                 (list-ref task 9) 0))
+                       (seg-t0 (if (and (>= (length task) 11) (number? (list-ref task 10)))
+                                   (list-ref task 10) 0))
                        (t0 (current-time-ms)))
                   (if (> enq 0)
                       (metrics:observe! "pipeline_llm_wait_ms" (- t0 enq))
@@ -568,8 +704,11 @@
                               (begin (metrics:inc! "llm_stale_dropped_total")
                                      (pipeline:note! tag "llm-stale" seg 0)
                                      #f)
-                              (let ((llm-ms (- (current-time-ms) t0)))
+                              (let* ((t-done (current-time-ms))
+                                     (llm-ms (- t-done t0)))
                                 (metrics:observe! "pipeline_llm_ms" llm-ms)
+                                (when (> seg-t0 0)
+                                  (metrics:observe! "pipeline_e2e_suggest_ms" (max 0 (- t-done seg-t0))))
                                 (pipeline:note! tag "llm" seg llm-ms)
                                 ; Wake long-poll suggestion waiters before the WS
                                 ; fanout construction: the suggestion is already
@@ -628,15 +767,10 @@
             (loop))))))
 
 (define (pipeline:forget-call! call)
-  (if *kb-map-lock*
-      (kb-map-locked
-        (lambda ()
-          (hash-remove! *kb-latest* call)
-          (hash-remove! *kb-processed* call)
-          (hash-remove! *kb-inflight* call)
-          (hash-remove! *kb-queued* call)
-          #t))
-      #f)
+  (pipeline:remove-version! call)
+  (let ((ws (kb-map-locked
+              (lambda () (pipeline:evict-call-kb-locked! call)))))
+    (for-each (lambda (ch) (try (channel:send ch -1) (catch (e) #f))) ws))
   (if *ticket-map-lock*
       (ticket-map-locked
         (lambda ()
@@ -657,6 +791,11 @@
   (set! *suggest-waiters* (hash))
   (set! *suggest-ready* (hash))
   (set! *suggest-seq* (hash))
+  (set! *call-last-seen* (hash))
+  (channel:recv *versions-lock*)
+  (set! *versions* (hash))
+  (channel:send *versions-lock* 'versions)
+  (metrics:set! "pipeline_tracked_calls" 0)
   (set! *kb-map-lock* (channel:create 1))
   (channel:send *kb-map-lock* 'ok)
   (set! *kb-ch* (channel:create (as-int (env-num "CS_PIPELINE_KB_QUEUE" 1024))))

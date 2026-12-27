@@ -81,7 +81,20 @@
         "db_pool_opens_total" "db_pool_probes_total" "db_pool_wait_count"
         "db_pool_wait_total_ms" "db_pool_wait_max_ms" "db_pool_queue_length"
         "db_pool_acquires_total" "db_pool_timeouts_total" "db_pool_active"
-        "db_pool_idle" "db_pool_size" "db_pool_min_size"))
+        "db_pool_idle" "db_pool_size" "db_pool_min_size"
+        ; #101: HTTP KB 检索自适应隔离、PG 细粒度分段、管线端到端尾部与长跑状态表治理。
+        "kb_http_search_inflight"
+        "kb_http_search_wait_ms_count" "kb_http_search_wait_ms_sum"
+        "kb_http_search_rate_wait_ms_count" "kb_http_search_rate_wait_ms_sum"
+        "kb_http_search_throttled_total"
+        "db_acquire_ms_count" "db_acquire_ms_sum"
+        "db_release_ms_count" "db_release_ms_sum"
+        "suggestions_cache_ms_count" "suggestions_cache_ms_sum"
+        "suggestions_db_ms_count" "suggestions_db_ms_sum"
+        "suggestions_total_ms_count" "suggestions_total_ms_sum"
+        "pipeline_notify_to_wake_ms_count" "pipeline_notify_to_wake_ms_sum"
+        "pipeline_e2e_suggest_ms_count" "pipeline_e2e_suggest_ms_sum"
+        "pipeline_tracked_calls" "pipeline_calls_evicted_total"))
 
 (define *cells*
   (let loop ((ns metric-names) (h (hash)))

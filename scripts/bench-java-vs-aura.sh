@@ -33,6 +33,7 @@ OPEN_LOOP_RATE="${BENCH_OPEN_LOOP_RATE:-8}"
 OPEN_LOOP_SESSION_SHARE="${BENCH_OPEN_LOOP_SESSION_SHARE:-0.12}"
 OPEN_LOOP_HEALTH_RATE="${BENCH_OPEN_LOOP_HEALTH_RATE:-10}"
 OPEN_LOOP_CONCURRENCY="${BENCH_OPEN_LOOP_CONCURRENCY:-64}"
+OPEN_LOOP_MIN_SESSIONS="${BENCH_OPEN_LOOP_MIN_SESSIONS:-0}"
 BENCH_OUT="${BENCH_OUT_DIR:-$ROOT/bench/java-baseline/out}"
 mkdir -p "$BENCH_OUT"
 rm -f "$BENCH_OUT"/java-r*.json "$BENCH_OUT"/aura-r*.json "$BENCH_OUT"/cold.jsonl "$BENCH_OUT"/rules.jsonl "$BENCH_OUT"/summary.json "$BENCH_OUT"/summary.md
@@ -43,7 +44,8 @@ if [ "$OPEN_LOOP" = "1" ]; then
   LOADGEN_MODE=(--open-loop-rate "$OPEN_LOOP_RATE"
                 --open-loop-session-share "$OPEN_LOOP_SESSION_SHARE"
                 --open-loop-health-rate "$OPEN_LOOP_HEALTH_RATE"
-                --open-loop-concurrency "$OPEN_LOOP_CONCURRENCY")
+                --open-loop-concurrency "$OPEN_LOOP_CONCURRENCY"
+                --open-loop-min-sessions "$OPEN_LOOP_MIN_SESSIONS")
 fi
 
 PGHOST="${PGHOST:-127.0.0.1}"
@@ -137,10 +139,14 @@ start_aura() {
   ensure_pg_native
   local port="$1" reset="$2"
   GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.stack_cache_size=0}" \
-  AURA_MALLOC_ARENA_MAX="${AURA_MALLOC_ARENA_MAX:-16}" \
+  AURA_MALLOC_ARENA_MAX="${AURA_MALLOC_ARENA_MAX:-4}" \
   AURA_GC_SLICE_US="${AURA_GC_SLICE_US:-2000}" \
   AURA_GC_PACE="${AURA_GC_PACE:-cpu=2}" \
-  CS_HTTP_SEARCH_WORKERS="${CS_HTTP_SEARCH_WORKERS:-1}" \
+  CS_SEG_TIMING="${CS_SEG_TIMING:-0}" \
+  CS_HTTP_SEARCH_WORKERS="${CS_HTTP_SEARCH_WORKERS:-auto}" \
+  CS_HTTP_SEARCH_MIN_WORKERS="${CS_HTTP_SEARCH_MIN_WORKERS:-1}" \
+  CS_HTTP_SEARCH_MAX_WORKERS="${CS_HTTP_SEARCH_MAX_WORKERS:-3}" \
+  CS_HTTP_SEARCH_PRESSURE_THRESHOLD="${CS_HTTP_SEARCH_PRESSURE_THRESHOLD:-2}" \
   CS_HTTP_SEARCH_RATE="${CS_HTTP_SEARCH_RATE:-200}" \
   AURA_PATH="$ROOT/vendor" AURA_PKG_PROJECT="$ROOT" \
   CS_HTTP_HOST=127.0.0.1 CS_HTTP_PORT="$port" CS_RESET="$reset" CS_METRICS_PORT=0 \
