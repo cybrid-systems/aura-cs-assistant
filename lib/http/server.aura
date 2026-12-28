@@ -53,16 +53,20 @@
   #t)
 
 (define *auth-header-cache* (hash))
+(define *auth-header-cache-cap* 1024)
 
 (define (auth-header-entry raw)
   (if (not (string? raw))
       #f
       (let ((hit (hash-ref *auth-header-cache* raw 'none)))
         (cond
-          ((not (eq? hit 'none)) (if (eq? hit 'miss) #f hit))
+          ((not (eq? hit 'none)) hit)
           (else
            (let ((entry (token-entry (bearer-token raw))))
-             (hash-set! *auth-header-cache* raw (if entry entry 'miss))
+             (when entry
+               (when (>= (hash-length *auth-header-cache*) *auth-header-cache-cap*)
+                 (set! *auth-header-cache* (hash)))
+               (hash-set! *auth-header-cache* raw entry))
              entry))))))
 
 (define (make-auth tokens)
@@ -278,10 +282,11 @@
                   (json-out 400 (hash "error" "缺少 ended_at_ms"))
                   (let ((row (intake:end *pool* (hash-ref req "tenant") call ended)))
                     (if row
-                        (begin
+                        (let ((tenant (hash-ref req "tenant")))
                           (pipeline:forget-call! call)
-                          (live:push-async! *pool* (hash-ref req "tenant") call
+                          (live:push-async! *pool* tenant call
                                             #f (hash "state" "closed" "ended_at_ms" ended))
+                          (live:forget-call! tenant call)
                           (json-out 200 row))
                         (json-out 404 (hash "error" "没有这通通话"))))))))))
 
@@ -634,13 +639,36 @@
     out))
 
 (define (proc-alloc-stats)
-  (let ((h (try (stats:get "query:alloc-stats") (catch (e) #f))))
+  (let ((h (try (stats:get "query:alloc-stats") (catch (e) #f)))
+        (g (try (stats:get "query:gc-region-stats") (catch (e) #f)))
+        (p (try (stats:get "query:gc-pause-stats") (catch (e) #f))))
     (if (hash? h)
-        (hash "shared_heap_bytes" (hash-ref h "shared-heap-bytes" 0)
-              "total_alloc_bytes" (hash-ref h "total-alloc-bytes" 0)
-              "fiber_arena_bytes" (hash-ref h "fiber-arena-bytes" 0)
-              "arena_promotions" (hash-ref h "arena-promotions" 0)
-              "promotion_rate_pct" (hash-ref h "promotion-rate-pct" 0))
+        (let ((arena-tot (hash-ref h "fiber-arena-alloc-bytes-total"
+                                   (hash-ref h "fiber-arena-bytes" 0)))
+              (reg-comm (hash-ref h "region-committed-bytes"
+                                  (if (hash? g) (hash-ref g "committed-bytes" 0) 0)))
+              (reg-live (hash-ref h "region-live-bytes"
+                                  (if (hash? g) (hash-ref g "live-bytes" 0) 0)))
+              (reg-sb (hash-ref h "region-superblocks"
+                                (if (hash? g) (hash-ref g "superblocks" 0) 0)))
+              (reg-ret (hash-ref h "region-returned-bytes"
+                                 (if (hash? g) (hash-ref g "returned-bytes" 0) 0)))
+              (gc-full (hash-ref h "gc-cycles-full"
+                                 (if (hash? p) (hash-ref p "gc-cycles-full" 0) 0)))
+              (gc-inc (hash-ref h "gc-incremental-cycles"
+                                (if (hash? p) (hash-ref p "gc-incremental-cycles" 0) 0))))
+          (hash "shared_heap_bytes" (hash-ref h "shared-heap-bytes" 0)
+                "total_alloc_bytes" (hash-ref h "total-alloc-bytes" 0)
+                "fiber_arena_bytes" arena-tot
+                "fiber_arena_alloc_bytes_total" arena-tot
+                "region_committed_bytes" reg-comm
+                "region_live_bytes" reg-live
+                "region_superblocks" reg-sb
+                "region_returned_bytes" reg-ret
+                "gc_cycles_full" gc-full
+                "gc_incremental_cycles" gc-inc
+                "arena_promotions" (hash-ref h "arena-promotions" 0)
+                "promotion_rate_pct" (hash-ref h "promotion-rate-pct" 0)))
         (hash))))
 
 (define (h-pipeline-stats req)

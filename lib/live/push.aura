@@ -348,6 +348,10 @@
   (let* ((parts (live:arg-parts args))
          (st (car parts))
          (delta (cadr parts)))
-    (try (fiber:spawn (lambda () (live:push! pool tenant call st delta)))
+    (try (fiber:spawn
+           (lambda ()
+             (live:push! pool tenant call st delta)
+             (when (and (hash? delta) (string=? (hash-ref delta "state" "") "closed"))
+               (live:forget-call! tenant call))))
          (catch (e) #f))
     #t))
