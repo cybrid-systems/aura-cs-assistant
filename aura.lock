@@ -19,13 +19,13 @@ capabilities = ["ffi", "io-read"]
 name = "aura-pg"
 version = "0.1.0"
 source = "git+https://github.com/cybrid-systems/aura-pg"
-commit = "f2e3ba9fd61c1b372dbf9cf8d354d63a837d036e"
-tree-hash = "sha256:0fe2a4660762e2ce9246edcc45cd65adae2a4eb461bc5d435413f8db1a69c7a7"
+commit = "b80e75dfa009bffa3da466267271a484ade89e7c"
+tree-hash = "sha256:33a8b6735f6cc675f9304d50222582c37228b094e54264b112b429282f1ed79a"
 capabilities = ["network"]
 
 [[package]]
 name = "pg-native"
 version = "0.1.0"
 source = "path+vendor/aura-pg/native"
-tree-hash = "sha256:46f61f1d6cdbb828c4fd07775628ae89765ae75a5cc4295e097c7498dccb751f"
+tree-hash = "sha256:ac4621723e2bf64eb6228c6c7afc9e89528150f0319bb6b80535f80fb397571e"
 capabilities = ["ffi"]
