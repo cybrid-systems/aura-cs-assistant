@@ -58,7 +58,7 @@
 ; and *suggest-waiters* stay bounded even if callers never invoke /end.
 (define *call-last-seen* (hash))
 (define *pipeline-call-ttl-ms* (max 0 (env-num "CS_PIPELINE_CALL_TTL_MS" 600000)))
-(define *pipeline-max-calls* (max 0 (env-num "CS_PIPELINE_MAX_CALLS" 4096)))
+(define *pipeline-max-calls* (max 0 (env-num "CS_PIPELINE_MAX_CALLS" 1024)))
 (define *pipeline-sweep-ops* (atomic:counter 0))
 
 (define (pipeline:configure-retention! ttl-ms max-calls)
@@ -148,6 +148,7 @@
                         (hash-remove! *ticket-latest* c)
                         (hash-remove! *ticket-queued* c))
                       evicted))))
+      (for-each (lambda (c) (live:forget-call-id! c)) evicted)
       (metrics:inc! "pipeline_calls_evicted_total" (length evicted)))
     (for-each (lambda (ch) (try (channel:send ch -1) (catch (e) #f))) waiters)
     (length evicted)))
@@ -767,6 +768,7 @@
             (loop))))))
 
 (define (pipeline:forget-call! call)
+  (live:forget-call-id! call)
   (pipeline:remove-version! call)
   (let ((ws (kb-map-locked
               (lambda () (pipeline:evict-call-kb-locked! call)))))

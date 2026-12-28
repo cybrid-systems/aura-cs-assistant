@@ -23,4 +23,8 @@ cap-bounded 1
 cap-evicted 1
 ttl-swept-pos 1
 ttl-tracked-zero 0
+live-sync-before 1
+live-sync-after 0
+live-cap-bounded 1
+live-ttl-zero 0
 perf101 ok

@@ -22,12 +22,34 @@
 ; Mutable hashes: hash-set!/hash-remove! update one table under its shard lock
 ; without COW-copying the whole map and publishing it through a global set!.
 (define *last-stages* (hash))
+(define *live-last-seen* (hash))
+(define *live-call-ttl-ms* (max 0 (env-num "CS_PIPELINE_CALL_TTL_MS" 600000)))
+(define *live-max-calls* (max 0 (env-num "CS_PIPELINE_MAX_CALLS" 1024)))
+(define *live-sweep-ops* (atomic:counter 0))
+
+(define (live:configure-retention! ttl-ms max-calls)
+  (set! *live-call-ttl-ms* (max 0 ttl-ms))
+  (set! *live-max-calls* (max 0 max-calls))
+  #t)
+
+(define (live:tracked-views-count)
+  (live:with-cache-lock! (lambda () (hash-length *live-views*))))
+
+(define (live:tracked-stages-count)
+  (live:with-cache-lock! (lambda () (hash-length *last-stages*))))
+
 (define (live:last-stage tenant call)
   (hash-ref *last-stages* (string-append tenant "|" call) #f))
+
 (define (live:set-stage! tenant call stage)
-  (if stage
-      (hash-set! *last-stages* (string-append tenant "|" call) stage)
-      #f)
+  (when stage
+    (let ((key (string-append tenant "|" call))
+          (now (as-int (current-time-ms))))
+      (live:with-cache-lock!
+        (lambda ()
+          (hash-set! *last-stages* key stage)
+          (hash-set! *live-last-seen* key now)))
+      (live:maybe-sweep! now)))
   #t)
 (define (live:has-subscribers? tenant call)
   (hub:has-subscribers? tenant call))
@@ -141,6 +163,7 @@
                        (if v
                            (let ((next (if (hash? delta) (live:apply-delta! v delta) v)))
                              (hash-set! *live-views* key next)
+                             (hash-set! *live-last-seen* key (as-int (current-time-ms)))
                              next)
                            #f))))))
     (if cached
@@ -157,16 +180,83 @@
                            next)
                         (begin
                           (hash-set! *live-views* key fresh)
+                          (hash-set! *live-last-seen* key (as-int (current-time-ms)))
                           fresh))))))))))
+(define (live:sweep-stale-calls! now)
+  (let* ((ttl *live-call-ttl-ms*)
+         (cap *live-max-calls*)
+         (evicted
+           (live:with-cache-lock!
+             (lambda ()
+               (let* ((ks (hash-keys *live-last-seen*))
+                      (expired
+                        (if (<= ttl 0)
+                            (list)
+                            (let loop ((xs ks) (acc (list)))
+                              (if (null? xs)
+                                  acc
+                                  (let* ((k (car xs))
+                                         (ts (hash-ref *live-last-seen* k 0)))
+                                    (if (> (- now ts) ttl)
+                                        (loop (cdr xs) (cons k acc))
+                                        (loop (cdr xs) acc)))))))
+                      (n-ev 0))
+                 (for-each
+                   (lambda (k)
+                     (hash-remove! *live-views* k)
+                     (hash-remove! *last-stages* k)
+                     (hash-remove! *live-last-seen* k)
+                     (set! n-ev (+ n-ev 1)))
+                   expired)
+                 (when (and (> cap 0) (> (hash-length *live-last-seen*) cap))
+                   (let* ((rem-ks (hash-keys *live-last-seen*))
+                          (pairs (map (lambda (k) (cons k (hash-ref *live-last-seen* k 0))) rem-ks))
+                          (sorted (sort pairs (lambda (a b) (< (cdr a) (cdr b)))))
+                          (target (max 1 (quotient (* cap 3) 4)))
+                          (need (- (hash-length *live-last-seen*) target)))
+                     (let loop ((xs sorted) (k need))
+                       (when (and (pair? xs) (> k 0))
+                         (let ((key (caar xs)))
+                           (hash-remove! *live-views* key)
+                           (hash-remove! *last-stages* key)
+                           (hash-remove! *live-last-seen* key)
+                           (set! n-ev (+ n-ev 1))
+                           (loop (cdr xs) (- k 1)))))))
+                 n-ev)))))
+    (when (> evicted 0)
+      (metrics:inc! "live_calls_evicted_total" evicted))
+    evicted))
+
+(define (live:maybe-sweep! now)
+  (let ((need?
+          (or (and (> *live-max-calls* 0) (> (hash-length *live-last-seen*) *live-max-calls*))
+              (and (> *live-call-ttl-ms* 0) (= (modulo (atomic:add! *live-sweep-ops* 1) 256) 0)))))
+    (if need? (live:sweep-stale-calls! now) 0)))
+
 (define (live:forget-call! tenant call)
   (let ((key (string-append tenant "|" call)))
-    (if (hash-has-key? *live-views* key)
-        (live:with-cache-lock!
-          (lambda () (hash-remove! *live-views* key)))
-        #f)
-    (if (hash-has-key? *last-stages* key)
+    (live:with-cache-lock!
+      (lambda ()
+        (hash-remove! *live-views* key)
         (hash-remove! *last-stages* key)
-        #f)
+        (hash-remove! *live-last-seen* key)))
+    #t))
+
+(define (live:forget-call-id! call)
+  (let ((suffix (string-append "|" call))
+        (slen (+ 1 (string-length call))))
+    (live:with-cache-lock!
+      (lambda ()
+        (let ((match? (lambda (k)
+                        (let ((kl (string-length k)))
+                          (and (>= kl slen)
+                               (string=? (substring k (- kl slen) kl) suffix))))))
+          (for-each (lambda (k) (when (match? k) (hash-remove! *live-views* k)))
+                    (hash-keys *live-views*))
+          (for-each (lambda (k) (when (match? k) (hash-remove! *last-stages* k)))
+                    (hash-keys *last-stages*))
+          (for-each (lambda (k) (when (match? k) (hash-remove! *live-last-seen* k)))
+                    (hash-keys *live-last-seen*)))))
     #t))
 
 (define (live:instance-id) *instance-id*)

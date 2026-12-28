@@ -2,6 +2,7 @@
 (require "std/string" all:)
 (require "lib/metrics")
 (require "lib/kb/http")
+(require "lib/live/push")
 (require "lib/pipeline")
 (require "lib/http/server")
 
@@ -119,5 +120,24 @@
 (let ((swept (pipeline:sweep-stale-calls! (+ (as-int (current-time-ms)) 200))))
   (display "ttl-swept-pos ") (display (if (> swept 0) 1 0)) (newline)
   (display "ttl-tracked-zero ") (display (pipeline:tracked-calls-count)) (newline))
+; --- 5. #103: pipeline:sweep-stale-calls! 联动 live:forget-call-id! 与 live 独立上限/TTL ---
+(live:configure-retention! 600000 1024)
+(pipeline:configure-retention! 50 100)
+(pipeline:version! "call-live-sync")
+(live:set-stage! "t1" "call-live-sync" (hash "stage" "rules"))
+(display "live-sync-before ") (display (if (live:last-stage "t1" "call-live-sync") 1 0)) (newline)
+(pipeline:sweep-stale-calls! (+ (as-int (current-time-ms)) 200))
+(display "live-sync-after ") (display (if (live:last-stage "t1" "call-live-sync") 1 0)) (newline)
+
+; live 独立容量上限与 TTL 兜底
+(live:configure-retention! 600000 4)
+(let loop ((i 0))
+  (when (< i 10)
+    (live:set-stage! "t1" (string-append "live-cap-" (number->string i)) (hash "stage" "kb"))
+    (loop (+ i 1))))
+(display "live-cap-bounded ") (display (if (<= (live:tracked-stages-count) 4) 1 0)) (newline)
+(live:configure-retention! 50 100)
+(live:sweep-stale-calls! (+ (as-int (current-time-ms)) 200))
+(display "live-ttl-zero ") (display (live:tracked-stages-count)) (newline)
 (set! *pipeline-on* #f)
 (display "perf101 ok") (newline)
