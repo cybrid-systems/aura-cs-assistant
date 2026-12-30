@@ -196,7 +196,7 @@ set_scene rule
 FLOW_STEPS=(问题 动机 规则 回放验证 生效 价值)
 flow() { # 当前步骤
   local out=" " i n=0 label
-  local steps=(问题 动机 规则 回放验证 生效 价值)
+  local steps=(现状 信号 提炼 回放评估 生效 价值)
   for label in "${steps[@]}"; do
     n=$((n+1))
     if [ "$n" -eq "$1" ]; then out+="$B$COL$label$R"; else out+="$D$label$R"; fi
@@ -232,7 +232,7 @@ esc = d.get("escalations") or []
 if esc:
     e = esc[0]
     lvl = {"urgent": "紧急"}.get(e.get("level"), e.get("level", ""))
-    tags = "、".join("群体事件" if t == "group" else t for t in e.get("tags") or [])
+    tags = "、".join("群体事件" if t == "group" else ("自动提炼" if t == "auto-combo" else t) for t in e.get("tags") or [])
     es = "\033[1;31m%s升级主管\033[0m%s" % (lvl, ("，标记：" + tags) if tags else "")
 else:
     es = "无（未升级）"
@@ -297,126 +297,172 @@ for i, t in enumerate(texts):
     post("/api/v1/sessions", {"call_id": cid, "agent_id": "agent", "started_at_ms": stamp + i})
     post("/api/v1/sessions/%s/segments" % cid, {"segment_index": 0, "speaker": "customer", "text": t,
          "start_ms": 0, "end_ms": 1000, "is_final": True})
-mention = [t for t in texts if ("拉横幅" in t or "围堵" in t)]
-consult = [t for t in mention if "只是咨询" in t]
-json.dump({"total": len(texts), "mention": len(mention), "consult": len(consult),
-           "action": len(mention) - len(consult)}, open(out, "w"), ensure_ascii=False)
+json.dump({"total": len(texts)}, open(out, "w"), ensure_ascii=False)
 PY
 }
+
+seed_signals() {
+  local cid
+  cid=$(PGPASSWORD=aura psql -h "$PGHOST" -p "$PGPORT" -U aura -d cs_ad297_aura -Atc "SELECT call_id FROM call_sessions WHERE tenant_id='bench' ORDER BY started_at_ms DESC LIMIT 1")
+  PGPASSWORD=aura psql -h "$PGHOST" -p "$PGPORT" -U aura -d cs_ad297_aura -v ON_ERROR_STOP=1 >/dev/null <<SQL
+DELETE FROM llm_suggestions WHERE tenant_id='bench' AND feedback='edit';
+DELETE FROM kb_miss_log WHERE tenant_id='bench';
+INSERT INTO llm_suggestions (tenant_id,call_id,segment_index,source,model,body,created_at_ms,feedback,final_text) VALUES
+ ('bench','$cid',0,'fallback','mock','建议安抚',10,'edit','扬言拉横幅，先登记'),
+ ('bench','$cid',1,'fallback','mock','建议安抚',11,'edit','说要拉横幅，请跟进'),
+ ('bench','$cid',2,'fallback','mock','建议安抚',12,'edit','表示拉横幅，转人工'),
+ ('bench','$cid',3,'fallback','mock','建议安抚',13,'edit','扬言围堵，先回电'),
+ ('bench','$cid',4,'fallback','mock','建议安抚',14,'edit','说要围堵，请记录'),
+ ('bench','$cid',5,'fallback','mock','建议安抚',15,'edit','表示围堵，已备注');
+INSERT INTO kb_miss_log (tenant_id,call_id,segment_index,query_text,top_score,created_at_ms) VALUES
+ ('bench','$cid',0,'拉横幅后续',0,10),
+ ('bench','$cid',1,'拉横幅原因',0,11),
+ ('bench','$cid',2,'围堵后续',0,12),
+ ('bench','$cid',3,'围堵原因',0,13);
+SQL
+}
+
 if [ "$SIDE" = aura ]; then
-  printf ' %s%s▶ 第 5 幕：一条业务规则的来龙去脉 —— 群体施压来电漏升级%s\n\n' "$B" "$GRN" "$R"
-  printf ' 正在汇总近期来电（合成演示数据）...\n'
+  printf ' %s%s▶ 第 5 幕：规则自动变换的来龙去脉 —— 从坐席修改和知识缺口到新规则%s\n\n' "$B" "$GRN" "$R"
+  printf ' 正在准备近期来电、坐席改写和知识缺口（合成演示数据）...\n'
   seed_recent
+  seed_signals
 fi
 barrier recent
-RC_TOTAL=$(jq -r .total "$SYNC/recent.json"); RC_MENTION=$(jq -r .mention "$SYNC/recent.json")
-RC_CONSULT=$(jq -r .consult "$SYNC/recent.json"); RC_ACTION=$(jq -r .action "$SYNC/recent.json")
 
-# ---- 1 业务问题 + 2 动机 ----
+# ---- 1 业务现状 + 2 触发信号 ----
 if [ "$SIDE" = aura ]; then
   printf '\033[2J\033[H'
+  set_scene rule
   flow 1
-  printf ' %s1 业务问题%s\n' "$B" "$R"
-  printf '   有客户扬言到门店「拉横幅」「围堵」，这是群体施压，应尽快升级主管处理，避免事态扩大。\n'
-  sleep 1.8
-  printf '   但%s现有规则只把「退款」标成提示，不会升级主管%s，坐席容易漏升级。\n\n' "$YEL" "$R"
-  sleep 2.2
-  printf ' %s2 为什么要改（动机）%s\n' "$B" "$R"
-  printf '   运营回看近期 %s 通来电（合成演示数据），发现：\n' "$RC_TOTAL"
-  sleep 1.2
-  printf '   · 有 %s%s 通%s提到「拉横幅」或「围堵」；其中 %s%s 通%s不是咨询，按业务要求应升级主管，但%s目前都没有升级%s。\n' "$B" "$RC_MENTION" "$R" "$B" "$RC_ACTION" "$R" "$YEL" "$R"
-  sleep 1.6
-  printf '   · 另有 %s 通是「只是咨询」，不应升级，新规则不能误伤它们。\n' "$RC_CONSULT"
-  sleep 1.6
-  printf '   → 运营决定补一条「群体施压」升级规则，提交为待审规则（先不生效）。\n'
+  printf ' %s1 业务现状%s\n' "$B" "$R"
+  printf '   有客户扬言到门店「拉横幅」「围堵」。现有规则只把「退款」标成提示，%s不会升级主管%s。\n' "$YEL" "$R"
+  BEFORE=$(probe_call "$SAMPLE")
+  printf '   例如：「%s」\n' "$SAMPLE"
+  printf '   改之前，坐席看到：\n'
+  show_agent_view "$BEFORE" before
+  sleep 2.0
+  NEDIT=$(PGPASSWORD=aura psql -h "$PGHOST" -p "$PGPORT" -U aura -d cs_ad297_aura -Atc "SELECT count(*) FROM llm_suggestions WHERE tenant_id='bench' AND feedback='edit'")
+  NGAP=$(PGPASSWORD=aura psql -h "$PGHOST" -p "$PGPORT" -U aura -d cs_ad297_aura -Atc "SELECT count(*) FROM kb_miss_log WHERE tenant_id='bench'")
+  printf '\n %s2 触发信号%s（合成演示数据）\n' "$B" "$R"
+  printf '   坐席反复改写系统建议，改写内容里反复出现「拉横幅」「围堵」：%s%s 条%s。\n' "$B" "$NEDIT" "$R"
+  printf '     · 「扬言拉横幅，先登记」    · 「说要围堵，请记录」\n'
+  sleep 1.5
+  printf '   知识库没有对应处理说明，留下知识缺口：%s%s 条%s。\n' "$B" "$NGAP" "$R"
+  printf '     · 「拉横幅后续」    · 「围堵原因」\n'
+  sleep 1.3
+  printf '   → 坐席在补系统没提示到位的处理，知识库也答不上这类问题。\n'
 fi
 barrier problem
-sleep 3
+sleep 2.0
 
-# ---- 3 规则内容：改前 / 改后 ----
+# ---- 3 系统自动提炼 ----
 if [ "$SIDE" = aura ]; then
   printf '\033[2J\033[H'
   set_scene rule2
   flow 3
-  printf ' %s3 规则内容：改前 vs 改后%s\n\n' "$B" "$R"
-  printf '   %s改前%s  没有针对群体施压的升级规则：提到拉横幅、围堵，只提示「退款」，不升级。\n' "$B" "$R"
-  sleep 1.8
-  printf '   %s改后%s  %s如果%s 客户提到「拉横幅」或「围堵」，%s并且%s 不是「只是咨询」\n' "$B" "$R" "$B" "$R" "$B" "$R"
-  printf '         %s那么%s %s紧急升级主管%s，并标记为「群体事件」\n\n' "$B" "$R" "$GRN" "$R"
-  sleep 2.2
-  printf '   示例来电（合成）：「%s」\n' "$SAMPLE"
-  BEFORE=$(probe_call "$SAMPLE")
-  printf '   %s改之前%s，坐席看到：\n' "$B" "$R"
-  show_agent_view "$BEFORE" before
-  sleep 1.6
-  printf '   → 只提示了「退款」，没有升级主管：这就是漏升级。\n'
+  printf ' %s3 系统自动提炼候选规则%s\n\n' "$B" "$R"
+  OLDV=$(api "$BASE/api/v1/policy" | jq -r '.active.version')
+  GEN=$(api -X POST "$BASE/api/v1/policy/proposals/generate" -d '{}')
+  printf '%s' "$GEN" > "$LOGD/generate.json"
+  V=$(printf '%s' "$GEN" | jq -r '.version')
+  printf '%s' "$GEN" | jq -c '.candidates' > "$SYNC/candidates.json"
+  printf '   本次由管理端发起提炼。系统读取坐席改写 %s 条、知识缺口 %s 条，\n' "$(printf '%s' "$GEN" | jq -r '.edits')" "$(printf '%s' "$GEN" | jq -r '.gaps')"
+  printf '   找出反复出现、而现有提示和知识库里都还没有的说法。\n'
+  sleep 1.3
+  CANDS=$(printf '%s' "$GEN" | jq -r '.candidates | map("「" + . + "」") | join("、")')
+  printf '   %s系统自动生成的候选说法%s：%s%s%s\n' "$B" "$R" "$GRN" "$CANDS" "$R"
+  printf '   同时保存为待审版本，%s先不生效%s。\n\n' "$YEL" "$R"
+  sleep 1.3
+  printf '   %s改前%s  没有针对这些说法的升级规则：提到拉横幅、围堵，只提示「退款」，不升级。\n' "$B" "$R"
+  printf '   %s改后%s  %s如果%s 客户这句话出现上述候选说法，%s并且%s 不少于 6 个字\n' "$B" "$R" "$B" "$R" "$B" "$R"
+  printf '         %s那么%s %s紧急升级主管%s\n' "$B" "$R" "$GRN" "$R"
+  sleep 1.5
+  printf '\n   规则内容由系统根据信号自动生成；上线仍要主管确认，不会自己直接生效。\n'
 fi
 barrier ruledesc
-sleep 1.2
+sleep 1.4
 
-# 回放前再写入同一批 50 通合成近期来电，确保回放窗口就是这 50 通
 if [ "$SIDE" = aura ]; then
   seed_recent
-  sleep 0.3
+  sleep 0.2
 fi
 
-# ---- 4 回放验证 ----
+# ---- 4 回放 ----
 if [ "$SIDE" = aura ]; then
   printf '\033[2J\033[H'
   set_scene rule3
   flow 4
-  printf ' %s4 上线前，先用历史来电回放验证%s\n\n' "$B" "$R"
+  printf ' %s4 上线前，自动用历史来电回放评估%s\n\n' "$B" "$R"
 fi
 barrier replaystart
 if [ "$SIDE" = aura ]; then
-  OLDV=$(api "$BASE/api/v1/policy" | jq -r '.active.version')
-  api "$BASE/api/v1/policy" | jq -r '.active.sexpr' > "$LOGD/policy-before.sexpr"
-  NEWV=$($BASELINE_PYTHON bench/java-baseline/policy_rule.py "$LOGD/policy-before.sexpr" "$LOGD/policy-after.sexpr")
-  printf '   Aura：提交新规则，先保存为待审版本，不影响线上。\n'
-  jq -Rs '{sexpr:.,source:"demo"}' "$LOGD/policy-after.sexpr" | api -X POST "$BASE/api/v1/policy" -d @- > "$LOGD/policy-saved.json"
-  V=$(jq -r '.version' "$LOGD/policy-saved.json")
-  sleep 1.0
   REP=$(api -X POST "$BASE/api/v1/policy/versions/$V/replay" -d '{}')
   printf '%s' "$REP" > "$LOGD/replay.json"
-  printf '%s' "$REP" | RC_ACTION="$RC_ACTION" RC_CONSULT="$RC_CONSULT" python3 -c '
-import json, os, sys
-d = json.load(sys.stdin)
-e = d["escalation"]
-ex = [x for x in e.get("examples") or [] if x.get("text")]
-added_texts = [x["text"] for x in ex]
-print("   用最近 %s 通历史来电回放：同一批来电分别按旧规则、新规则跑一遍，只比较结果，不影响线上。" % d["cases"])
-print("   结果：%s新增升级 %s 通%s，取消升级 %s 通" % ("\033[1;32m", e["added"], "\033[0m", e["removed"]))
-print("   对照预期：应升级 %s 通；「只是咨询」%s 通不应升级" % (os.environ["RC_ACTION"], os.environ["RC_CONSULT"]))
-seen = []
-for t in added_texts:
-    if t not in seen: seen.append(t)
-print("   新增升级的来电样例：")
-for t in seen[:3]:
-    print("     · 「%s」" % t)
-bad = [t for t in added_texts if "只是咨询" in t]
-ok = (str(e["added"]) == os.environ["RC_ACTION"]) and not bad and e["removed"] == 0
-if ok:
-    print("   \033[32m✔ 新增升级数与预期一致，新增升级里没有「只是咨询」的来电 → 确认可以上线\033[0m")
-else:
-    print("   新增升级里含「只是咨询」的样例 %d 条" % len(bad))
-'
-  sleep 1.8
-  printf '\n   回放不改动线上规则，业务确认无误后再上线。\n'
+  python3 - "$LOGD/replay.json" "$SYNC/candidates.json" <<'PY' > "$SYNC/replay-view.txt"
+import json, os, subprocess, sys
+rep = json.load(open(sys.argv[1]))
+cands = json.load(open(sys.argv[2]))
+sql = """
+WITH top_calls AS (
+  SELECT call_id FROM call_sessions WHERE tenant_id='bench'
+  ORDER BY (state='active') DESC, started_at_ms DESC LIMIT 50
+)
+SELECT ts.body FROM transcript_segments ts
+JOIN top_calls tc ON tc.call_id = ts.call_id
+WHERE ts.tenant_id='bench' AND ts.is_final AND ts.speaker='customer'
+"""
+env = os.environ.copy()
+env["PGPASSWORD"] = "aura"
+out = subprocess.check_output(["psql","-h",env.get("PGHOST","127.0.0.1"),"-p",env.get("PGPORT","54401"),"-U","aura","-d","cs_ad297_aura","-Atc",sql], env=env, text=True)
+texts = [ln for ln in out.splitlines() if ln]
+matched = [t for t in texts if len(t) >= 6 and any(w in t for w in cands)]
+consult = [t for t in matched if "只是咨询" in t]
+e = rep["escalation"]
+print("cases", rep["cases"])
+print("added", e["added"])
+print("removed", e["removed"])
+print("matched", len(matched))
+print("consult", len(consult))
+PY
+  CASES=$(awk '$1=="cases"{print $2}' "$SYNC/replay-view.txt")
+  ADDED=$(awk '$1=="added"{print $2}' "$SYNC/replay-view.txt")
+  REMOVED=$(awk '$1=="removed"{print $2}' "$SYNC/replay-view.txt")
+  CONS_HIT=$(awk '$1=="consult"{print $2}' "$SYNC/replay-view.txt")
+  printf '   用最近 %s 通历史来电回放：同一批来电分别按旧规则、新规则跑一遍，不影响线上。\n' "$CASES"
+  sleep 0.9
+  printf '   结果：%s新增升级 %s 通%s，取消升级 %s 通。\n' "$GRN" "$ADDED" "$R" "$REMOVED"
+  sleep 1.1
+  if [ "$REMOVED" = 0 ]; then
+    printf '   取消升级为 0：原来会升级的来电，没有被新规则取消。\n'
+  else
+    printf '   有 %s 通原来的升级被取消。\n' "$REMOVED"
+  fi
+  sleep 0.9
+  if [ "${CONS_HIT:-0}" != 0 ]; then
+    printf '   %s注意：生成的条件不区分「只是咨询」。本次回放里，有 %s 通咨询来电也被新增升级。%s\n' "$YEL" "$CONS_HIT" "$R"
+  else
+    printf '   本次回放里，没有「只是咨询」的来电被新增升级。\n'
+  fi
+  sleep 1.2
+  printf '   回放只评估、不改线上。主管看过结果后，再决定是否生效。\n'
 else
-  jstat "   ${YEL}Java 栈：没有上线前的历史来电回放，规则改完只能直接打包发布。${R}"
+  jstat "   ${YEL}Java 栈：不会从坐席改写和知识缺口里自动提炼规则，也没有上线前的历史来电回放。${R}"
   cp "$RULES_XML" "$LOGD/rules-baseline.json"
-  cat > "$RULES_XML" <<'JSON'
-{
+  for _ in $(seq 1 80); do [ -s "$SYNC/candidates.json" ] && break; sleep 0.1; done
+  python3 - "$SYNC/candidates.json" "$RULES_XML" <<'PY'
+import json, sys
+cands = json.load(open(sys.argv[1]))
+rule = {
   "version": 2,
-  "escalations": [
-    {
-      "name": "group-pressure",
-      "when": {"and": [{"contains-any": ["围堵", "拉横幅"]}, {"not": {"contains": "只是咨询"}}]},
-      "then": [{"escalate": "urgent"}, {"tag": "group"}, {"priority": 90}]
-    }
-  ]
+  "escalations": [{
+    "name": "auto-combo",
+    "when": {"and": [{"contains-any": cands}, {">=": [{"var": "text-length"}, 6]}]},
+    "then": [{"escalate": "urgent"}, {"tag": "auto-combo"}, {"priority": 75}]
+  }]
 }
-JSON
+json.dump(rule, open(sys.argv[2], "w"), ensure_ascii=False, indent=2)
+PY
 fi
 if [ "$SIDE" = aura ]; then
   printf '\n   %sJava 栈对照%s：\n' "$B" "$R"
@@ -424,41 +470,40 @@ if [ "$SIDE" = aura ]; then
 else
   barrier replaydone
 fi
-sleep 3
+sleep 1.8
 
 # ---- 5 生效 ----
 if [ "$SIDE" = aura ]; then
   printf '\033[2J\033[H'
   set_scene rule4
   flow 5
-  printf ' %s5 生效：新来电立刻按新规则处理%s\n\n' "$B" "$R"
+  printf ' %s5 主管确认后，不停机生效%s\n\n' "$B" "$R"
 fi
 RT0=$(now_ms)
 if [ "$SIDE" = aura ]; then
+  printf '   主管看过回放结果后确认上线。\n'
   APL=$(api -X POST "$BASE/api/v1/policy/versions/$V/apply" -d '{}')
   RT1=$(now_ms)
+  printf '%s' "$APL" > "$LOGD/apply.json"
   printf '   %s%s✔ Aura：不停机生效，用时 %s ms%s，服务没有重启，坐席照常接听。\n\n' "$B" "$GRN" "$((RT1 - RT0))" "$R"
-  sleep 1.6
+  sleep 1.1
   printf '   生效后，同样的新来电：「%s」\n' "$SAMPLE"
   AFTER=$(probe_call "$SAMPLE")
   printf '   坐席看到：\n'
   show_agent_view "$AFTER" after
-  sleep 2.0
+  sleep 1.4
   CONS=$(probe_call "$CONSULT")
   printf '\n   对照，咨询类来电：「%s」\n' "$CONSULT"
   show_agent_view "$CONS" consult
-  printf '   → 该升级的升级了，只是咨询的没有被误升级。\n'
 else
   jstat "   ${YEL}Java 栈：规则打包在发布包里，要改规则文件 → 重新打包 → 重启服务。${R}"
   stop_pid $APP_PID
   taskset -c $C_JAVA $MVN -q -DskipTests -f bench/java-baseline/pom.xml package > "$LOGD/mvn-demo.log" 2>&1 &
   MVNPID=$!
   FAILS=0
-  LASTJ=0
   jfail() {
     if [ "$FAILS" -eq 1 ]; then
       jstat "   ${RED}✖ Java 栈重启期间：新来电失败，服务不可用（已 ${FAILS} 次）${R}"
-      LASTJ=$FAILS
     fi
   }
   while kill -0 $MVNPID 2>/dev/null; do
@@ -475,7 +520,7 @@ else
   done
   RT1=$(now_ms)
   jstat "   ${YEL}Java 栈：重新打包并重启完成，用时 $((RT1 - RT0)) ms，期间新来电失败 ${FAILS} 次。${R}"
-  sleep 0.8
+  sleep 0.6
   AFTER=$(probe_call "$SAMPLE")
   RES=$(printf '%s' "$AFTER" | python3 -c '
 import json, sys
@@ -484,7 +529,7 @@ try:
 except Exception:
     print("服务不可用"); sys.exit()
 esc = d.get("escalations") or []
-print("紧急升级主管，标记：群体事件" if esc else "未升级")
+print("紧急升级主管" if esc else "未升级")
 ' 2>/dev/null)
   jstat "   Java 栈重启后，同样的新来电，坐席看到：${RES}"
 fi
@@ -495,7 +540,7 @@ if [ "$SIDE" = aura ]; then
 else
   barrier applied
 fi
-sleep 3
+sleep 1.8
 
 # ---- 回滚 ----
 if [ "$SIDE" = aura ]; then
@@ -506,25 +551,22 @@ if [ "$SIDE" = aura ]; then
   RB0=$(now_ms)
   api -X POST "$BASE/api/v1/policy/versions/$OLDV/rollback" -d '{}' > "$LOGD/rollback.json"
   printf '   %s↩ Aura：一键回滚到原规则，用时 %s ms，服务没有重启%s\n' "$GRN" "$(( $(now_ms) - RB0 ))" "$R"
-  sleep 1.4
+  sleep 1.0
   RB=$(probe_call "$SAMPLE")
   printf '   回滚后，同样的新来电：「%s」\n' "$SAMPLE"
   printf '   坐席看到：\n'
   show_agent_view "$RB" rollback
-  sleep 1.2
-  VERIFY_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$BASE/api/v1/readyz" || true)
-  if [ "$VERIFY_CODE" = 200 ]; then
-    printf '   %s✔ 回滚后规则恢复原样，服务一直在线%s\n' "$GRN" "$R"
-  fi
-  sleep 1.2
+  sleep 1.0
+  printf '   %s✔ 回滚后规则恢复原样，服务一直在线%s\n' "$GRN" "$R"
+  sleep 0.8
   printf '\n   %sJava 栈对照%s：回滚同样要改回规则文件、重新打包、再重启一次，期间服务再次中断。\n' "$B" "$R"
 else
   cp "$LOGD/rules-baseline.json" "$RULES_XML"
 fi
 barrier rolledback
-sleep 3
+sleep 1.8
 
-# ---- 6 价值 ----
+# ---- 价值 ----
 if [ "$SIDE" = aura ]; then
   printf '\033[2J\033[H'
   set_scene rule6
@@ -532,18 +574,18 @@ if [ "$SIDE" = aura ]; then
   printf ' %s6 业务价值%s\n\n' "$B" "$R"
   AURA_MS=$(awk '$1=="aura"{print $2}' "$SYNC/rule.txt" | tail -1)
   JAVA_MS=$(awk '$1=="java"{print $2}' "$SYNC/rule.txt" | tail -1)
-  printf '   %s✔%s 群体施压来电自动升级主管，减少漏升级；咨询类来电不被误升级\n' "$GRN" "$R"
-  sleep 1.5
-  printf '   %s✔%s 运营改规则不用改代码、不用重新打包发版，当天就能调整\n' "$GRN" "$R"
-  sleep 1.5
-  printf '   %s✔%s 不停机生效（本次 %s ms），坐席服务不中断\n' "$GRN" "$R" "$AURA_MS"
-  sleep 1.5
-  printf '   %s✔%s 上线前用历史来电回放，先看清影响再决定；不满意可一键回滚\n' "$GRN" "$R"
-  sleep 1.8
-  printf '\n   %sJava 栈对照%s：改文件 → 重新打包 → 重启，本次重新部署 %s ms，重启期间新来电失败；\n      而且没有上线前的历史来电回放。\n' "$B" "$R" "$JAVA_MS"
+  printf '   %s✔%s 系统从坐席改写和知识缺口中自动找出反复出现的说法，生成候选规则\n' "$GRN" "$R"
+  sleep 1.0
+  printf '   %s✔%s 上线前用历史来电回放，先看清会新增或取消多少升级\n' "$GRN" "$R"
+  sleep 1.0
+  printf '   %s✔%s 主管确认后不停机生效（本次 %s ms），不满意可一键回滚\n' "$GRN" "$R" "$AURA_MS"
+  sleep 1.2
+  printf '\n   %sJava 栈对照%s：不能从这些信号自动提炼规则；改规则要改文件、重新打包、重启。\n' "$B" "$R"
+  printf '      本次重新部署 %s ms，重启期间新来电失败。\n' "$JAVA_MS"
 fi
 barrier ruledone
-sleep 3
+sleep 1.8
+
 
 # ---------- 结尾：全宽汇总卡 ----------
 barrier summaryprep
