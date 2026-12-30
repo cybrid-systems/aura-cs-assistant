@@ -433,51 +433,91 @@
                   (loop (+ i 1) -1 (cons (substring text start i) acc))
                   (loop (+ i 1) -1 acc)))))))
 
-(define (policy:substrings run)
-  (let loop ((i 0) (acc (list)))
-    (if (>= i (string-length run))
-        (reverse acc)
-        (let inner ((n 2) (acc acc))
-          (if (or (> n 6) (> (+ i n) (string-length run)))
-              (loop (+ i 1) acc)
-              (inner (+ n 1) (cons (substring run i (+ i n)) acc)))))))
-
-(define (policy:bump! counts k)
-  (if (or (< (string-length k) 2) (policy:member? k policy:stopwords))
-      #f
-      (hash-set! counts k (+ (hash-ref counts k 0) 1))))
-
 (define (policy:member? s xs)
-  (and (pair? xs) (or (string=? s (car xs)) (policy:member? s (cdr xs)))))
+  (let loop ((xs xs))
+    (cond ((not (pair? xs)) #f)
+          ((string=? s (car xs)) #t)
+          (else (loop (cdr xs))))))
 
+(define (policy:fast-runs text)
+  (if (string=? text "")
+      (list)
+      (let loop ((xs (try (regex-split "[^一-鿿]+" text) (catch (e) #f))) (acc (list)))
+        (cond ((not xs) (policy:runs text))
+              ((null? xs) (reverse acc))
+              ((string=? (car xs) "") (loop (cdr xs) acc))
+              (else (loop (cdr xs) (cons (car xs) acc)))))))
+
+(define (policy:add-count! counts stops k mult)
+  (if (hash-ref stops k #f) #f
+      (hash-set! counts k (+ (hash-ref counts k 0) mult))))
+
+(define (policy:count-run! counts stops run mult)
+  (let ((len (string-length run)))
+    (let loop ((i 0))
+      (if (<= (+ i 6) len)
+          (begin
+            (policy:add-count! counts stops (substring run i (+ i 2)) mult)
+            (policy:add-count! counts stops (substring run i (+ i 3)) mult)
+            (policy:add-count! counts stops (substring run i (+ i 4)) mult)
+            (policy:add-count! counts stops (substring run i (+ i 5)) mult)
+            (policy:add-count! counts stops (substring run i (+ i 6)) mult)
+            (loop (+ i 1)))
+          (let tail ((n 2))
+            (if (<= (+ i n) len)
+                (begin (policy:add-count! counts stops (substring run i (+ i n)) mult) (tail (+ n 1)))
+                (if (<= (+ i 3) len) (loop (+ i 1)) #f)))))))
+
+; 相同的连续汉字片段只切分、计数一次，并按首次出现的顺序建立哈希，保持原有并列顺序。
 (define (policy:collect-counts texts)
-  (let ((counts (hash)))
+  (let ((counts (hash)) (seen (hash)) (stops (hash)) (ordered (list)))
+    (for-each (lambda (w) (hash-set! stops w #t)) policy:stopwords)
     (for-each
       (lambda (t)
         (if (string? t)
-            (for-each (lambda (run)
-                        (for-each (lambda (k) (policy:bump! counts k)) (policy:substrings run)))
-                      (policy:runs t))
+            (let loop ((rs (policy:fast-runs t)))
+              (if (pair? rs)
+                  (let ((r (car rs)))
+                    (if (>= (string-length r) 2)
+                        (let ((m (hash-ref seen r 0)))
+                          (if (= m 0) (set! ordered (cons r ordered)) #f)
+                          (hash-set! seen r (+ m 1)))
+                        #f)
+                    (loop (cdr rs)))
+                  #f))
             #f))
       texts)
-    counts))
+    (let loop ((rs (reverse ordered)))
+      (if (pair? rs)
+          (begin
+            (policy:count-run! counts stops (car rs) (hash-ref seen (car rs) 0))
+            (loop (cdr rs)))
+          counts))))
 
-(define (policy:has-word? words w)
-  (let loop ((xs words))
-    (cond ((null? xs) #f)
-          ((string=? (car (car xs)) w) #t)
-          (else (loop (cdr xs))))))
+(define policy:top-k 3)
 
-(define (policy:in-kb? docs w)
-  (let loop ((ds docs))
-    (cond ((null? ds) #f)
-          ((or (string-contains? (car ds) w) (string-contains? (cadr ds) w)) #t)
-          (else (loop (cdr ds))))))
-
-(define (policy:insert-sorted cands c w)
-  (cond ((null? cands) (list (cons c w)))
-        ((> c (car (car cands))) (cons (cons c w) cands))
-        (else (cons (car cands) (policy:insert-sorted (cdr cands) c w)))))
+; 把候选 (c . w) 按计数降序放进有界候选表；计数相同的保持先插入者在前，
+; 与原先整表插入排序后取前 k 个的顺序一致。表长最多 k，循环实现，栈深度与候选总数无关。
+(define (policy:insert-top cands c w k)
+  (let ((item (cons c w)))
+    (let loop ((xs cands) (acc (list)) (n 0) (placed #f))
+      (cond
+        ; 已放入：继续抄后面的元素，直到满 k 个。
+        (placed
+         (if (or (null? xs) (>= n k))
+             (reverse acc)
+             (loop (cdr xs) (cons (car xs) acc) (+ n 1) #t)))
+        ; 走到表尾：还有空位就追加，否则丢弃。
+        ((null? xs)
+         (if (< n k) (reverse (cons item acc)) (reverse acc)))
+        ; 计数严格更大才插到当前元素前面；相同计数继续往后走，保持稳定。
+        ((> c (car (car xs)))
+         (loop xs (cons item acc) (+ n 1) #t))
+        ; 已保留 k 个且新候选不比第 k 个大：丢弃。
+        ((>= (+ n 1) k)
+         cands)
+        (else
+         (loop (cdr xs) (cons (car xs) acc) (+ n 1) #f))))))
 
 (define (policy:generate! pool tenant operator)
   (let* ((edits (db:with-tenant-fixed pool tenant
@@ -492,15 +532,32 @@
          (snap (or (policy:active tenant) (policy:from-db pool tenant)))
          (counts (policy:collect-counts (append edits gaps)))
          (sensitive (hash-ref snap "sensitive" (list)))
+         (sensitive-set (hash))
+         ; 候选都是汉字，用非汉字分隔符拼成一段，每个候选只需一次原生查找。
+         (kb-text
+           (let loop ((ds docs) (acc (list)))
+             (if (null? ds)
+                 (apply string-append (cons "" (reverse acc)))
+                 (loop (cdr ds) (cons "\n" (cons (cadr (car ds)) (cons "\n" (cons (car (car ds)) acc))))))))
+         (threshold 0)
+         (size 0)
          (cands (list)))
-    (hash-for-each
-      counts
-      (lambda (w c)
-        (if (and (>= c 2)
-                 (not (policy:has-word? sensitive w))
-                 (not (policy:in-kb? docs w)))
-            (set! cands (policy:insert-sorted cands c w))
-            #f)))
+    (for-each (lambda (row) (hash-set! sensitive-set (car row) #t)) sensitive)
+    (let loop ((entries (hash->alist counts)))
+      (if (null? entries) #f
+          (let* ((entry (car entries)) (w (car entry)) (c (cdr entry)))
+            ; 已满 3 个时，计数不超过第 3 名的候选不会进入结果（相同计数保留先出现者），
+            ; 因此不必再检查敏感词和知识库。
+            (if (and (>= c 2)
+                     (or (< size 3) (> c threshold))
+                     (not (hash-ref sensitive-set w #f))
+                     (not (string-contains? kb-text w)))
+                (begin
+                  (set! cands (policy:insert-top cands c w policy:top-k))
+                  (if (< size 3) (set! size (+ size 1)) #f)
+                  (if (= size 3) (set! threshold (car (car (cdr (cdr cands))))) #f))
+                #f)
+            (loop (cdr entries)))))
     (let ((top (let loop ((xs cands) (n 0) (acc (list)))
                  (if (or (null? xs) (>= n 3)) (reverse acc)
                      (loop (cdr xs) (+ n 1) (cons (cdr (car xs)) acc))))))

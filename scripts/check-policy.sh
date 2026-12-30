@@ -162,3 +162,60 @@ AUDIT=$(tok "$ADMIN" "$BASE/api/v1/policy/audit")
 [ "$(tok "$ADMIN" "$BASE/api/v1/policy/versions" | jq -r --argjson n "$ROLLV" '[.versions[].version] | index($n) != null')" = true ]
 
 echo "policy ok (active=$CUR new=$NEWV rolled=$ROLLV)"
+
+# #104 回归：接口上限 100 条改写 + 200 条知识缺口，长文本产生大量候选词。
+# 修复前 policy:insert-sorted 非尾递归会耗尽栈，整个服务 SIGSEGV。
+python3 - <<'PY' | psql -d "$DB" -v ON_ERROR_STOP=1 -q
+import random
+rnd = random.Random(104)
+special = {"鲲鹏": 9, "白鹭": 8, "麒麟": 7, "凤凰": 6}
+excluded = set("".join(special))
+base = "".join(rnd.sample([chr(c) for c in range(0x4E00, 0x9FA5) if chr(c) not in excluded], 400))
+def q(s):
+    return "'" + s.replace("'", "''") + "'"
+print("DELETE FROM llm_suggestions WHERE tenant_id='dev';")
+print("DELETE FROM kb_miss_log WHERE tenant_id='dev';")
+print("DELETE FROM kb_docs WHERE tenant_id='dev' AND doc_id='policy-104';")
+print("INSERT INTO call_sessions (tenant_id,call_id,agent_id,state,started_at_ms) VALUES ('dev','call-policy-104','agent-p','active',1) ON CONFLICT DO NOTHING;")
+# 鲲鹏出现次数最多，但已在知识库中；白鹭横跨标题和正文的边界，不应被误过滤。
+print("INSERT INTO kb_docs (tenant_id,doc_id,title,content,updated_at_ms) VALUES ('dev','policy-104','知识白','鹭库，鲲鹏',1);")
+for i in range(300):
+    parts = [base]
+    for word in special:
+        parts.append(word)
+    if i == 0:
+        for word, n in special.items():
+            parts.extend([word] * n)
+    text = q("，".join(parts))
+    if i < 100:
+        print(f"INSERT INTO llm_suggestions (tenant_id,call_id,segment_index,source,model,body,created_at_ms,feedback,final_text) VALUES ('dev','call-policy-104',{i},'fallback','mock','x',{i+1},'edit',{text});")
+    else:
+        print(f"INSERT INTO kb_miss_log (tenant_id,call_id,segment_index,query_text,top_score,created_at_ms) VALUES ('dev','call-policy-104',{i},{text},0,{i+1});")
+PY
+BIG=$(tok "$ADMIN" -m 15 -w '\n%{http_code} %{time_total}' -X POST "$BASE/api/v1/policy/proposals/generate" -H 'Content-Type: application/json' -d '{}')
+printf '%s\n' "$BIG" | python3 -c '
+import json, sys
+body, meta = sys.stdin.read().strip().rsplit("\n", 1)
+status, elapsed = meta.split()
+assert status == "200", (status, body)
+data = json.loads(body)
+assert data["created"] is True, data
+assert data["edits"] == 100 and data["gaps"] == 200, data
+assert data["candidates"] == ["白鹭", "麒麟", "凤凰"], data
+print("large policy generation: HTTP 200, %.3fs" % float(elapsed))
+'
+kill -0 "$APP"
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/api/v1/readyz")" = 200 ]
+# 下一次请求仍正常。
+psql -d "$DB" -v ON_ERROR_STOP=1 -q <<'SQL'
+DELETE FROM llm_suggestions WHERE tenant_id='dev';
+DELETE FROM kb_miss_log WHERE tenant_id='dev';
+DELETE FROM kb_docs WHERE tenant_id='dev' AND doc_id='policy-104';
+INSERT INTO kb_miss_log (tenant_id,call_id,segment_index,query_text,top_score,created_at_ms)
+ VALUES ('dev','call-policy-104',0,'鹦鹉',0,1),
+        ('dev','call-policy-104',1,'鹦鹉',0,2);
+SQL
+NEXT=$(tok "$ADMIN" -m 15 -X POST "$BASE/api/v1/policy/proposals/generate" -H 'Content-Type: application/json' -d '{}')
+[ "$(printf '%s' "$NEXT" | jq -c '.candidates')" = '["鹦鹉"]' ]
+psql -d "$DB" -v ON_ERROR_STOP=1 -q -c "DELETE FROM kb_miss_log WHERE tenant_id='dev';"
+echo "policy large generation ok"

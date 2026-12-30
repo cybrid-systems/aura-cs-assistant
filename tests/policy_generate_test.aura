@@ -1,0 +1,73 @@
+; #104：大量候选词的计数、稳定排序与有界选择。
+(require "lib/policy/store")
+(require "std/hash" all:)
+(require "std/list" all:)
+
+(define failures 0)
+(define (check name actual expected)
+  (display name) (display " ")
+  (if (equal? actual expected)
+      (display "ok")
+      (begin
+        (set! failures (+ failures 1))
+        (display "FAIL actual=") (write actual)
+        (display " expected=") (write expected)))
+  (newline))
+
+(define counts
+  (policy:collect-counts
+    (list "甲乙丙，客户" "甲乙丙，客户" "甲乙丙丁" 3 "")))
+(check "bigram" (hash-ref counts "甲乙" 0) 3)
+(check "trigram" (hash-ref counts "甲乙丙" 0) 3)
+(check "longer" (hash-ref counts "甲乙丙丁" 0) 1)
+(check "stopword" (hash-ref counts "客户" 0) 0)
+(check "separator" (hash-ref counts "丙客" 0) 0)
+
+(define (reference cands c w)
+  (cond ((null? cands) (list (cons c w)))
+        ((> c (car (car cands))) (cons (cons c w) cands))
+        (else (cons (car cands) (reference (cdr cands) c w)))))
+(define (first3 xs)
+  (let loop ((xs xs) (n 0) (acc (list)))
+    (if (or (null? xs) (>= n 3)) (reverse acc)
+        (loop (cdr xs) (+ n 1) (cons (car xs) acc)))))
+
+(define (insert-all xs bounded?)
+  (let loop ((xs xs) (acc (list)))
+    (if (null? xs) acc
+        (let ((c (car (car xs))) (w (cdr (car xs))))
+          (loop (cdr xs)
+                (if bounded? (policy:insert-top acc c w 3)
+                    (reference acc c w)))))))
+(define seed 104)
+(define (rnd m)
+  (set! seed (modulo (+ (* seed 1103515245) 12345) 2147483648))
+  (modulo (quotient seed 65536) m))
+
+(define mismatches
+  (let trials ((t 0) (bad 0))
+    (if (= t 100) bad
+        (let ((items
+                (let gen ((i 0) (acc (list)))
+                  (if (>= i (modulo t 30)) acc
+                      (gen (+ i 1) (cons (cons (rnd 6) (number->string i)) acc))))))
+          (trials (+ t 1)
+                  (if (equal? (first3 (insert-all items #f)) (insert-all items #t))
+                      bad (+ bad 1)))))))
+(check "stable-order" mismatches 0)
+
+(define big
+  (let loop ((i 0) (acc (list)))
+    (if (= i 20000) acc
+        (let ((c (cond ((= i 100) 9) ((= i 10000) 8) ((= i 19999) 8)
+                       ((= i 10001) 10) (else 2))))
+          (loop (+ i 1) (policy:insert-top acc c (number->string i) policy:top-k))))))
+(check "many-candidates" big (list (cons 10 "10001") (cons 9 "100") (cons 8 "10000")))
+
+(define words
+  (let loop ((i 0) (acc (list)))
+    (if (= i 20000) acc (loop (+ i 1) (cons "甲乙" acc)))))
+(check "long-membership" (list (policy:member? "丙丁" words) (policy:member? "丙丁" (list "甲乙" "丙丁")))
+       (list #f #t))
+(display "failures ") (display failures) (newline)
+(if (> failures 0) (error "policy generate regression failed") #t)

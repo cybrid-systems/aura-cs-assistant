@@ -1,0 +1,10 @@
+bigram ok
+trigram ok
+longer ok
+stopword ok
+separator ok
+stable-order ok
+many-candidates ok
+long-membership ok
+failures 0
+#t

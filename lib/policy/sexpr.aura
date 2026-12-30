@@ -140,8 +140,10 @@
        (not (string-contains? s "\n")) (not (string-contains? s "\r"))))
 
 (define (policy:member? s xs)
-  (and (pair? xs)
-       (or (string=? s (car xs)) (policy:member? s (cdr xs)))))
+  (let loop ((xs xs))
+    (cond ((not (pair? xs)) #f)
+          ((string=? s (car xs)) #t)
+          (else (loop (cdr xs))))))
 
 (define (policy:valid-level? s)
   (policy:member? s (list "urgent" "important" "hint")))
