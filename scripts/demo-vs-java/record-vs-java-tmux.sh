@@ -11,7 +11,7 @@ export TERM=xterm-256color
 export PATH="${PG_BIN:-/home/parallels/pg19env-v0312/bin}:$PATH"
 export PGHOST="${PGHOST:-127.0.0.1}" PGPORT="${PGPORT:-54401}"
 DEMO_OUT="$ROOT/tmp/demo-vs-java"
-COLS=${COLS:-176}; ROWS=${ROWS:-46}
+COLS=${COLS:-100}; ROWS=${ROWS:-32}
 SESSION=ad297demo
 rm -rf "$DEMO_OUT"; mkdir -p "$SYNC"
 . scripts/prepare-packages.sh >/dev/null
@@ -29,7 +29,9 @@ cleanup() {
   for p in $(pgrep -f 'libexec/aura'); do :; done
   restore_pg
   tmux kill-session -t $SESSION 2>/dev/null || true
-  cp bench/java-baseline/src/main/resources/rules/escalation.json.demo-bak bench/java-baseline/src/main/resources/rules/escalation.json 2>/dev/null || true
+  if [ -f bench/java-baseline/src/main/resources/rules/escalation.json.demo-bak ]; then
+    mv bench/java-baseline/src/main/resources/rules/escalation.json.demo-bak bench/java-baseline/src/main/resources/rules/escalation.json
+  fi
 }
 trap cleanup EXIT
 cp bench/java-baseline/src/main/resources/rules/escalation.json bench/java-baseline/src/main/resources/rules/escalation.json.demo-bak
@@ -66,6 +68,10 @@ sleep 2
 stop_pid $SEED_PID
 adm -c 'CREATE DATABASE cs_ad297_aura TEMPLATE cs_ad297_tpl' -c 'CREATE DATABASE cs_ad297_java TEMPLATE cs_ad297_tpl'
 
+# 录制前重新打包，确保 Java 初始包使用原始规则，不沿用上次演示改过的包
+echo "重新打包 Java 初始版本..."
+taskset -c $C_JAVA $MVN -q -o -DskipTests -f bench/java-baseline/pom.xml package > "$DEMO_OUT/mvn-prepare.log" 2>&1 || { echo "baseline java build failed"; tail -30 "$DEMO_OUT/mvn-prepare.log"; exit 1; }
+
 [ -f "$HERE/summary.txt" ] && cp "$HERE/summary.txt" "$SYNC/summary.txt"
 printf '%s' "坐席助手：Aura 极简架构 vs Java 栈 ｜ 同一台 Parallels ARM64 VM，绑核同时运行" > "$SYNC/caption"
 
@@ -74,34 +80,13 @@ PA=$(tmux new-session -d -s $SESSION -x $COLS -y $ROWS -P -F "#{pane_id}" "bash 
 tmux set-option -t $SESSION status off
 tmux set-option -t $SESSION pane-border-status top
 tmux set-option -t $SESSION pane-border-format " #{pane_title} "
-tmux set-option -t $SESSION pane-border-style "fg=colour240"
-tmux set-option -t $SESSION pane-active-border-style "fg=colour240"
+tmux set-option -t $SESSION pane-border-style "fg=colour250"
+tmux set-option -t $SESSION pane-active-border-style "fg=colour250"
 PJ=$(tmux split-window -h -t $PA -P -F "#{pane_id}" "bash $HERE/side.sh java; sleep 600")
 tmux select-pane -t $PA -T " 左：Aura v0.3.16 单进程 "
 tmux select-pane -t $PJ -T " 右：Java 栈（Spring Boot + ONNX 侧车） "
 PC=$(tmux split-window -v -f -l 3 -t $PA -P -F "#{pane_id}" "bash $HERE/caption.sh")
 tmux select-pane -t $PC -T " 说明 "
-
-# 字幕调度：按 barrier 文件推进
-(
-  cap() { printf '%s' "$2" > "$SYNC/caption"; }
-  waitf() { while [ ! -f "$SYNC/$1" ]; do sleep 0.1; done; }
-  waitf arch.aura
-  cap x "第 1 幕｜架构对比：Aura 一个进程内置 HTTP/WS、多 Fiber 管线、ONNX 向量与活规则；Java 栈 = JVM + Python 向量侧车"
-  waitf start.aura
-  cap x "第 2 幕｜同时冷启动：两边同时拉起，计时到 /api/v1/readyz 就绪"
-  waitf call.aura
-  cap x "第 3 幕｜同一通来电：客户说「我要投诉，再不处理就找315」，看告警、知识推荐与 AI 话术"
-  waitf load.aura
-  cap x "第 4 幕｜绑核压测：Aura 用 2-5 核，Java 栈用 6-9 核，压测端 10-11 / 12-13 核。屏幕上的吞吐和延迟是本次录制的现场演示值"
-  waitf rule.aura
-  cap x "第 5 幕｜Aura 独有：服务在线时热更新业务规则，影子回放 → 零重启生效 → 一键回滚；Java 要改文件、重新打包、重启"
-  waitf evostart.aura
-  cap x "第 6 幕｜Aura 独有：AI-native Lisp「代码自己进化」，运行中提议新源码，试验后保留或回滚"
-  waitf summarystart.aura
-  cap x "结尾汇总卡：同机绑核、两边同时运行的 3 轮中位数（不是第 4 幕的现场演示值），详见配套说明"
-) &
-CAP_PID=$!
 
 # 两侧结束后保持窗格不退出，避免某一侧先退出导致布局塌掉；汇总卡停留后由这里结束会话
 (
@@ -112,6 +97,5 @@ CAP_PID=$!
 sleep 1
 ASCIINEMA="${ASCIINEMA:-asciinema}"
 $ASCIINEMA rec --overwrite --cols $COLS --rows $ROWS -c "tmux attach -t $SESSION" "$DEMO_OUT/aura-vs-java.cast" < /dev/null
-kill $CAP_PID 2>/dev/null || true
 echo "cast: $DEMO_OUT/aura-vs-java.cast"
 echo "cold:"; cat "$SYNC/cold.txt"; echo "rule:"; cat "$SYNC/rule.txt"

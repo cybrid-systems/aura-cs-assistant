@@ -46,46 +46,49 @@ start_java() {
   APP_PID=$!
 }
 
-printf '\033[2J\033[H'
+printf '\033[?25l\033[2J\033[H'
 # ---------- 第 1 幕：架构 ----------
+set_scene arch
 if [ "$SIDE" = aura ]; then
-  printf '%s%s  Aura 方案：单进程%s\n\n' "$B" "$GRN" "$R"
-  printf '   %s[ aura  一个二进制 ]%s\n' "$B" "$R"
-  printf '     * HTTP / WebSocket\n'
-  printf '     * 多 Fiber 渐进管线\n'
-  printf '         rules -> kb -> llm\n'
-  printf '     * ONNX 向量（进程内）\n'
-  printf '     * S-expr 活规则引擎\n'
-  printf '     * 无需 JVM，无需 Python\n'
-  printf '            |\n'
-  printf '            v\n'
-  printf '        PostgreSQL 19 + pgvector\n\n'
-  printf '   运行进程：%s1%s 个（aura）\n' "$B" "$R"
-  printf '   启动参数：--grant mutate:rebind,network,ffi\n'
-  printf '   业务代码：Aura 语言（AI-native Lisp）\n'
+  printf ' %s%sAura 方案：单进程%s\n\n' "$B" "$GRN" "$R"
+  printf ' %s[ aura 一个二进制 ]%s\n' "$B" "$R"
+  printf '  * HTTP / WebSocket\n'
+  printf '  * 多 Fiber 渐进管线\n'
+  printf '      规则 -> 知识检索 -> AI 话术\n'
+  printf '  * ONNX 向量（进程内）\n'
+  printf '  * S-expr 活规则引擎\n'
+  printf '  * 无需 JVM，无需 Python\n'
+  printf '      |\n'
+  printf '      v\n'
+  printf '  PostgreSQL 19 + pgvector\n\n'
+  printf ' 运行进程：%s1%s 个（aura）\n' "$B" "$R"
+  printf ' 业务代码：AI-native Lisp\n'
+  printf ' 权限：按需授予网络、改写、外部调用\n'
 else
-  printf '%s%s  Java 栈：Spring Boot + ONNX 侧车%s\n\n' "$B" "$YEL" "$R"
-  printf '   %s[ Spring Boot ]%s ----> %s[ FastAPI 侧车 ]%s\n' "$B" "$R" "$B" "$R"
-  printf '     JVM/Tomcat              onnxruntime\n'
-  printf '     HikariCP                Python 环境\n'
-  printf '     规则打包在 jar\n'
-  printf '            |\n'
-  printf '            v\n'
-  printf '   PostgreSQL 19 + pgvector\n\n'
-  printf '   运行进程：%s2%s 个（JVM + Python 侧车）\n' "$B" "$R"
-  printf '   依赖：Spring Boot fat jar 内 %s37%s 个第三方 jar\n' "$B" "$R"
-  printf '        + 侧车 Python 包 19 个 + JDK 21\n'
+  printf ' %s%sJava 栈：Spring Boot + ONNX 侧车%s\n\n' "$B" "$YEL" "$R"
+  printf ' %s[ Spring Boot ]%s -> %s[ FastAPI 侧车 ]%s\n' "$B" "$R" "$B" "$R"
+  printf '   JVM / Tomcat       onnxruntime\n'
+  printf '   HikariCP           Python 环境\n'
+  printf '   规则打包在 jar\n'
+  printf '      |\n'
+  printf '      v\n'
+  printf '  PostgreSQL 19 + pgvector\n\n'
+  printf ' 运行进程：%s2%s 个（JVM + Python 侧车）\n' "$B" "$R"
+  printf ' 依赖：fat jar 内 %s37%s 个第三方 jar\n' "$B" "$R"
+  printf '       + 19 个 Python 包 + JDK 21\n'
 fi
 barrier arch
 sleep 7
 
 # ---------- 第 2 幕：同时冷启动 ----------
 printf '\033[2J\033[H'
-printf '%s%s▶ 同时冷启动%s\n\n' "$B" "$COL" "$R"
+set_scene start
+printf ' %s%s▶ 同时冷启动%s\n' "$B" "$COL" "$R"
+printf ' %s\n\n' "$LIVE"
 barrier start
 T0=$(now_ms)
 if [ "$SIDE" = aura ]; then
-  printf '%s$ aura run --preset prod --grant mutate:rebind,network,ffi%s\n' "$D" "$R"
+  printf '%s$ aura run --preset prod%s\n' "$D" "$R"
   start_aura
   wait_url "$BASE/api/v1/readyz" 600
 else
@@ -100,15 +103,18 @@ else
 fi
 T1=$(now_ms)
 echo "$SIDE $((T1 - T0))" >> "$SYNC/cold.txt"
-printf '\n%s%s✔ 就绪：%s ms%s   PID %s\n' "$B" "$COL" "$((T1 - T0))" "$R" "$APP_PID"
-printf '  进程数 %s   RSS %s MB   线程 %s\n' "$( [ "$SIDE" = aura ] && echo 1 || echo 2 )" "$(rss_mb $(svc_pids))" "$(threads_of $(svc_pids))"
-if [ "$SIDE" = aura ]; then grep -m1 'caps=' "$LOGD/aura-demo.log" | sed 's/^/  /'; fi
+printf '\n %s%s✔ 就绪：%s ms%s\n   PID %s\n' "$B" "$COL" "$((T1 - T0))" "$R" "$APP_PID"
+printf '   进程数 %s   RSS %s MB   线程 %s\n' "$( [ "$SIDE" = aura ] && echo 1 || echo 2 )" "$(rss_mb $(svc_pids))" "$(threads_of $(svc_pids))"
+if [ "$SIDE" = aura ]; then printf '   一个进程，无需启动其他组件\n'; fi
 barrier ready
-sleep 4
+sleep 5
 
 # ---------- 第 3 幕：同一通来电 ----------
 printf '\033[2J\033[H'
-printf '%s%s▶ 同一通来电：客户说「我要投诉，再不处理就找315」%s\n\n' "$B" "$COL" "$R"
+set_scene call
+printf ' %s%s▶ 同一通来电%s\n' "$B" "$COL" "$R"
+printf ' %s\n\n' "$LIVE"
+printf '  客户说：「我要投诉，再不处理就找315」\n'
 barrier call
 CALL="demo-$SIDE-$(now_ms)"
 api -X POST "$BASE/api/v1/sessions" -d "{\"call_id\":\"$CALL\",\"agent_id\":\"agent\",\"started_at_ms\":$(now_ms)}" >/dev/null
@@ -122,12 +128,14 @@ for _ in $(seq 1 200); do
   sleep 0.02
 done
 S1=$(python3 -c 'import time; print(time.time())')
-printf '  转写已接收，管线：rules → kb → llm\n\n'
+printf '  管线：规则 -> 知识检索 -> AI 话术\n\n'
 printf '%s' "$SNAP" | jq -r '
-  "  告警 alerts: " + (((.alerts // []) | map(.rule // .kind // .word // tostring) | join(", ")) | if . == "" then "无" else . end),
-  "  升级 escalations: " + (((.escalations // []) | map(.rule // tostring) | join(", ")) | if . == "" then "无" else . end),
-  "  知识推荐: " + (((.recommendations // []) | length | tostring) + " 条"),
-  "  AI 话术: " + (((.suggestions // []) | .[0] | if . == null then "无" else ((.body // .text // tostring) | .[0:40]) end))
+  "  告警： " + (((.alerts // []) | map(.rule // .kind // .word // tostring) | join(", ")) | if . == "" then "无" else . end),
+  "  升级： " + (((.escalations // []) | map(.rule // tostring) | join(", ")) | if . == "" then "无" else . end),
+  "  知识推荐： " + (((.recommendations // []) | length | tostring) + " 条"),
+  "\n  AI 话术：",
+  (((.suggestions // []) | .[0] | if . == null then "无" else ((.body // .text // tostring) | .[0:40]) end) as $t
+    | range(0; $t|length; 20) as $i | "    " + $t[$i:$i+20])
 ' 2>/dev/null || printf '%s\n' "$SNAP" | head -c 600
 printf '\n  端到端建议可见：%s%s ms%s\n' "$B" "$(python3 -c "print(round(($S1-$S0)*1000))")" "$R"
 barrier calldone
@@ -135,18 +143,22 @@ sleep 6
 
 # ---------- 第 4 幕：绑核压测 + 实时指标 ----------
 printf '\033[2J\033[H'
-printf '%s%s▶ 绑核闭环压测（服务 4 核，压测端 2 核）%s\n\n' "$B" "$COL" "$R"
+set_scene load
+printf ' %s%s▶ 绑核闭环压测%s\n' "$B" "$COL" "$R"
+printf ' %s\n' "$LIVE"
+printf '  服务 4 核 + 压测端 2 核\n\n'
 barrier load
+LOAD_START=$(now_ms)
 OUTJ="$LOGD/load-$SIDE.json"
 taskset -c $LG_CORES $BASELINE_PYTHON bench/java-baseline/loadgen.py --base-url "$BASE" --token $TOKEN --stack $SIDE --round 1 \
   --duration 12 --sessions 6 --search-workers 6 --ws-conns 50 --ws-seconds 8 --sample-pids "$(svc_pids | tr ' ' ',')" --out "$OUTJ" > "$LOGD/lg-$SIDE.log" 2>&1 &
 LG=$!
-printf '  %-5s %-10s %-8s %-12s\n' "时间" "RSS(MB)" "线程" "health(ms)"
+printf '  时间   内存MB   线程   健康检查ms\n'
 N=0
 while kill -0 $LG 2>/dev/null; do
   H=$(curl -s -o /dev/null -w '%{time_total}' "$BASE/api/v1/health" 2>/dev/null || echo 0)
   if [ $((N % 2)) -eq 0 ] && [ "$N" -lt 24 ]; then
-    printf '  %-6s %-10s %-8s %-12s\n' "$(date +%S)s" "$(rss_mb $(svc_pids))" "$(threads_of $(svc_pids))" "$(python3 -c "print(round($H*1000,2))")"
+    printf '  %-7s %-8s %-6s %-10s\n' "$(( ($(now_ms) - LOAD_START) / 1000 ))s" "$(rss_mb $(svc_pids))" "$(threads_of $(svc_pids))" "$(python3 -c "print(round($H*1000,2))")"
   fi
   N=$((N+1))
   sleep 1
@@ -157,16 +169,25 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 w = d["workloads"]
 print()
-print("  完成请求 %d   吞吐 %.0f req/s" % (d["total_requests"], d["total_requests"] / (d["duration_ms"] / 1000)))
-print("  端到端建议可见 P50 %.1f ms   混合检索 P50 %.1f ms" % (w["completion"]["p50_ms"], w["search"]["p50_ms"]))
-print("  RSS 峰值 %.0f MB   线程峰值 %d   WS 丢失 %d" % (d["rss_peak_kb"] / 1024, d["threads_peak"], d["ws"]["lost"]))
+print(" \033[1;4;93m 本次录制：现场演示值 \033[0m")
+print("  \033[1m吞吐 %.0f req/s\033[0m（完成 %d 个请求）" % (d["total_requests"] / (d["duration_ms"] / 1000), d["total_requests"]))
+print("  端到端建议 P50   %.1f ms" % w["completion"]["p50_ms"])
+print("  混合检索 P50     %.1f ms" % w["search"]["p50_ms"])
+print("  内存峰值 %.0f MB   线程峰值 %d" % (d["rss_peak_kb"] / 1024, d["threads_peak"]))
+print("  WebSocket 丢失   %d" % d["ws"]["lost"])
+print("  独立测试的 3 轮中位数见结尾汇总卡")
 PY
 barrier loaddone
 sleep 7
 
 # ---------- 第 5 幕：Aura 独有 —— 活规则热生效 vs Java 重新打包重启 ----------
 printf '\033[2J\033[H'
-printf '%s%s▶ 改一条业务规则：不停机热生效 vs 重新打包重启%s\n\n' "$B" "$COL" "$R"
+set_scene rule
+if [ "$SIDE" = aura ]; then
+  printf ' %s%s▶ Aura 独有：改规则，不停机%s\n\n' "$B" "$GRN" "$R"
+else
+  printf ' %s%s▶ Java 栈：改规则要重新部署%s\n\n' "$B" "$YEL" "$R"
+fi
 barrier rule
 PID_BEFORE=$APP_PID
 ( while [ ! -f "$SYNC/rule-stop.$SIDE" ]; do
@@ -176,12 +197,12 @@ PID_BEFORE=$APP_PID
       sleep 0.3
       SN=$(api -m 2 "$BASE/api/v1/sessions/$C" 2>/dev/null)
       if printf '%s' "$SN" | jq -e '.escalations[]? | select(.rule=="group-pressure")' >/dev/null 2>&1; then
-        printf '  %s● 在线请求：服务正常，命中新规则 group-pressure%s\n' "$GRN" "$R"
+        printf '  %s● 在线请求正常，已命中新规则%s\n' "$GRN" "$R"
       else
-        printf '  ● 在线请求：服务正常，未命中 group-pressure\n'
+        printf '  ● 在线请求正常，尚未命中新规则\n'
       fi
     else
-      printf '  %s✖ 在线请求：服务不可用（重启中）%s\n' "$RED" "$R"
+      printf '  %s✖ 在线请求失败：服务不可用（重启中）%s\n' "$RED" "$R"
     fi
     sleep 0.6
   done ) &
@@ -192,16 +213,16 @@ if [ "$SIDE" = aura ]; then
   OLDV=$(api "$BASE/api/v1/policy" | jq -r '.active.version')
   api "$BASE/api/v1/policy" | jq -r '.active.sexpr' > "$LOGD/policy-before.sexpr"
   NEWV=$($BASELINE_PYTHON bench/java-baseline/policy_rule.py "$LOGD/policy-before.sexpr" "$LOGD/policy-after.sexpr")
-  printf '%s$ 提交 S-expr 规则 group-pressure（纯数据）%s\n' "$D" "$R"
+  printf '%s$ 提交新规则 group-pressure（纯数据）%s\n' "$D" "$R"
   jq -Rs '{sexpr:.,source:"demo"}' "$LOGD/policy-after.sexpr" | api -X POST "$BASE/api/v1/policy" -d @- > "$LOGD/policy-saved.json"
   V=$(jq -r '.version' "$LOGD/policy-saved.json")
   REP=$(api -X POST "$BASE/api/v1/policy/versions/$V/replay" -d '{}')
-  printf '  影子回放 50 通历史：新增命中 %s 通\n' "$(printf '%s' "$REP" | jq -r '.escalation.added // 0')"
+  printf '  影子回放 50 通历史，新增命中 %s 通\n' "$(printf '%s' "$REP" | jq -r '.escalation.added // 0')"
   APL=$(api -X POST "$BASE/api/v1/policy/versions/$V/apply" -d '{}')
   RT1=$(now_ms)
-  printf '%s%s✔ 热生效完成：%s ms，进程 PID %s 未变，无重启%s\n' "$B" "$GRN" "$((RT1 - RT0))" "$APP_PID" "$R"
+  printf ' %s%s✔ 热生效完成：%s ms\n  PID %s 未变，没有重启%s\n' "$B" "$GRN" "$((RT1 - RT0))" "$APP_PID" "$R"
 else
-  printf '%s$ 修改 rules/escalation.json → mvn package → 重启%s\n' "$D" "$R"
+  printf '%s$ 改规则文件 -> mvn package -> 重启%s\n' "$D" "$R"
   cp "$RULES_XML" "$LOGD/rules-baseline.json"
   cat > "$RULES_XML" <<'JSON'
 {
@@ -221,7 +242,7 @@ JSON
   start_java
   wait_url "$BASE/api/v1/readyz" 600
   RT1=$(now_ms)
-  printf '%s%s✔ 重新部署完成：%s ms，PID %s → %s（重启）%s\n' "$B" "$YEL" "$((RT1 - RT0))" "$PID_BEFORE" "$APP_PID" "$R"
+  printf ' %s%s✔ 重新部署完成：%s ms\n  PID %s -> %s（已重启）%s\n' "$B" "$YEL" "$((RT1 - RT0))" "$PID_BEFORE" "$APP_PID" "$R"
 fi
 echo "$SIDE $((RT1 - RT0))" >> "$SYNC/rule.txt"
 sleep 3
@@ -230,45 +251,76 @@ wait $BG 2>/dev/null
 if [ "$SIDE" = aura ]; then
   RB0=$(now_ms)
   api -X POST "$BASE/api/v1/policy/versions/$OLDV/rollback" -d '{}' > "$LOGD/rollback.json"
-  printf '  ↩ 一键回滚到 v%s：%s ms，API latency_ms=%s\n' "$OLDV" "$(( $(now_ms) - RB0 ))" "$(jq -r '.latency_ms // "?"' "$LOGD/rollback.json")"
+  printf '  ↩ 一键回滚到 v%s：%s ms\n' "$OLDV" "$(( $(now_ms) - RB0 ))"
 else
   cp "$LOGD/rules-baseline.json" "$RULES_XML"
-  printf '  ↩ 回滚同样要改文件、重新打包、再重启\n'
+  printf '  ↩ 回滚也要改文件、打包、再重启\n'
 fi
 barrier ruledone
 sleep 5
 
 # ---------- 第 6 幕：Aura 独有 —— 代码自己进化 ----------
+set_scene evo
 touch "$SYNC/evostart.$SIDE"
 printf '\033[2J\033[H'
 if [ "$SIDE" = aura ]; then
-  printf '%s%s▶ Aura 独有：AI-native Lisp，代码自己进化%s\n\n' "$B" "$GRN" "$R"
-  printf '%s$ aura demo%s\n' "$D" "$R"
-  taskset -c $C_AURA $AURA_BIN demo 2>&1 | grep -v '^aura: preset' | while IFS= read -r line; do printf '  %s\n' "$line"; sleep 0.8; done
-  printf '\n  运行中的代码提出新源码，evo:trial 决定保留或回滚，全程不重启。\n'
+  printf ' %s%s▶ Aura 独有：代码自己进化%s\n\n' "$B" "$GRN" "$R"
+  printf ' %s$ aura demo%s\n' "$D" "$R"
+  taskset -c $C_AURA $AURA_BIN demo 2>&1 | grep -v '^aura: preset' |
+  python3 -u -c '
+import sys, time, re
+for line in sys.stdin:
+    line=line.rstrip("\n")
+    m=re.match(r"\s*(\d+)\s+(ROLLBACK|KEEP)\s+(.*?)\s+live\s+(.*)",line)
+    if m:
+        n,kind,cand,live=m.groups()
+        color="32" if kind=="KEEP" else "33"
+        label="保留" if kind=="KEEP" else "回滚"
+        print("  第 %s 次试验：\033[1;%sm%s\033[0m" % (n,color,label))
+        print("    候选：%s" % cand)
+        print("    当前：%s" % live)
+    else:
+        print()
+        print("  \033[1;32m最终结果：%s\033[0m" % line)
+    time.sleep(1.2)
+  '
 else
-  printf '%s%s▶ Java 栈：没有对应能力%s\n\n' "$B" "$YEL" "$R"
-  printf '  规则与逻辑写在 Java 源码 / jar 资源里。\n'
-  printf '  变更路径：改代码 → 编译打包 → 重启。\n'
-  printf '  没有运行中提议、试验、保留/回滚代码的机制。\n'
+  printf ' %s%s▶ Java 栈：没有对应能力%s\n\n' "$B" "$YEL" "$R"
+  printf '  规则与逻辑写在 Java 源码或 jar 资源里。\n'
+  sleep 2
+  printf '\n  变更路径：改代码 -> 编译打包 -> 重启。\n'
+  sleep 2
+  printf '\n  没有运行中提议、试验、\n'
+  printf '  保留或回滚代码的机制。\n'
 fi
 barrier evo
-sleep 8
+if [ "$SIDE" = aura ]; then
+  printf '\n  运行中提议新源码，试验后保留或回滚。\n'
+  sleep 2
+  printf '  %s%s服务 PID %s 仍在运行，没有重启。%s\n' "$B" "$GRN" "$APP_PID" "$R"
+else
+  sleep 2
+  printf '\n  部署期间仍需重新构建并重启服务。\n'
+fi
+barrier evodone
+sleep 1
 
 # ---------- 结尾：3 轮中位数 ----------
+set_scene summary
 touch "$SYNC/summarystart.$SIDE"
 printf '\033[2J\033[H'
 if [ "$SIDE" = aura ]; then
   [ -f "$SYNC/summary.txt" ] && cat "$SYNC/summary.txt"
 else
-  printf '\n\n'
-  printf '   %s%sJava 栈对照%s\n\n' "$B" "$YEL" "$R"
-  printf '   运行进程：JVM + Python ONNX 侧车\n'
-  printf '   规则变更：改文件 → mvn package → 重启\n'
-  printf '   没有运行中热生效，也没有代码自己进化。\n\n'
-  printf '   左侧是同机绑核 3 轮中位数。\n'
-  printf '   完整条件见配套说明。\n'
+  printf ' \033[1;4;93m 3 轮绑核中位数（独立测试） \033[0m\n\n'
+  printf ' %s%sJava 栈对照%s\n\n' "$B" "$YEL" "$R"
+  printf '  运行进程：JVM + Python ONNX 侧车\n'
+  printf '  规则变更：改文件 -> mvn package -> 重启\n'
+  printf '  没有运行中热生效，也没有代码自己进化。\n\n'
+  printf '  左屏表格：Aura v0.3.16 在前，Java 栈在后。\n\n'
+  printf '  内存、线程和 P50 延迟在固定到达率下测得。\n'
+  printf '  完整测试条件见配套说明。\n'
 fi
-sleep 12
+sleep 10
 stop_pid $APP_PID; stop_pid $SIDE_PID
 touch "$SYNC/done.$SIDE"
