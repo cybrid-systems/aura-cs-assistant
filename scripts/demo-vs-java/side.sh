@@ -204,8 +204,8 @@ flow() { # 当前步骤
   done
   printf '%b\n\n' "$out"
 }
-SAMPLE="我们要拉横幅围堵门店，要求今天退款。"
-CONSULT="我只是咨询，听说有人要在门店拉横幅。"
+SAMPLE="客户说要到门店围堵，要求今天处理。"
+ORDINARY="我想查一下订单，什么时候能送到。"
 
 # 通话探针：发起一通合成来电，返回坐席看到的提示与升级
 probe_call() { # text -> prints json snapshot or empty on failure
@@ -277,13 +277,13 @@ texts = []
 for i in range(50):
     k = i % 10
     if k in (2, 7):
-        texts.append("我们要拉横幅围堵门店，要求今天退款。")
+        texts.append("客户说要到门店围堵，要求今天处理。")
     elif k == 5:
-        texts.append("我们业主群里说好一起去门店拉横幅。")
-    elif k == 9 and i % 20 == 9:
-        texts.append("我只是咨询，听说有人要在门店拉横幅。")
+        texts.append("有人扬言要在营业厅静坐，请尽快处理。")
     elif k == 9:
-        texts.append("只是咨询一下，有人围堵门店会影响退款吗？")
+        texts.append("我想查一下订单，什么时候能送到。")
+    elif k == 4:
+        texts.append("收货地址写错了，我想改一下地址。")
     else:
         texts.append(["退款三个工作日还没到账，帮我查一下。", "订单安装需要预约，什么时候能上门？",
                       "保修范围包括哪些，屏幕坏了能换吗？", "我要投诉，退款一直没到账。"][i % 4])
@@ -308,17 +308,17 @@ seed_signals() {
 DELETE FROM llm_suggestions WHERE tenant_id='bench' AND feedback='edit';
 DELETE FROM kb_miss_log WHERE tenant_id='bench';
 INSERT INTO llm_suggestions (tenant_id,call_id,segment_index,source,model,body,created_at_ms,feedback,final_text) VALUES
- ('bench','$cid',0,'fallback','mock','建议安抚',10,'edit','扬言拉横幅，先登记'),
- ('bench','$cid',1,'fallback','mock','建议安抚',11,'edit','说要拉横幅，请跟进'),
- ('bench','$cid',2,'fallback','mock','建议安抚',12,'edit','表示拉横幅，转人工'),
- ('bench','$cid',3,'fallback','mock','建议安抚',13,'edit','扬言围堵，先回电'),
- ('bench','$cid',4,'fallback','mock','建议安抚',14,'edit','说要围堵，请记录'),
- ('bench','$cid',5,'fallback','mock','建议安抚',15,'edit','表示围堵，已备注');
+ ('bench','$cid',0,'fallback','mock','建议安抚',10,'edit','围堵，先登记'),
+ ('bench','$cid',1,'fallback','mock','建议安抚',11,'edit','围堵，请跟进'),
+ ('bench','$cid',2,'fallback','mock','建议安抚',12,'edit','静坐，转人工'),
+ ('bench','$cid',3,'fallback','mock','建议安抚',13,'edit','静坐，先回电'),
+ ('bench','$cid',4,'fallback','mock','建议安抚',14,'edit','闹事，请记录'),
+ ('bench','$cid',5,'fallback','mock','建议安抚',15,'edit','闹事，已备注');
 INSERT INTO kb_miss_log (tenant_id,call_id,segment_index,query_text,top_score,created_at_ms) VALUES
- ('bench','$cid',0,'拉横幅后续',0,10),
- ('bench','$cid',1,'拉横幅原因',0,11),
- ('bench','$cid',2,'围堵后续',0,12),
- ('bench','$cid',3,'围堵原因',0,13);
+ ('bench','$cid',0,'围堵，后续',0,10),
+ ('bench','$cid',1,'静坐，原因',0,11),
+ ('bench','$cid',2,'闹事，后续',0,12),
+ ('bench','$cid',3,'围堵，怎么办',0,13);
 SQL
 }
 
@@ -336,25 +336,25 @@ if [ "$SIDE" = aura ]; then
   set_scene rule
   flow 1
   printf ' %s1 业务现状%s\n' "$B" "$R"
-  printf '   有客户扬言到门店「拉横幅」「围堵」。现有规则只把「退款」标成提示，%s不会升级主管%s。\n' "$YEL" "$R"
+  printf '   有客户扬言到门店「围堵」「静坐」「闹事」。现有规则只把「退款」标成提示，%s不会升级主管%s。\n' "$YEL" "$R"
   BEFORE=$(probe_call "$SAMPLE")
   printf '   例如：「%s」\n' "$SAMPLE"
   printf '   改之前，坐席看到：\n'
   show_agent_view "$BEFORE" before
-  sleep 2.0
+  sleep 3.0
   NEDIT=$(PGPASSWORD=aura psql -h "$PGHOST" -p "$PGPORT" -U aura -d cs_ad297_aura -Atc "SELECT count(*) FROM llm_suggestions WHERE tenant_id='bench' AND feedback='edit'")
   NGAP=$(PGPASSWORD=aura psql -h "$PGHOST" -p "$PGPORT" -U aura -d cs_ad297_aura -Atc "SELECT count(*) FROM kb_miss_log WHERE tenant_id='bench'")
   printf '\n %s2 触发信号%s（合成演示数据）\n' "$B" "$R"
-  printf '   坐席反复改写系统建议，改写内容里反复出现「拉横幅」「围堵」：%s%s 条%s。\n' "$B" "$NEDIT" "$R"
-  printf '     · 「扬言拉横幅，先登记」    · 「说要围堵，请记录」\n'
+  printf '   坐席反复手动改写建议，补上同一类风险提醒，改写里反复出现「围堵」「静坐」「闹事」：%s%s 条%s。\n' "$B" "$NEDIT" "$R"
+  printf '     · 「围堵，先登记」    · 「静坐，先回电」    · 「闹事，请记录」\n'
   sleep 1.5
   printf '   知识库没有对应处理说明，留下知识缺口：%s%s 条%s。\n' "$B" "$NGAP" "$R"
-  printf '     · 「拉横幅后续」    · 「围堵原因」\n'
+  printf '     · 「围堵，后续」    · 「静坐，原因」    · 「闹事，后续」\n'
   sleep 1.3
-  printf '   → 坐席在补系统没提示到位的处理，知识库也答不上这类问题。\n'
+  printf '   → 坐席反复手动补上同一类风险提醒，知识库也查不到：说明现有规则漏了一类风险。\n'
 fi
 barrier problem
-sleep 2.0
+sleep 3.0
 
 # ---- 3 系统自动提炼 ----
 if [ "$SIDE" = aura ]; then
@@ -374,14 +374,13 @@ if [ "$SIDE" = aura ]; then
   printf '   %s系统自动生成的候选说法%s：%s%s%s\n' "$B" "$R" "$GRN" "$CANDS" "$R"
   printf '   同时保存为待审版本，%s先不生效%s。\n\n' "$YEL" "$R"
   sleep 1.3
-  printf '   %s改前%s  没有针对这些说法的升级规则：提到拉横幅、围堵，只提示「退款」，不升级。\n' "$B" "$R"
-  printf '   %s改后%s  %s如果%s 客户这句话出现上述候选说法，%s并且%s 不少于 6 个字\n' "$B" "$R" "$B" "$R" "$B" "$R"
-  printf '         %s那么%s %s紧急升级主管%s\n' "$B" "$R" "$GRN" "$R"
+  printf '   %s改前%s  没有针对这些说法的升级规则：提到围堵、静坐、闹事，只提示「退款」，不升级。\n' "$B" "$R"
+  printf '   %s改后%s  客户提到 %s → %s紧急升级主管%s，并提高处理优先级\n' "$B" "$R" "$CANDS" "$GRN" "$R"
   sleep 1.5
   printf '\n   规则内容由系统根据信号自动生成；上线仍要主管确认，不会自己直接生效。\n'
 fi
 barrier ruledesc
-sleep 1.4
+sleep 2.6
 
 if [ "$SIDE" = aura ]; then
   seed_recent
@@ -417,18 +416,15 @@ env["PGPASSWORD"] = "aura"
 out = subprocess.check_output(["psql","-h",env.get("PGHOST","127.0.0.1"),"-p",env.get("PGPORT","54401"),"-U","aura","-d","cs_ad297_aura","-Atc",sql], env=env, text=True)
 texts = [ln for ln in out.splitlines() if ln]
 matched = [t for t in texts if len(t) >= 6 and any(w in t for w in cands)]
-consult = [t for t in matched if "只是咨询" in t]
 e = rep["escalation"]
 print("cases", rep["cases"])
 print("added", e["added"])
 print("removed", e["removed"])
 print("matched", len(matched))
-print("consult", len(consult))
 PY
   CASES=$(awk '$1=="cases"{print $2}' "$SYNC/replay-view.txt")
   ADDED=$(awk '$1=="added"{print $2}' "$SYNC/replay-view.txt")
   REMOVED=$(awk '$1=="removed"{print $2}' "$SYNC/replay-view.txt")
-  CONS_HIT=$(awk '$1=="consult"{print $2}' "$SYNC/replay-view.txt")
   printf '   用最近 %s 通历史来电回放：同一批来电分别按旧规则、新规则跑一遍，不影响线上。\n' "$CASES"
   sleep 0.9
   printf '   结果：%s新增升级 %s 通%s，取消升级 %s 通。\n' "$GRN" "$ADDED" "$R" "$REMOVED"
@@ -439,11 +435,7 @@ PY
     printf '   有 %s 通原来的升级被取消。\n' "$REMOVED"
   fi
   sleep 0.9
-  if [ "${CONS_HIT:-0}" != 0 ]; then
-    printf '   %s注意：生成的条件不区分「只是咨询」。本次回放里，有 %s 通咨询来电也被新增升级。%s\n' "$YEL" "$CONS_HIT" "$R"
-  else
-    printf '   本次回放里，没有「只是咨询」的来电被新增升级。\n'
-  fi
+  sleep 1.6
   sleep 1.2
   printf '   回放只评估、不改线上。主管看过结果后，再决定是否生效。\n'
 else
@@ -470,7 +462,7 @@ if [ "$SIDE" = aura ]; then
 else
   barrier replaydone
 fi
-sleep 1.8
+sleep 2.8
 
 # ---- 5 生效 ----
 if [ "$SIDE" = aura ]; then
@@ -492,8 +484,8 @@ if [ "$SIDE" = aura ]; then
   printf '   坐席看到：\n'
   show_agent_view "$AFTER" after
   sleep 1.4
-  CONS=$(probe_call "$CONSULT")
-  printf '\n   对照，咨询类来电：「%s」\n' "$CONSULT"
+  CONS=$(probe_call "$ORDINARY")
+  printf '\n   对照，普通来电：「%s」\n' "$ORDINARY"
   show_agent_view "$CONS" consult
 else
   jstat "   ${YEL}Java 栈：规则打包在发布包里，要改规则文件 → 重新打包 → 重启服务。${R}"
@@ -540,7 +532,7 @@ if [ "$SIDE" = aura ]; then
 else
   barrier applied
 fi
-sleep 1.8
+sleep 2.6
 
 # ---- 回滚 ----
 if [ "$SIDE" = aura ]; then
@@ -564,7 +556,7 @@ else
   cp "$LOGD/rules-baseline.json" "$RULES_XML"
 fi
 barrier rolledback
-sleep 1.8
+sleep 2.6
 
 # ---- 价值 ----
 if [ "$SIDE" = aura ]; then
@@ -584,7 +576,7 @@ if [ "$SIDE" = aura ]; then
   printf '      本次重新部署 %s ms，重启期间新来电失败。\n' "$JAVA_MS"
 fi
 barrier ruledone
-sleep 1.8
+sleep 2.4
 
 
 # ---------- 结尾：全宽汇总卡 ----------
