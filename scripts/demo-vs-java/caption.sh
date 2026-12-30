@@ -2,6 +2,8 @@
 # 底部字幕窗格：跟随 sync/caption 文件显示当前步骤说明（标题加一行说明，自动换行）。
 . "$(dirname "$0")/common.sh"
 export TERM=xterm-256color
+tmux select-pane -t "$TMUX_PANE" -T " 说明 " 2>/dev/null || true
+printf "\033]2;说明\033\\"
 show_caption() {
   printf '\033[?25l\033[2J\033[H'
   CAP="$1" COLS_NOW="$(tput cols 2>/dev/null || echo 100)" python3 - <<'PY'

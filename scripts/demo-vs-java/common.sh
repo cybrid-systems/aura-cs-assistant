@@ -51,12 +51,16 @@ set_scene() {
   [ "$SIDE" = aura ] || return 0
   local first second
   case "$1" in
-    arch) first='第 1 幕｜架构对比'; second='Aura 单进程内置 HTTP/WS、Fiber 管线、ONNX 向量与活规则；Java 栈需要 JVM 和 Python 向量侧车。' ;;
+    arch) first='第 1 幕｜架构对比'; second='Aura 一个进程内置通话接入、规则、知识检索、AI 话术、向量检索与可在线更新的业务规则；Java 栈需要 JVM 和 Python 向量侧车。' ;;
     start) first='第 2 幕｜同时冷启动（现场演示值）'; second='两边同时启动，计时到 /api/v1/readyz 就绪。结尾汇总卡来自另一组独立测试。' ;;
     call) first='第 3 幕｜同一通来电（现场演示值）'; second='客户说「我要投诉，再不处理就找315」。观察告警、知识推荐与 AI 话术（本演示使用模拟 LLM）。' ;;
     load) first='第 4 幕｜绑核压测（现场演示值）'; second='Aura 用 2-5 核，Java 栈用 6-9 核，压测端用 10-11 / 12-13 核。此处为录屏时的单次短测。' ;;
-    rule) first='第 5 幕｜Aura 独有：在线热更新业务规则'; second='Aura：影子回放 → 零重启生效 → 一键回滚。Java：改文件 → 重新打包 → 重启。' ;;
-    evo) first='第 6 幕｜Aura 独有：代码自己进化'; second='Aura 是 AI-native Lisp，运行中可提议新源码，经试验后决定保留或回滚，无需重启。' ;;
+    rule) first='第 5 幕｜一条业务规则的来龙去脉：群体施压来电漏升级'; second='业务问题 → 为什么要改 → 规则内容 → 历史来电回放验证 → 不停机生效 → 一键回滚 → 业务价值。' ;;
+    rule2) first='第 5 幕｜新规则：提到拉横幅或围堵，且不是咨询'; second='如果客户提到「拉横幅」或「围堵」，并且不是「只是咨询」，那么紧急升级主管，并标记为群体事件。' ;;
+    rule3) first='第 5 幕｜上线前，用近期来电回放验证'; second='Aura 先回放历史来电，看会新增升级多少通、有没有误升级；确认后再上线。Java 栈没有这一步。' ;;
+    rule4) first='第 5 幕｜不停机生效，新来电立刻按新规则处理'; second='Aura 在线生效，进程不重启。Java 栈要改文件、重新打包、重启，重启期间新来电失败。' ;;
+    rule5) first='第 5 幕｜不满意可以一键回滚'; second='Aura 回滚不重启，回滚后规则恢复原样。Java 栈回滚同样要重新打包并重启。' ;;
+    rule6) first='第 5 幕｜业务价值'; second='减少漏升级；不用重新打包发版；不停机；上线前可回放，不满意可回滚。' ;;
     summary) first='结尾汇总卡｜3 轮绑核中位数（独立测试）'; second='来自录屏前的独立压测，不是第 2、3、4 幕的现场演示值。完整测试条件见配套说明。' ;;
   esac
   printf '%s\n%s' "$first" "$second" > "$SYNC/caption.tmp" && mv "$SYNC/caption.tmp" "$SYNC/caption"
