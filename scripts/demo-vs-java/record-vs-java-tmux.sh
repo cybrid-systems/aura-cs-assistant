@@ -11,7 +11,7 @@ export TERM=xterm-256color
 export PATH="${PG_BIN:-/home/parallels/pg19env-v0312/bin}:$PATH"
 export PGHOST="${PGHOST:-127.0.0.1}" PGPORT="${PGPORT:-54401}"
 DEMO_OUT="$ROOT/tmp/demo-vs-java"
-COLS=${COLS:-100}; ROWS=${ROWS:-32}
+COLS=${COLS:-100}; ROWS=${ROWS:-29}
 SESSION=ad297demo
 rm -rf "$DEMO_OUT"; mkdir -p "$SYNC"
 . scripts/prepare-packages.sh >/dev/null
@@ -86,7 +86,11 @@ PJ=$(tmux split-window -h -t $PA -P -F "#{pane_id}" "bash $HERE/side.sh java; sl
 tmux select-pane -t $PA -T " 左：Aura v0.3.16 单进程 "
 tmux select-pane -t $PJ -T " 右：Java 栈（Spring Boot + ONNX 侧车） "
 PC=$(tmux split-window -v -f -l 3 -t $PA -P -F "#{pane_id}" "bash $HERE/caption.sh")
-tmux select-pane -t $PC -T " 说明 "
+# 底部窗格始终显示「说明」，不受默认终端标题覆盖
+tmux set-option -w -t "$SESSION" pane-border-format " #{?#{==:#{pane_id},$PC}, 说明 ,#{pane_title}} "
+tmux resize-pane -t "$PC" -y 3
+tmux set-hook -t "$SESSION" client-attached "resize-pane -t $PC -y 3"
+tmux set-hook -w -t "$SESSION" window-resized "resize-pane -t $PC -y 3"
 
 # 两侧结束后保持窗格不退出，避免某一侧先退出导致布局塌掉；汇总卡停留后由这里结束会话
 (

@@ -146,7 +146,7 @@ printf '\033[2J\033[H'
 set_scene load
 printf ' %s%s▶ 绑核闭环压测%s\n' "$B" "$COL" "$R"
 printf ' %s\n' "$LIVE"
-printf '  服务 4 核 + 压测端 2 核\n\n'
+printf '  服务 4 核 + 压测端 2 核\n'
 barrier load
 LOAD_START=$(now_ms)
 OUTJ="$LOGD/load-$SIDE.json"
@@ -155,10 +155,21 @@ taskset -c $LG_CORES $BASELINE_PYTHON bench/java-baseline/loadgen.py --base-url 
 LG=$!
 printf '  时间   内存MB   线程   健康检查ms\n'
 N=0
+METRICS=()
+MAX_METRICS=9
 while kill -0 $LG 2>/dev/null; do
   H=$(curl -s -o /dev/null -w '%{time_total}' "$BASE/api/v1/health" 2>/dev/null || echo 0)
-  if [ $((N % 2)) -eq 0 ] && [ "$N" -lt 24 ]; then
-    printf '  %-7s %-8s %-6s %-10s\n' "$(( ($(now_ms) - LOAD_START) / 1000 ))s" "$(rss_mb $(svc_pids))" "$(threads_of $(svc_pids))" "$(python3 -c "print(round($H*1000,2))")"
+  if [ $((N % 2)) -eq 0 ]; then
+    printf -v LINE '  %-7s %-8s %-6s %-10s' "$(( ($(now_ms) - LOAD_START) / 1000 ))s" "$(rss_mb $(svc_pids))" "$(threads_of $(svc_pids))" "$(python3 -c "print(round($H*1000,2))")"
+    if [ "${#METRICS[@]}" -lt "$MAX_METRICS" ]; then
+      METRICS+=("$LINE")
+      printf '%s\n' "$LINE"
+    else
+      # 保留最近的采样，持续刷新直到压测结束，同时不挤掉汇总结果
+      METRICS=("${METRICS[@]:1}" "$LINE")
+      printf '\033[%dA' "$MAX_METRICS"
+      for line in "${METRICS[@]}"; do printf '\r\033[2K%s\n' "$line"; done
+    fi
   fi
   N=$((N+1))
   sleep 1
@@ -236,6 +247,7 @@ else
   ]
 }
 JSON
+  printf '  Java 正在重新打包并等待重启...\n'
   stop_pid $APP_PID
   taskset -c $C_JAVA $MVN -q -DskipTests -f bench/java-baseline/pom.xml package > "$LOGD/mvn-demo.log" 2>&1
   printf '  mvn package 完成 %s ms\n' "$(( $(now_ms) - RT0 ))"
@@ -256,8 +268,27 @@ else
   cp "$LOGD/rules-baseline.json" "$RULES_XML"
   printf '  ↩ 回滚也要改文件、打包、再重启\n'
 fi
+# 回滚或重新部署后，实际检查进程和服务状态
+sleep 1
+VERIFY_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$BASE/api/v1/readyz" || true)
+if [ "$SIDE" = aura ]; then
+  if [ "$APP_PID" = "$PID_BEFORE" ] && kill -0 "$PID_BEFORE" 2>/dev/null; then
+    printf '  %s✔ 回滚后验证：PID %s 未变，没有重启%s\n' "$GRN" "$APP_PID" "$R"
+  else
+    printf '  %s✖ 回滚后验证：Aura 进程状态异常%s\n' "$RED" "$R"
+  fi
+  sleep 1.2
+  CUR_POLICY=$(api -m 2 "$BASE/api/v1/policy" | jq -r '.active.sexpr // empty')
+  if [ -n "$CUR_POLICY" ] && ! printf '%s\n' "$CUR_POLICY" | grep -q 'group-pressure'; then
+    printf '  %s✔ 原规则已恢复；就绪检查 HTTP %s%s\n' "$GRN" "$VERIFY_CODE" "$R"
+  else
+    printf '  %s✖ 回滚后规则或就绪检查需要确认（HTTP %s）%s\n' "$RED" "$VERIFY_CODE" "$R"
+  fi
+else
+  printf '  %s新进程 PID %s；就绪检查 HTTP %s%s\n' "$YEL" "$APP_PID" "$VERIFY_CODE" "$R"
+fi
 barrier ruledone
-sleep 5
+sleep 2
 
 # ---------- 第 6 幕：Aura 独有 —— 代码自己进化 ----------
 set_scene evo
@@ -305,22 +336,22 @@ fi
 barrier evodone
 sleep 1
 
-# ---------- 结尾：3 轮中位数 ----------
-set_scene summary
-touch "$SYNC/summarystart.$SIDE"
-printf '\033[2J\033[H'
-if [ "$SIDE" = aura ]; then
-  [ -f "$SYNC/summary.txt" ] && cat "$SYNC/summary.txt"
-else
-  printf ' \033[1;4;93m 3 轮绑核中位数（独立测试） \033[0m\n\n'
-  printf ' %s%sJava 栈对照%s\n\n' "$B" "$YEL" "$R"
-  printf '  运行进程：JVM + Python ONNX 侧车\n'
-  printf '  规则变更：改文件 -> mvn package -> 重启\n'
-  printf '  没有运行中热生效，也没有代码自己进化。\n\n'
-  printf '  左屏表格：Aura v0.3.16 在前，Java 栈在后。\n\n'
-  printf '  内存、线程和 P50 延迟在固定到达率下测得。\n'
-  printf '  完整测试条件见配套说明。\n'
+# ---------- 结尾：全宽汇总卡 ----------
+barrier summaryprep
+printf '%s' "$TMUX_PANE" > "$SYNC/pane.$SIDE"
+printf '%s %s\n' "$APP_PID" "$SIDE_PID" > "$SYNC/pids.$SIDE"
+barrier summaryclean
+
+if [ "$SIDE" = java ]; then
+  while true; do sleep 600; done
 fi
+
+tmux select-pane -t "$TMUX_PANE" -T " 汇总｜3 轮绑核中位数（独立测试） "
+tmux kill-pane -t "$(cat "$SYNC/pane.java")"
+sleep 0.1
+printf '\033[?25l\033[2J\033[H'
+set_scene summary
+cat "$SYNC/summary.txt"
 sleep 10
-stop_pid $APP_PID; stop_pid $SIDE_PID
-touch "$SYNC/done.$SIDE"
+for pid in $(cat "$SYNC/pids.aura" "$SYNC/pids.java"); do stop_pid "$pid"; done
+touch "$SYNC/done.java" "$SYNC/done.aura"
